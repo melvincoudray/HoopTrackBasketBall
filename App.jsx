@@ -792,7 +792,10 @@ const SCOUT_STAT_SCHEMA = [
   // (voir substitutionStats côté serveur et computeLivestatStats ci-dessous) — jamais dans les box
   // scores, qui n'en gardent aucune trace (agrégats de fin de match uniquement).
   { key: "subsTotal", label: "Substitutions per game", group: "Substitutions" },
-  { key: "subsPerQuarter", label: "Substitutions per quarter", group: "Substitutions" },
+  { key: "subsQ1", label: "Substitutions — Q1", group: "Substitutions" },
+  { key: "subsQ2", label: "Substitutions — Q2", group: "Substitutions" },
+  { key: "subsQ3", label: "Substitutions — Q3", group: "Substitutions" },
+  { key: "subsQ4", label: "Substitutions — Q4", group: "Substitutions" },
   { key: "subs1", label: "Subs — 1 player at a time", group: "Substitutions" },
   { key: "subs2", label: "Subs — 2 players at a time", group: "Substitutions" },
   { key: "subs3", label: "Subs — 3 players at a time", group: "Substitutions" },
@@ -17836,7 +17839,7 @@ const REP_GROUPS = [
   // REP_GROUPS tel quel), mais PAS dans l'export PDF — les 2 boucles de dessin PDF qui parcourent
   // REP_GROUPS (sectionStart "General stats" et "Stats comparison", voir plus bas) sautent donc
   // explicitement ce groupe par son titre.
-  ["SUBSTITUTIONS", ["subsTotal", "subsPerQuarter", "subs1", "subs2", "subs3", "subs4", "subs5"]],
+  ["SUBSTITUTIONS", ["subsTotal", "subsQ1", "subsQ2", "subsQ3", "subsQ4", "subs1", "subs2", "subs3", "subs4", "subs5"]],
   ["REBOUNDING", ["rt", "ro", "pctro", "pctrd"]],
   ["DEFENSE", ["ptse", "drtg", "int", "ct", "fte"]],
   ["ADVANCED", ["nrtg", "blk100", "stl100"]],
@@ -19563,7 +19566,7 @@ function RsComparison({ ourStats, t, ourName, teamName, rankOf, pouleRankOf, tot
     ["Playmaking", ["pts", "pd", "padbp", "pctpad", "poss", "ortg"]],
     ["Shooting", ["pct2", "t2", "pct3", "t3", "pctlf", "efg", "ts", "pct3tst", "pct3poss", "ftafga"]],
     ["Livestats", ["fbPts", "fbPtsPct", "scPts", "scPtsPct", "toPts", "toPtsPct", "benchPts", "benchPtsPct", "paintPts", "paintPtsPct"]],
-    ["Substitutions", ["subsTotal", "subsPerQuarter", "subs1", "subs2", "subs3", "subs4", "subs5"]],
+    ["Substitutions", ["subsTotal", "subsQ1", "subsQ2", "subsQ3", "subsQ4", "subs1", "subs2", "subs3", "subs4", "subs5"]],
     ["Rebounding", ["rt", "ro", "pctro", "pctrd"]],
     ["Defense", ["ptse", "drtg", "int", "ct", "fte"]],
     ["Advanced", ["nrtg", "blk100", "stl100"]],
@@ -22196,7 +22199,7 @@ async function syncLeagueLivestats() {
   // même après redéploiement) : un match déjà en cache (games[m.id] déjà rempli par une synchro
   // AVANT l'ajout des changements) n'était jamais réessayé, donc ne récupérait jamais son champ
   // "subs" — on force maintenant un réessai tant qu'il manque sur l'une des deux équipes.
-  const queue = (list.matches || []).filter(m => m.livestat && (!games[m.id] || !games[m.id].teams || games[m.id].teams.some(t => t.subs == null)));
+  const queue = (list.matches || []).filter(m => m.livestat && (!games[m.id] || !games[m.id].teams || games[m.id].teams.some(t => !t.subs || !t.subs.byPeriod)));
   let added = 0;
   await Promise.all([0, 1, 2, 3, 4].map(async () => {
     while (queue.length) {
@@ -22226,19 +22229,23 @@ function computeLivestatStats(games) {
     if (!g.teams || g.teams.length < 2) return;
     g.teams.forEach(t => {
       const key = normTag(t.name);
-      const s = acc[key] || (acc[key] = { n: 0, pts: 0, sum: {}, nSubs: 0, subsTotal: 0, periods: 0, sizeDist: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } });
+      const s = acc[key] || (acc[key] = { n: 0, pts: 0, sum: {}, nSubs: 0, subsTotal: 0, byPeriod: { 1: 0, 2: 0, 3: 0, 4: 0 }, sizeDist: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } });
       s.n++; s.pts += t.pts || 0;
       LIVESTAT_KEYS.forEach(k => { s.sum[k] = (s.sum[k] || 0) + (t[k] || 0); });
       // "subs" absent sur les matchs déjà en cache avant l'ajout de cette fonctionnalité : ils sont
       // simplement ignorés pour ces 7 stats (resynchronisés normalement, le cache n'est jamais vidé).
       if (t.subs) {
-        s.nSubs++; s.subsTotal += t.subs.total || 0; s.periods += t.subs.periodsPlayed || 0;
+        s.nSubs++; s.subsTotal += t.subs.total || 0;
+        // Q1 à Q4 (demandé par l'utilisateur : le détail par quart-temps, pas une moyenne globale) —
+        // une éventuelle prolongation (période 5+) n'est volontairement pas comptée ici, trop rare
+        // pour être moyennée de façon lisible à côté de Q1-Q4.
+        [1, 2, 3, 4].forEach(q => { s.byPeriod[q] += (t.subs.byPeriod && t.subs.byPeriod[q]) || 0; });
         [1, 2, 3, 4, 5].forEach(n => { s.sizeDist[n] += (t.subs.sizeDist && t.subs.sizeDist[n]) || 0; });
       }
     });
   });
   const out = {};
-  Object.entries(acc).forEach(([key, { n, pts, sum, nSubs, subsTotal, periods, sizeDist }]) => {
+  Object.entries(acc).forEach(([key, { n, pts, sum, nSubs, subsTotal, byPeriod, sizeDist }]) => {
     if (!n) return;
     const st = {};
     LIVESTAT_KEYS.forEach(k => {
@@ -22247,7 +22254,7 @@ function computeLivestatStats(games) {
     });
     if (nSubs > 0) {
       st.subsTotal = Math.round((subsTotal / nSubs) * 10) / 10;
-      if (periods > 0) st.subsPerQuarter = Math.round((subsTotal / periods) * 10) / 10;
+      [1, 2, 3, 4].forEach(q => { st["subsQ" + q] = Math.round((byPeriod[q] / nSubs) * 10) / 10; });
       [1, 2, 3, 4, 5].forEach(size => { st["subs" + size] = Math.round((sizeDist[size] / nSubs) * 10) / 10; });
     }
     out[key] = st;
