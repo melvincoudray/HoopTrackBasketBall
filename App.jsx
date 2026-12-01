@@ -3225,7 +3225,18 @@ async function loadSlideStanding(name, games, teamNames) {
   for (const g of recentGames) { try { g.oppLogo = await ffbbLogoFor(g.opp); } catch (e) { g.oppLogo = null; } }
   return { pouleName, st, recentGames };
 }
-async function loadSlideData(names, playerTeams, needMine, standingTeams = []) {
+// Demandé par l'utilisateur : afficher sur une slide Scouting (ex. match retour) le score déjà
+// connu du match aller entre les deux mêmes équipes. Réutilise les mêmes données "league_games"
+// que le classement/"Recent form" (voir repStandings plus bas), mais SANS se limiter aux 5
+// derniers matchs (recentGames) — le match aller peut être plus ancien que ça dans la saison.
+function firstLegGameFor(games, myTeam, opponent) {
+  if (!myTeam || !opponent) return null;
+  const row = repStandings(games, [myTeam])[0];
+  const found = (row?.games || []).filter(g => ffbbSameOpponent(g.opp, opponent));
+  if (!found.length) return null;
+  return found[found.length - 1]; // le plus récent si jamais plusieurs journées déjà jouées contre cet adversaire
+}
+async function loadSlideData(names, playerTeams, needMine, standingTeams = [], firstLegPairs = []) {
   const teamNames = (await storeGet("scouting_teams")) || [];
   const teams = {};
   for (const n of teamNames) { const t = await storeGet("scouting:" + n); if (t) teams[n] = t; }
@@ -3257,12 +3268,26 @@ async function loadSlideData(names, playerTeams, needMine, standingTeams = []) {
       try { standings[n] = await loadSlideStanding(n, games, teamNames); } catch (e) { standings[n] = null; }
     }
   }
+  // Scores des matchs aller déjà joués (voir firstLegGameFor ci-dessus) — un seul storeGet
+  // "league_games" pour toutes les paires demandées, même source que "standings"/"form".
+  const firstLegs = {};
+  if (firstLegPairs.length) {
+    let leagueGames = {};
+    try { leagueGames = (await storeGet("league_games"))?.games || {}; } catch (e) { /* indisponible */ }
+    for (const pair of firstLegPairs) {
+      const [myTeam, opponent] = pair.split("||");
+      try {
+        const g = firstLegGameFor(leagueGames, myTeam, opponent);
+        firstLegs[pair] = g ? { ...g, oppLogo: await ffbbLogoFor(g.opp).catch(() => null) } : null;
+      } catch (e) { firstLegs[pair] = null; }
+    }
+  }
   const mine = needMine ? await loadMine() : null;
-  return { teams, teamNames, obs, layout, logos, players, standings, mine };
+  return { teams, teamNames, obs, layout, logos, players, standings, mine, firstLegs };
 }
-const EMPTY_SLIDE_DATA = { teams: {}, teamNames: [], obs: {}, get layout() { return DEFAULT_SCOUTING_LAYOUT; }, logos: {}, players: {}, standings: {}, mine: null }; // getter : la constante est définie plus bas dans le fichier
+const EMPTY_SLIDE_DATA = { teams: {}, teamNames: [], obs: {}, get layout() { return DEFAULT_SCOUTING_LAYOUT; }, logos: {}, players: {}, standings: {}, mine: null, firstLegs: {} }; // getter : la constante est définie plus bas dans le fichier
 function slideDataNeeds(slides) {
-  const names = new Set(), pteams = new Set(), standingTeams = new Set();
+  const names = new Set(), pteams = new Set(), standingTeams = new Set(), firstLegPairs = new Set();
   let mine = false;
   slides.forEach(s => {
     const c = s.ctx || {};
@@ -3284,16 +3309,18 @@ function slideDataNeeds(slides) {
         const resolved = e.team === "me" ? c.myTeam : (!e.team || e.team === "opp") ? c.opponent : e.team;
         if (resolved) standingTeams.add(resolved);
       }
+      // Demandé par l'utilisateur : score du match aller sur une slide Scouting (ex. match retour).
+      if (e.type === "firstleg" && c.myTeam && c.opponent) firstLegPairs.add(c.myTeam + "||" + c.opponent);
     });
   });
-  return { names: [...names], pteams: [...pteams], mine, standingTeams: [...standingTeams] };
+  return { names: [...names], pteams: [...pteams], mine, standingTeams: [...standingTeams], firstLegPairs: [...firstLegPairs] };
 }
-function useSlideData(names, pteams, mine, standingTeams, version) {
+function useSlideData(names, pteams, mine, standingTeams, firstLegPairs, version) {
   const [data, setData] = useState(null);
-  const key = names.join("|") + "#" + pteams.join("|") + "#" + (mine ? 1 : 0) + "#" + standingTeams.join("|") + "#" + (version || 0);
+  const key = names.join("|") + "#" + pteams.join("|") + "#" + (mine ? 1 : 0) + "#" + standingTeams.join("|") + "#" + (firstLegPairs || []).join("|") + "#" + (version || 0);
   useEffect(() => {
     let off = false;
-    loadSlideData(names, pteams, mine, standingTeams).then(d => { if (!off) setData(d); }).catch(() => { if (!off) setData(EMPTY_SLIDE_DATA); });
+    loadSlideData(names, pteams, mine, standingTeams, firstLegPairs).then(d => { if (!off) setData(d); }).catch(() => { if (!off) setData(EMPTY_SLIDE_DATA); });
     return () => { off = true; };
   }, [key]);
   return data || EMPTY_SLIDE_DATA;
@@ -3732,6 +3759,7 @@ function SlideElementView({ el, slide, data, imgs, editable }) {
   if (el.type === "individual") return <SlideIndividual el={el} slide={slide} data={data} />;
   if (el.type === "standing") return <SlideStanding el={el} slide={slide} data={data} editable={editable} />;
   if (el.type === "form") return <SlideForm el={el} slide={slide} data={data} editable={editable} />;
+  if (el.type === "firstleg") return <SlideFirstLeg el={el} slide={slide} data={data} editable={editable} />;
   return null;
 }
 function slideEmptyBox(msg) {
@@ -3840,6 +3868,31 @@ function SlideForm({ el, slide, data, editable }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+// Demandé par l'utilisateur : le score déjà connu du match aller entre "My team" et "Opponent"
+// (contexte de la slide), pour une slide Scouting d'un match retour — trouvé automatiquement via
+// firstLegGameFor, sans aucune saisie manuelle.
+function SlideFirstLeg({ el, slide, data, editable }) {
+  const c = slide.ctx || {};
+  if (!c.myTeam || !c.opponent) return editable ? slideEmptyBox("Choose my team and the opponent in this slide's context") : null;
+  const g = (data.firstLegs || {})[c.myTeam + "||" + c.opponent];
+  if (!g) return editable ? slideEmptyBox("No first leg found yet between " + c.myTeam + " and " + c.opponent) : null;
+  const myLogo = data.logos?.[c.myTeam], oppLogo = data.logos?.[c.opponent] || g.oppLogo;
+  const win = g.pf > g.pa;
+  const fs = Math.max(20, Math.min(56, el.h * 0.34));
+  const logoSize = Math.max(28, Math.min(el.h * 0.6, el.w * 0.22));
+  return (
+    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, boxSizing: "border-box" }}>
+      <div style={{ fontSize: Math.max(10, fs * 0.22), fontWeight: 700, color: AMBER, letterSpacing: 1.5, textTransform: "uppercase" }}>First leg{g.date ? " · " + g.date : ""}</div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: Math.max(10, fs * 0.3) }}>
+        {myLogo ? <div style={{ width: logoSize, height: logoSize, borderRadius: "50%", backgroundImage: `url(${myLogo})`, backgroundSize: "contain", backgroundRepeat: "no-repeat", backgroundPosition: "center", flexShrink: 0 }} /> : <div style={{ width: logoSize, height: logoSize, borderRadius: "50%", background: "rgba(255,255,255,0.12)", flexShrink: 0 }} />}
+        <div style={{ fontSize: fs, fontWeight: 800, color: "#FFFFFF", fontFamily: "'Oswald', sans-serif", display: "flex", alignItems: "baseline", gap: 10 }}>
+          <span style={{ color: win ? RS_GRN : "#FFFFFF" }}>{g.pf}</span><span style={{ opacity: 0.45 }}>–</span><span style={{ color: !win ? RS_RED : "#FFFFFF" }}>{g.pa}</span>
+        </div>
+        {oppLogo ? <div style={{ width: logoSize, height: logoSize, borderRadius: "50%", backgroundImage: `url(${oppLogo})`, backgroundSize: "contain", backgroundRepeat: "no-repeat", backgroundPosition: "center", flexShrink: 0 }} /> : <div style={{ width: logoSize, height: logoSize, borderRadius: "50%", background: "rgba(255,255,255,0.12)", flexShrink: 0 }} />}
+      </div>
     </div>
   );
 }
@@ -4297,7 +4350,8 @@ function SlideEditor({ slide, data, imgs, onChange, onClose, onDataRefresh }) {
                 ["Stat block", () => addEl(sStat(440, 260, 320, 200, {}))],
                 ["Rectangle", () => addEl(sEl("rect", 440, 260, 400, 160, { color: "#FFFFFF", opacity: 0.12, radius: 16 }))],
                 ["Standing (mini)", () => addEl(sEl("standing", 400, 160, 480, 400, { showMyTeam: true }))],
-                ["Recent form (W/L)", () => addEl(sEl("form", 400, 160, 480, 400, { team: "opp", count: 5 }))]].map(([l, f]) => (
+                ["Recent form (W/L)", () => addEl(sEl("form", 400, 160, 480, 400, { team: "opp", count: 5 }))],
+                ["First leg score", () => addEl(sEl("firstleg", 400, 260, 480, 160, {}))]].map(([l, f]) => (
                 <button key={l} onClick={f} style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 8, color: PAPER, padding: "6px 12px", cursor: "pointer", fontFamily: "inherit", fontSize: 12.5 }}><Plus size={12} style={{ verticalAlign: "-2px" }} /> {l}</button>
               ))}
               {slide.kind !== "individual" && <button onClick={() => addEl(sEl("individual", 190, 30, 900, 660, { team: "", playerId: "" }))} style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 8, color: PAPER, padding: "6px 12px", cursor: "pointer", fontFamily: "inherit", fontSize: 12.5 }}><Plus size={12} style={{ verticalAlign: "-2px" }} /> Player card</button>}
@@ -4597,6 +4651,9 @@ function SlideEditor({ slide, data, imgs, onChange, onClose, onDataRefresh }) {
                       </label>
                     </>
                   )}
+                  {sel.type === "firstleg" && (
+                    <p style={{ fontSize: 12, color: "#8B93A1", margin: 0 }}>Automatically finds the already-played match between "My team" and "Opponent" (set above) and shows its score — no manual entry needed.</p>
+                  )}
                 </div>
               )}
             </div>
@@ -4714,7 +4771,7 @@ function MontageTab({ isCoach }) {
   const [editingId, setEditingId] = useState(null);
   const slideItems = items.filter(i => i.type === "slide");
   const slideNeeds = slideDataNeeds(slideItems);
-  const sdata = useSlideData(slideNeeds.names, slideNeeds.pteams, slideNeeds.mine, slideNeeds.standingTeams, 0);
+  const sdata = useSlideData(slideNeeds.names, slideNeeds.pteams, slideNeeds.mine, slideNeeds.standingTeams, slideNeeds.firstLegPairs, 0);
   const simgs = useSlideImgs(Array.from(new Set(slideItems.flatMap(slideImageIds))));
   const editingSlide = items.find(i => i.id === editingId && i.type === "slide") || null;
   // Timeline en MINIATURES (demandé par l'utilisateur — avec beaucoup d'éléments, des cartes
@@ -5368,6 +5425,17 @@ function computeShotZoneStats(plays, cats) {
     out[zone] = { made, attempted, pct: attempted > 0 ? (100 * made) / attempted : null, openPct: openPct(shotPlays), is3: attempted > 0 ? three >= two : null };
   }
   return out;
+}
+
+// Demandé par l'utilisateur : cliquer sur le pourcentage d'une zone de la shot map doit
+// directement ouvrir les clips des tirs de cette zone — un même critère que computeShotZoneStats
+// ci-dessus pour compter un "vrai tir" (un tag de résultat "2 PT+/-" ou "3 PT+/-", pas juste une
+// action quelconque taguée avec cette zone), dédoublonnée par tir (__shotId) comme partout
+// ailleurs, pour ne jamais montrer deux fois le même tir si SportsCode a flaggé plusieurs joueurs
+// dessus.
+function shotsInZone(plays, zoneName) {
+  const inZone = plays.filter(p => tagIsSet(p.tags, zoneName) && Object.entries(p.tags).some(([k, v]) => v && /^(\d)\s*PT([+-])$/i.test(k)));
+  return dedupeWholePossessionPlays(inZone, zoneName);
 }
 
 function shootingSelection(plays, cats) {
@@ -12110,6 +12178,10 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
   const [exportReport, setExportReport] = useState(null);
   const [trendStats, setTrendStats] = useState([]);
   const [trendMenuOpen, setTrendMenuOpen] = useState(false);
+  // Demandé par l'utilisateur : cliquer sur le pourcentage d'une zone de la shot map ouvre
+  // directement les clips des tirs de cette zone (ex. Corner 3) — nom de la zone cliquée, ou
+  // null si fermé.
+  const [shotZoneClip, setShotZoneClip] = useState(null);
 
   // Demandé par l'utilisateur : un bouton "Clips" (cercle simple, pas un donut/stat) sur la
   // fiche joueur, pour retrouver vite les actions taguées spécifiquement pour lui dans le
@@ -12269,8 +12341,17 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
             {plays.length > 0 && (
               <div style={{ marginTop: 16, marginBottom: 16 }}>
                 <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 10 }}>Shot chart</div>
-                <MyTeamShotChart zoneStats={computeShotZoneStats(off, currentTagCategories())} thresholds={shotChartThresholds} />
+                <MyTeamShotChart zoneStats={computeShotZoneStats(off, currentTagCategories())} thresholds={shotChartThresholds} onZoneClick={setShotZoneClip} />
               </div>
+            )}
+            {shotZoneClip && (
+              <ClipExportModal
+                playName={shotZoneClip}
+                sideLabel="Offense"
+                plays={shotsInZone(off, shotZoneClip)}
+                onClose={() => setShotZoneClip(null)}
+                category="offense"
+              />
             )}
 
             {/* Demandé par l'utilisateur : la partie Rebound Contest doit être dans Match
@@ -14589,7 +14670,7 @@ function useShotChartThresholds() {
   return { thresholds, save };
 }
 
-function HalfCourtShotChart({ zoneStats, size = 400, thresholds = DEFAULT_SHOT_CHART_THRESHOLDS }) {
+function HalfCourtShotChart({ zoneStats, size = 400, thresholds = DEFAULT_SHOT_CHART_THRESHOLDS, onZoneClick }) {
   const left = 110, right = 1000, top = 75, bottom = 915;
   const rimX = 552, rimY = 172, arcR = 358;
   const laneX0 = 460, laneX1 = 645, ftLineY = 410, ftCircleR = 92;
@@ -14624,19 +14705,29 @@ function HalfCourtShotChart({ zoneStats, size = 400, thresholds = DEFAULT_SHOT_C
     if (zone.openPct === null || zone.openPct === undefined) return base;
     return `${base} · +${Math.round(zone.openPct)}% Open`;
   }
+  // Demandé par l'utilisateur : cliquer sur le pourcentage d'une zone doit directement ouvrir
+  // les clips des tirs de cette zone — seulement si la zone a au moins un tir (sinon rien à
+  // montrer) et seulement si le parent a fourni onZoneClick (absent en PDF/print, où aucun clic
+  // n'est possible sur papier). Posé à la fois sur le fond coloré de la zone ET sur son chiffre,
+  // pour une zone de clic généreuse — "Corners" compte comme une seule zone malgré ses 2 coins
+  // physiques (déjà le cas pour les stats), donc les deux coins ouvrent les mêmes clips.
+  function zoneClickProps(name, zone) {
+    if (!onZoneClick || !zone || zone.attempted === 0) return { style: { cursor: "default" } };
+    return { onClick: () => onZoneClick(name), style: { cursor: "pointer" } };
+  }
 
   return (
     <svg viewBox={`0 0 ${totalW} ${totalH}`} preserveAspectRatio="xMidYMid meet" style={{ background: "#161B22", borderRadius: 12, width: "100%", maxWidth: W, height: "auto", display: "block" }}>
       {/* Fonds de zone — la couleur indique le niveau de réussite (vert/orange/rouge), plus
           le rôle de la zone (qui reste identifiable via son libellé). */}
-      <rect x={left + ox} y={arcJoinY + oy} width={right - left} height={bottom - arcJoinY} fill={zoneFill(front3?.pct, threePtThresholds, 0.8)} stroke="none" />
+      <rect x={left + ox} y={arcJoinY + oy} width={right - left} height={bottom - arcJoinY} fill={zoneFill(front3?.pct, threePtThresholds, 0.8)} stroke="none" {...zoneClickProps("Front 3", front3)} />
       <path
         d={`M ${left + ox} ${top + oy} L ${right + ox} ${top + oy} L ${right + ox} ${arcJoinY + oy} L ${cornerX1 + ox} ${arcJoinY + oy} A ${arcR} ${arcR} 0 0 1 ${cornerX0 + ox} ${arcJoinY + oy} L ${left + ox} ${arcJoinY + oy} Z`}
-        fill={zoneFill(midrange?.pct, threePtThresholds, 0.75)} stroke="none"
+        fill={zoneFill(midrange?.pct, threePtThresholds, 0.75)} stroke="none" {...zoneClickProps("Midrange", midrange)}
       />
-      <rect x={left + ox} y={top + oy} width={cornerX0 - left} height={arcJoinY - top} fill={zoneFill(corners?.pct, threePtThresholds, 0.8)} stroke="none" />
-      <rect x={cornerX1 + ox} y={top + oy} width={right - cornerX1} height={arcJoinY - top} fill={zoneFill(corners?.pct, threePtThresholds, 0.8)} stroke="none" />
-      <rect x={laneX0 + ox} y={top + oy} width={laneX1 - laneX0} height={ftLineY - top} fill={zoneFill(paint?.pct, paintThresholds, 0.8)} stroke="none" />
+      <rect x={left + ox} y={top + oy} width={cornerX0 - left} height={arcJoinY - top} fill={zoneFill(corners?.pct, threePtThresholds, 0.8)} stroke="none" {...zoneClickProps("Corner 3", corners)} />
+      <rect x={cornerX1 + ox} y={top + oy} width={right - cornerX1} height={arcJoinY - top} fill={zoneFill(corners?.pct, threePtThresholds, 0.8)} stroke="none" {...zoneClickProps("Corner 3", corners)} />
+      <rect x={laneX0 + ox} y={top + oy} width={laneX1 - laneX0} height={ftLineY - top} fill={zoneFill(paint?.pct, paintThresholds, 0.8)} stroke="none" {...zoneClickProps("Paint", paint)} />
 
       {/* Traits du terrain */}
       <rect x={left + ox} y={top + oy} width={right - left} height={bottom - top} fill="none" stroke={lineColor} strokeWidth={3} />
@@ -14650,27 +14741,37 @@ function HalfCourtShotChart({ zoneStats, size = 400, thresholds = DEFAULT_SHOT_C
       {/* Chiffres par zone — couleur fixe et lisible, la performance se lit sur le fond.
           Trois lignes : pourcentage, détail (tirs réussis/tentés + %Open), libellé de zone. */}
       <g fontFamily="Inter, sans-serif" textAnchor="middle">
-        <text x={rimX + ox} y={232 + oy} fontSize={48} fontWeight={800} fill={textColor}>{fmtPct(paint?.pct)}</text>
-        <text x={rimX + ox} y={261 + oy} fontSize={19} fontWeight={600} fill={textColor} opacity={0.9}>{detailLine(paint)}</text>
-        <text x={rimX + ox} y={288 + oy} fontSize={27} fontWeight={700} fill={textColor}>Paint</text>
+        <g {...zoneClickProps("Paint", paint)}>
+          <text x={rimX + ox} y={232 + oy} fontSize={48} fontWeight={800} fill={textColor}>{fmtPct(paint?.pct)}</text>
+          <text x={rimX + ox} y={261 + oy} fontSize={19} fontWeight={600} fill={textColor} opacity={0.9}>{detailLine(paint)}</text>
+          <text x={rimX + ox} y={288 + oy} fontSize={27} fontWeight={700} fill={textColor}>Paint</text>
+        </g>
 
         {/* BUG RÉEL CORRIGÉ (signalé par l'utilisateur) : repositionné pour rester bien DANS
             la zone bleue (Midrange) — l'espace utilisable y est étroit (entre le bas de la
             raquette et le point où l'arc à 3pts se referme), d'où une mise en page compacte. */}
-        <text x={rimX + ox} y={438 + oy} fontSize={34} fontWeight={800} fill={textColor}>{fmtPct(midrange?.pct)}</text>
-        <text x={rimX + ox} y={459 + oy} fontSize={14} fontWeight={600} fill={textColor} opacity={0.9}>{detailLine(midrange)}</text>
-        <text x={rimX + ox} y={479 + oy} fontSize={21} fontWeight={700} fill={textColor}>Midrange</text>
+        <g {...zoneClickProps("Midrange", midrange)}>
+          <text x={rimX + ox} y={438 + oy} fontSize={34} fontWeight={800} fill={textColor}>{fmtPct(midrange?.pct)}</text>
+          <text x={rimX + ox} y={459 + oy} fontSize={14} fontWeight={600} fill={textColor} opacity={0.9}>{detailLine(midrange)}</text>
+          <text x={rimX + ox} y={479 + oy} fontSize={21} fontWeight={700} fill={textColor}>Midrange</text>
+        </g>
 
-        <text x={155 + ox} y={152 + oy} fontSize={38} fontWeight={800} fill={textColor}>{fmtPct(corners?.pct)}</text>
-        <text x={155 + ox} y={178 + oy} fontSize={16} fontWeight={600} fill={textColor} opacity={0.9}>{corners && corners.attempted > 0 ? `${corners.made}/${corners.attempted}` : "no data"}</text>
-        <text x={155 + ox} y={202 + oy} fontSize={21} fontWeight={700} fill={textColor}>Corners</text>
-        <text x={950 + ox} y={152 + oy} fontSize={38} fontWeight={800} fill={textColor}>{fmtPct(corners?.pct)}</text>
-        <text x={950 + ox} y={178 + oy} fontSize={16} fontWeight={600} fill={textColor} opacity={0.9}>{corners && corners.attempted > 0 ? `${corners.made}/${corners.attempted}` : "no data"}</text>
-        <text x={950 + ox} y={202 + oy} fontSize={21} fontWeight={700} fill={textColor}>Corners</text>
+        <g {...zoneClickProps("Corner 3", corners)}>
+          <text x={155 + ox} y={152 + oy} fontSize={38} fontWeight={800} fill={textColor}>{fmtPct(corners?.pct)}</text>
+          <text x={155 + ox} y={178 + oy} fontSize={16} fontWeight={600} fill={textColor} opacity={0.9}>{corners && corners.attempted > 0 ? `${corners.made}/${corners.attempted}` : "no data"}</text>
+          <text x={155 + ox} y={202 + oy} fontSize={21} fontWeight={700} fill={textColor}>Corners</text>
+        </g>
+        <g {...zoneClickProps("Corner 3", corners)}>
+          <text x={950 + ox} y={152 + oy} fontSize={38} fontWeight={800} fill={textColor}>{fmtPct(corners?.pct)}</text>
+          <text x={950 + ox} y={178 + oy} fontSize={16} fontWeight={600} fill={textColor} opacity={0.9}>{corners && corners.attempted > 0 ? `${corners.made}/${corners.attempted}` : "no data"}</text>
+          <text x={950 + ox} y={202 + oy} fontSize={21} fontWeight={700} fill={textColor}>Corners</text>
+        </g>
 
-        <text x={rimX + ox} y={648 + oy} fontSize={44} fontWeight={800} fill={textColor}>{fmtPct(front3?.pct)}</text>
-        <text x={rimX + ox} y={676 + oy} fontSize={16} fontWeight={600} fill={textColor} opacity={0.9}>{detailLine(front3)}</text>
-        <text x={rimX + ox} y={700 + oy} fontSize={26} fontWeight={700} fill={textColor}>Front 3</text>
+        <g {...zoneClickProps("Front 3", front3)}>
+          <text x={rimX + ox} y={648 + oy} fontSize={44} fontWeight={800} fill={textColor}>{fmtPct(front3?.pct)}</text>
+          <text x={rimX + ox} y={676 + oy} fontSize={16} fontWeight={600} fill={textColor} opacity={0.9}>{detailLine(front3)}</text>
+          <text x={rimX + ox} y={700 + oy} fontSize={26} fontWeight={700} fill={textColor}>Front 3</text>
+        </g>
       </g>
     </svg>
   );
@@ -14848,7 +14949,7 @@ function useZoneShapes(context) {
 // Graphique générique : dessine le terrain de l'onglet Draw puis colore/chiffre chaque forme
 // de `shapes` selon les stats de sa zone (zoneStats[s.zone]) — remplace le rendu 4-zones figé
 // de HalfCourtShotChart pour tout contexte dont les zones ont été personnalisées.
-function ShapesShotChart({ zoneStats, shapes, thresholds = DEFAULT_SHOT_CHART_THRESHOLDS, size = 380 }) {
+function ShapesShotChart({ zoneStats, shapes, thresholds = DEFAULT_SHOT_CHART_THRESHOLDS, size = 380, onZoneClick }) {
   const textColor = "#F3F1EA";
   const threePtTh = thresholds.threePt, paintTh = thresholds.paint;
   // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "tu as enlevé les couleurs") : le code HTML que
@@ -14876,6 +14977,12 @@ function ShapesShotChart({ zoneStats, shapes, thresholds = DEFAULT_SHOT_CHART_TH
     return /three|corner/i.test(name || "") ? threePtTh : paintTh;
   };
   const fmtPct = v => v === null || v === undefined ? "–" : `${Math.round(v)}%`;
+  // Demandé par l'utilisateur : cliquer sur le pourcentage d'une zone ouvre directement ses clips
+  // (même logique que HalfCourtShotChart, voir son zoneClickProps) — absent en PDF/print.
+  function zoneClickProps(zone, st) {
+    if (!onZoneClick || !st || st.attempted === 0) return { style: { cursor: "default" } };
+    return { onClick: () => onZoneClick(zone), style: { cursor: "pointer" } };
+  }
   const courtMarkup = drawCourtSvg({ line: "#D8DCE2", court: "none" }, false, false);
   // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : le score d'une zone répété une fois par forme) :
   // une même zone peut être composée de plusieurs formes (ex. "Three Left" = 2 rectangles) — un
@@ -14900,9 +15007,9 @@ function ShapesShotChart({ zoneStats, shapes, thresholds = DEFAULT_SHOT_CHART_TH
           const st = zoneStats?.[s.zone];
           const rgb = zoneRGB(st?.pct, thFor(s.zone, st));
           const fill = `rgba(${rgb},0.55)`, stroke = `rgba(${rgb},0.95)`;
-          if (s.type === "rect") return <rect key={s.id} x={s.x} y={s.y} width={s.w} height={s.h} fill={fill} stroke={stroke} strokeWidth={1.5} />;
-          if (s.type === "circle") return <circle key={s.id} cx={s.cx} cy={s.cy} r={s.r} fill={fill} stroke={stroke} strokeWidth={1.5} />;
-          return <path key={s.id} d={s.type === "poly" ? szPolyPath(s) : szSemicirclePath(s)} fill={fill} stroke={stroke} strokeWidth={1.5} />;
+          if (s.type === "rect") return <rect key={s.id} x={s.x} y={s.y} width={s.w} height={s.h} fill={fill} stroke={stroke} strokeWidth={1.5} {...zoneClickProps(s.zone, st)} />;
+          if (s.type === "circle") return <circle key={s.id} cx={s.cx} cy={s.cy} r={s.r} fill={fill} stroke={stroke} strokeWidth={1.5} {...zoneClickProps(s.zone, st)} />;
+          return <path key={s.id} d={s.type === "poly" ? szPolyPath(s) : szSemicirclePath(s)} fill={fill} stroke={stroke} strokeWidth={1.5} {...zoneClickProps(s.zone, st)} />;
         })}
       </g>
       <g dangerouslySetInnerHTML={{ __html: courtMarkup }} />
@@ -14911,7 +15018,7 @@ function ShapesShotChart({ zoneStats, shapes, thresholds = DEFAULT_SHOT_CHART_TH
           const st = zoneStats?.[zone];
           const fs = Math.max(9, Math.min(22, Math.min(w, h) / 4));
           return (
-            <g key={zone}>
+            <g key={zone} {...zoneClickProps(zone, st)}>
               <text x={cx} y={cy - fs * 0.35} fontSize={fs * 1.3} fontWeight={800} fill={textColor}>{fmtPct(st?.pct)}</text>
               <text x={cx} y={cy + fs * 0.75} fontSize={fs * 0.55} fontWeight={600} fill={textColor} opacity={0.85}>{st && st.attempted > 0 ? `${st.made}/${st.attempted}` : "no data"}</text>
             </g>
@@ -14926,13 +15033,13 @@ function ShapesShotChart({ zoneStats, shapes, thresholds = DEFAULT_SHOT_CHART_TH
 function MyTeamShotChart(props) {
   const [shapes] = useZoneShapes("my_team");
   if (!shapes) return <HalfCourtShotChart {...props} />;
-  return <ShapesShotChart zoneStats={props.zoneStats} shapes={shapes} thresholds={props.thresholds} size={props.size} />;
+  return <ShapesShotChart zoneStats={props.zoneStats} shapes={shapes} thresholds={props.thresholds} size={props.size} onZoneClick={props.onZoneClick} />;
 }
 // "Scouting Observation" : remplace tout de suite le graphique 4-zones par le découpage à 14
 // zones (par défaut celui construit dans l'éditeur, ou la version personnalisée enregistrée).
 function ScoutingShotChart(props) {
   const [shapes] = useZoneShapes("scouting");
-  return <ShapesShotChart zoneStats={props.zoneStats} shapes={shapes || DEFAULT_SCOUTING_ZONES} thresholds={props.thresholds} size={props.size} />;
+  return <ShapesShotChart zoneStats={props.zoneStats} shapes={shapes || DEFAULT_SCOUTING_ZONES} thresholds={props.thresholds} size={props.size} onZoneClick={props.onZoneClick} />;
 }
 
 // HTML complet de l'outil de dessin de zones (le même que l'artifact fourni au coach),
@@ -16037,7 +16144,7 @@ function ScoutingCollective({ collective, onSave, isCoach }) {
   );
 }
 
-function ScoutingPlayerForm({ initial, onSave, onCancel, busy, teamName }) {
+function ScoutingPlayerForm({ initial, onSave, onCancel, busy, teamName, onChange }) {
   const [firstName, setFirstName] = useState(initial?.firstName || "");
   const [lastName, setLastName] = useState(initial?.lastName || "");
   const [jersey, setJersey] = useState(initial?.jersey || "");
@@ -16089,6 +16196,14 @@ function ScoutingPlayerForm({ initial, onSave, onCancel, busy, teamName }) {
   function addHighlight() { setHighlights(h => [...h, { label: "", value: "" }]); }
   function updateHighlight(i, field, v) { setHighlights(h => h.map((x, j) => j === i ? { ...x, [field]: v } : x)); }
   function removeHighlight(i) { setHighlights(h => h.filter((_, j) => j !== i)); }
+
+  // Demandé par l'utilisateur : voir la fiche se mettre à jour en direct pendant qu'on modifie
+  // le formulaire, plutôt que d'attendre d'avoir cliqué "Save" pour voir le résultat — même forme
+  // d'objet que celle envoyée à onSave.
+  useEffect(() => {
+    if (!onChange) return;
+    onChange({ ...initial, id: initial?.id, firstName, lastName, jersey, position, plan, closeOut, height, handedness, ratings, highlights, photo });
+  }, [firstName, lastName, jersey, position, plan, closeOut, height, handedness, ratings, highlights, photo]);
 
   return (
     <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 18, marginBottom: 20 }}>
@@ -16211,51 +16326,37 @@ function ScoutingPlayerForm({ initial, onSave, onCancel, busy, teamName }) {
   );
 }
 
-const STAT_SHAPES = ["circle", "hexagon", "diamond", "square", "triangle"];
-function shapeForLabel(label) {
-  let h = 0;
-  for (const c of String(label || "")) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return STAT_SHAPES[h % STAT_SHAPES.length];
-}
+// Demandé par l'utilisateur : les badges en formes géométriques variées (cercle/losange/
+// hexagone/triangle/carré, choisies au hasard par un hash du libellé) étaient "moches et pas
+// très lisibles" — le losange et le triangle en particulier n'offraient quasiment aucune place
+// au texte, qui finissait par se couper ("Frequen cy"). Remplacé par une carte rectangulaire
+// unique, dans le même esprit que les tuiles de stats utilisées ailleurs sur le site (StatPill) :
+// beaucoup plus de place pour le libellé, quelle que soit sa longueur.
 function StatShapeBadge({ label, value, size = 74, fontScale = 1, color = TEAL }) {
-  const shape = shapeForLabel(label);
-  const c = size / 2;
-  const shapes = {
-    circle: <circle cx={c} cy={c} r={c - 3} />,
-    square: <rect x={5} y={5} width={size - 10} height={size - 10} rx={6} />,
-    diamond: <polygon points={`${c},4 ${size - 4},${c} ${c},${size - 4} 4,${c}`} />,
-    triangle: <polygon points={`${c},4 ${size - 5},${size - 8} 5,${size - 8}`} />,
-    hexagon: <polygon points={`${c},2 ${size - 3},${c * 0.5} ${size - 3},${c * 1.5} ${c},${size - 2} 3,${c * 1.5} 3,${c * 0.5}`} />,
-  };
-  // La police suit la taille réelle du badge (base calibrée pour 74px), puis se réduit encore
-  // jusqu'à ce que valeur + libellé tiennent dans la zone utile de la forme (le losange et le
-  // triangle ont moins de place que le carré) : la stat reste toujours visible en entier.
+  const w = Math.round(size * 1.55), h = Math.round(size * 0.8);
+  // La police suit la taille réelle de la carte (base calibrée pour 74px), puis se réduit encore
+  // si jamais la valeur ou le libellé ne tiennent pas (très long libellé) : la stat reste
+  // toujours visible en entier.
   const innerRef = useRef(null), valRef = useRef(null), labRef = useRef(null);
-  const box = { circle: [0.72, 0.62], square: [0.84, 0.8], diamond: [0.6, 0.52], triangle: [0.5, 0.4], hexagon: [0.82, 0.74] }[shape];
   const k = (size / 74) * fontScale;
   useLayoutEffect(() => {
     const inner = innerRef.current, v = valRef.current, l = labRef.current;
     if (!inner || !v || !l) return;
     let f = 1;
-    const apply = () => { v.style.fontSize = (14 * k * f) + "px"; l.style.fontSize = (8 * k * f) + "px"; };
+    const apply = () => { v.style.fontSize = (19 * k * f) + "px"; l.style.fontSize = (9.5 * k * f) + "px"; };
     apply();
     for (let i = 0; i < 20; i++) {
-      const tooWide = inner.scrollWidth > inner.clientWidth + 0.5 || v.scrollWidth > inner.clientWidth + 0.5 || l.scrollWidth > inner.clientWidth + 0.5;
+      const tooWide = v.scrollWidth > inner.clientWidth + 0.5;
       const tooTall = inner.scrollHeight > inner.clientHeight + 0.5;
       if (!tooWide && !tooTall) break;
       f *= 0.92; apply();
     }
   });
   return (
-    <div style={{ position: "relative", width: size, height: size, flexShrink: 0 }}>
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ position: "absolute", inset: 0 }}>
-        <g fill={color} stroke="#03231F" strokeWidth={1.5}>{shapes[shape]}</g>
-      </svg>
-      <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: shape === "triangle" ? "flex-end" : "center", justifyContent: "center", paddingBottom: shape === "triangle" ? size * 0.12 : 0 }}>
-        <div ref={innerRef} style={{ width: size * box[0], height: size * box[1], display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", overflow: "hidden" }}>
-          <div ref={valRef} style={{ fontWeight: 800, fontSize: 14 * k, color: "#03231F", lineHeight: 1.1, whiteSpace: "nowrap" }}>{value}</div>
-          <div ref={labRef} style={{ fontSize: 8 * k, fontWeight: 700, color: "#03231F", lineHeight: 1.1, overflowWrap: "anywhere" }}>{label}</div>
-        </div>
+    <div style={{ width: w, height: h, minHeight: h, borderRadius: 10, background: "rgba(8,11,16,0.82)", border: `1px solid ${color}55`, borderLeft: `3px solid ${color}`, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", padding: "0 10px", boxSizing: "border-box" }}>
+      <div ref={innerRef} style={{ width: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", overflow: "hidden" }}>
+        <div ref={valRef} style={{ fontWeight: 800, fontSize: 19 * k, color, lineHeight: 1.1, whiteSpace: "nowrap" }}>{value}</div>
+        <div ref={labRef} style={{ fontSize: 9.5 * k, fontWeight: 700, color: "#C7CCD4", letterSpacing: "0.03em", textTransform: "uppercase", lineHeight: 1.2, marginTop: 3, overflowWrap: "anywhere" }}>{label}</div>
       </div>
     </div>
   );
@@ -16455,8 +16556,12 @@ function ScoutingPlayerCard({ player, isCoach, bgPhoto, bgDarkness, bgStretch, t
   function autoFitBadgeSize(count, preferredSize) {
     if (count === 0) return preferredSize;
     let size = preferredSize;
-    const perRow = (s) => Math.max(1, Math.floor((highlightsBoxWpx + highlightsGap) / (s + highlightsGap)));
-    const fitsHeight = (s) => Math.ceil(count / perRow(s)) * (s + highlightsGap) - highlightsGap <= highlightsAvailableHpx;
+    // Les cartes rectangulaires de StatShapeBadge font size*1.55 de large sur size*0.8 de haut
+    // (pas un carré de size×size) — il faut utiliser ce VRAI encombrement ici, sinon le calcul
+    // sous-estime la largeur réelle et peut laisser une rangée déborder du cadre de la carte.
+    const badgeW = (s) => s * 1.55, badgeH = (s) => s * 0.8;
+    const perRow = (s) => Math.max(1, Math.floor((highlightsBoxWpx + highlightsGap) / (badgeW(s) + highlightsGap)));
+    const fitsHeight = (s) => Math.ceil(count / perRow(s)) * (badgeH(s) + highlightsGap) - highlightsGap <= highlightsAvailableHpx;
     while (size > badgeMinSize && !fitsHeight(size)) size -= 2;
     return Math.max(badgeMinSize, size);
   }
@@ -20093,6 +20198,10 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
   const report = useScoutingReport(selectedTeam || null);
   const [subtab, setSubtab] = useState("collectif"); // ouvre directement sur "Collective" (demandé par l'utilisateur)
   const [editing, setEditing] = useState(null); // null | "new" | player object
+  // Demandé par l'utilisateur : voir la fiche se mettre à jour en direct pendant qu'il modifie
+  // le formulaire (Individual), sans attendre d'avoir cliqué "Save" — alimenté par l'onChange du
+  // formulaire ci-dessous, réinitialisé à chaque ouverture/fermeture/sauvegarde du formulaire.
+  const [livePreview, setLivePreview] = useState(null);
   const [confirmDeletePlayerId, setConfirmDeletePlayerId] = useState(null);
   const [busy, setBusy] = useState(false);
   // Le logo est le MÊME que celui déjà géré dans "Manage teams" (pas une copie séparée) — on
@@ -20346,13 +20455,22 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
                 </div>
               )}
               {editing && (
-                <ScoutingPlayerForm
-                  teamName={selectedTeam}
-                  initial={editing === "new" ? null : editing}
-                  busy={busy}
-                  onCancel={() => setEditing(null)}
-                  onSave={async (player) => { setBusy(true); await report.savePlayer(player); setBusy(false); setEditing(null); }}
-                />
+                <>
+                  <ScoutingPlayerForm
+                    teamName={selectedTeam}
+                    initial={editing === "new" ? null : editing}
+                    busy={busy}
+                    onCancel={() => { setEditing(null); setLivePreview(null); }}
+                    onChange={setLivePreview}
+                    onSave={async (player) => { setBusy(true); await report.savePlayer(player); setBusy(false); setEditing(null); setLivePreview(null); }}
+                  />
+                  {livePreview && (
+                    <div style={{ marginBottom: 20 }}>
+                      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 8 }}>Live preview</div>
+                      <ScoutingPlayerCard player={livePreview} isCoach={false} bgPhoto={teamBg?.photo} bgDarkness={teamBg?.darkness} bgStretch={teamBg?.stretch} teamLogo={teamLogo} chartScale={displaySettings?.chartScale} layout={scoutingLayout} onEdit={() => {}} onDelete={() => {}} />
+                    </div>
+                  )}
+                </>
               )}
               {report.players.length === 0 && !editing ? (
                 <EmptyState text="No player scouted yet." />
@@ -20917,6 +21035,9 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
   // Demandé par l'utilisateur : clips vidéo reliés à chaque case du Box Score FFBB (Assists,
   // Rebonds, Interceptions, Contres, Pertes de balle) — voir ROLE_CLIP_MAP / rolePlaysForPlayer.
   const [roleClipModal, setRoleClipModal] = useState(null);
+  // Demandé par l'utilisateur : cliquer sur le pourcentage d'une zone de la shot map de ce
+  // joueur ouvre directement les clips des tirs de cette zone.
+  const [shotZoneClip, setShotZoneClip] = useState(null);
   const combinedPlays = useMemo(() => [...off, ...def], [off, def]);
   const { map: tagMap, setTag: setTagDecision } = useObservationPlayerTagMap(teamName);
   // Stats FFBB chargées à l'ouverture si la fiche n'en a pas encore : { [idJoueur]: stats | "loading" | "error:..." }
@@ -21048,7 +21169,7 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
             <div style={{ background: INK, border: `1px solid ${LINE}`, borderRadius: 14, padding: 22, maxWidth: 1200, width: "100%" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
                 <div style={{ fontSize: 17, fontWeight: 800, color: PAPER }}>{[openPlayer.firstName, openPlayer.lastName].filter(Boolean).join(" ")}{openPlayer.jersey ? ` #${openPlayer.jersey}` : ""}</div>
-                <button onClick={() => setOpenPlayer(null)} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer" }}><X size={20} /></button>
+                <button onClick={() => { setOpenPlayer(null); setShotZoneClip(null); }} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer" }}><X size={20} /></button>
               </div>
               {(() => { const live = ffbbLive[openPlayer.id]; const stats = (live && typeof live === "object" ? live : null) || openPlayer.ffbbStats; return <FfbbBoxScoreTiles teammates={rosterStats ? [...rosterStats.filter(x => !ffbbSamePerson(openPlayer, x.fp)).map(x => x.st), stats] : [...players.filter(p => p.id !== openPlayer.id).map(p => p.ffbbStats), stats]} stats={stats} loading={!stats && (live === "loading" || live === undefined)} error={typeof live === "string" && live.startsWith("error:") ? live.slice(6) : ""} roleClipCounts={roleClipCounts} onRoleClipClick={openRoleClips} />; })()}
               {/* Demandé par l'utilisateur : shot map PAR JOUEUR dans Scouting Observation (jusqu'ici
@@ -21061,10 +21182,19 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
                 return hasShotData ? (
                   <div style={{ marginTop: 16, marginBottom: 16 }}>
                     <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 10 }}>Shot chart</div>
-                    <ScoutingShotChart zoneStats={zoneStats} size={380} />
+                    <ScoutingShotChart zoneStats={zoneStats} size={380} onZoneClick={setShotZoneClip} />
                   </div>
                 ) : null;
               })()}
+              {shotZoneClip && (
+                <ClipExportModal
+                  playName={shotZoneClip}
+                  sideLabel="Offense"
+                  plays={shotsInZone(playerOff, shotZoneClip)}
+                  onClose={() => setShotZoneClip(null)}
+                  category="offense"
+                />
+              )}
               {playerOff.length + playerDef.length > 0
                 ? <OffenseDefenseBreakdown off={playerOff} def={playerDef} categories={categories} enableClipExport clipGrouping={clipGrouping} detailTables={false} enableHandFilter context="players" />
                 : <EmptyState text="No tagged action for this player in the observation yet." />}
@@ -22648,14 +22778,28 @@ function ReboundContestSettings() {
   function removeCategory(idx) {
     setDraftCats(cats => cats.filter((_, i) => i !== idx));
   }
+  // Demandé par l'utilisateur : pouvoir changer l'ordre des catégories (ex. éviter
+  // attaque/défense/attaque/défense en alternance) — l'affichage suit déjà exactement l'ordre
+  // de ce tableau partout (ScreenContestTab/ReboundContestTab itèrent sur `categories` tel quel),
+  // donc réordonner ici suffit, aucun changement ailleurs n'est nécessaire.
+  function moveCategory(idx, dir) {
+    setDraftCats(cats => {
+      const j = idx + dir;
+      if (j < 0 || j >= cats.length) return cats;
+      const next = [...cats];
+      [next[idx], next[j]] = [next[j], next[idx]];
+      return next;
+    });
+  }
 
   return (
     <div>
       <SectionTitle eyebrow="Settings" title="Rebound Contest" />
       <div style={{ fontSize: 12.5, color: "#8B93A1", marginBottom: 16, maxWidth: 600 }}>
         Rename the tab itself, and for each category, its label, the words recognized in the
-        imported file's "button" column, and the description of each point value. Add or remove
-        categories entirely if needed. Specific to this team.
+        imported file's "button" column, and the description of each point value. Add, remove or
+        reorder categories entirely if needed (the order here is the display order). Specific to
+        this team.
       </div>
 
       <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5, color: "#8B93A1", marginBottom: 20, maxWidth: 280 }}>
@@ -22681,6 +22825,10 @@ function ReboundContestSettings() {
                 <input value={cat.matchValues.join(", ")} onChange={e => updateMatchValues(i, e.target.value)}
                   style={{ padding: "7px 10px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontFamily: "inherit" }} />
               </label>
+              <div style={{ display: "flex", gap: 2, alignSelf: "flex-end" }}>
+                <button onClick={() => moveCategory(i, -1)} disabled={i === 0} title="Move up" style={{ background: "none", border: "none", color: i === 0 ? "#3A4150" : "#8B93A1", cursor: i === 0 ? "default" : "pointer", display: "flex", padding: 2 }}><ChevronUp size={15} /></button>
+                <button onClick={() => moveCategory(i, 1)} disabled={i === draftCats.length - 1} title="Move down" style={{ background: "none", border: "none", color: i === draftCats.length - 1 ? "#3A4150" : "#8B93A1", cursor: i === draftCats.length - 1 ? "default" : "pointer", display: "flex", padding: 2 }}><ChevronDown size={15} /></button>
+              </div>
               {confirmRemoveIdx === i ? (
                 <div style={{ display: "flex", gap: 6, alignSelf: "flex-end" }}>
                   <button onClick={() => { removeCategory(i); setConfirmRemoveIdx(null); }} style={{ padding: "7px 12px", background: RED, border: "none", borderRadius: 7, color: "#fff", cursor: "pointer", fontFamily: "inherit", fontSize: 12 }}>Confirm</button>
@@ -22738,14 +22886,28 @@ function ScreenContestSettings() {
   function removeCategory(idx) {
     setDraftCats(cats => cats.filter((_, i) => i !== idx));
   }
+  // Demandé par l'utilisateur : pouvoir changer l'ordre des catégories (ex. éviter
+  // attaque/défense/attaque/défense en alternance) — l'affichage suit déjà exactement l'ordre
+  // de ce tableau partout (ScreenContestTab/ReboundContestTab itèrent sur `categories` tel quel),
+  // donc réordonner ici suffit, aucun changement ailleurs n'est nécessaire.
+  function moveCategory(idx, dir) {
+    setDraftCats(cats => {
+      const j = idx + dir;
+      if (j < 0 || j >= cats.length) return cats;
+      const next = [...cats];
+      [next[idx], next[j]] = [next[j], next[idx]];
+      return next;
+    });
+  }
 
   return (
     <div>
       <SectionTitle eyebrow="Settings" title="Screen Contest" />
       <div style={{ fontSize: 12.5, color: "#8B93A1", marginBottom: 16, maxWidth: 600 }}>
         Rename the tab itself, and for each category, its label, the words recognized in the
-        imported file's "button" column, and the description of each point value. Add or remove
-        categories entirely if needed. Specific to this team.
+        imported file's "button" column, and the description of each point value. Add, remove or
+        reorder categories entirely if needed (the order here is the display order). Specific to
+        this team.
       </div>
 
       <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5, color: "#8B93A1", marginBottom: 20, maxWidth: 280 }}>
@@ -22771,6 +22933,10 @@ function ScreenContestSettings() {
                 <input value={cat.matchValues.join(", ")} onChange={e => updateMatchValues(i, e.target.value)}
                   style={{ padding: "7px 10px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontFamily: "inherit" }} />
               </label>
+              <div style={{ display: "flex", gap: 2, alignSelf: "flex-end" }}>
+                <button onClick={() => moveCategory(i, -1)} disabled={i === 0} title="Move up" style={{ background: "none", border: "none", color: i === 0 ? "#3A4150" : "#8B93A1", cursor: i === 0 ? "default" : "pointer", display: "flex", padding: 2 }}><ChevronUp size={15} /></button>
+                <button onClick={() => moveCategory(i, 1)} disabled={i === draftCats.length - 1} title="Move down" style={{ background: "none", border: "none", color: i === draftCats.length - 1 ? "#3A4150" : "#8B93A1", cursor: i === draftCats.length - 1 ? "default" : "pointer", display: "flex", padding: 2 }}><ChevronDown size={15} /></button>
+              </div>
               {confirmRemoveIdx === i ? (
                 <div style={{ display: "flex", gap: 6, alignSelf: "flex-end" }}>
                   <button onClick={() => { removeCategory(i); setConfirmRemoveIdx(null); }} style={{ padding: "7px 12px", background: RED, border: "none", borderRadius: 7, color: "#fff", cursor: "pointer", fontFamily: "inherit", fontSize: 12 }}>Confirm</button>
@@ -25123,6 +25289,9 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
   const defaultTeamSubtab = isCoach ? "classement" : ((TEAM_SUBTAB_ORDER.find(([, key]) => v[key]) || ["classement"])[0]);
   const [subtab, setSubtab] = useState(defaultTeamSubtab);
   const [exportReport, setExportReport] = useState(null);
+  // Demandé par l'utilisateur : cliquer sur le pourcentage d'une zone de la shot map (onglet
+  // Advanced) ouvre directement les clips des tirs de cette zone.
+  const [shotZoneClip, setShotZoneClip] = useState(null);
 
   // Colonnes de stats communes à afficher (hors points, déjà en tête) : les 3 plus fréquentes
   // parmi tous les joueurs ayant un box score (au-delà, le tableau Standings devient illisible —
@@ -25223,8 +25392,17 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
           {(teamOff.length > 0 || teamDef.length > 0) && (
             <div style={{ marginTop: 16, marginBottom: 16 }}>
               <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 10 }}>Team shot chart</div>
-              <MyTeamShotChart zoneStats={computeShotZoneStats(teamOff, currentTagCategories())} thresholds={shotChartThresholds} />
+              <MyTeamShotChart zoneStats={computeShotZoneStats(teamOff, currentTagCategories())} thresholds={shotChartThresholds} onZoneClick={setShotZoneClip} />
             </div>
+          )}
+          {shotZoneClip && (
+            <ClipExportModal
+              playName={shotZoneClip}
+              sideLabel="Offense"
+              plays={shotsInZone(teamOff, shotZoneClip)}
+              onClose={() => setShotZoneClip(null)}
+              category="offense"
+            />
           )}
         </>
       )}
