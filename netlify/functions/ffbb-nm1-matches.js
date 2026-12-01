@@ -34,12 +34,13 @@ function substitutionStats(pbp, tno) {
     if (e.subType === "out") g.out++;
   });
   const list = Object.values(groups).filter(g => g.out > 0);
+  // byPeriod : nombre de changements DANS CHAQUE quart-temps (demandé par l'utilisateur — pas une
+  // moyenne globale par quart-temps, le détail Q1/Q2/Q3/Q4/prolongation(s) séparément).
   const byPeriod = {};
   list.forEach(g => { byPeriod[g.period] = (byPeriod[g.period] || 0) + 1; });
-  const periods = Object.keys(byPeriod).map(Number);
   const sizeDist = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
   list.forEach(g => { if (sizeDist[g.out] !== undefined) sizeDist[g.out]++; });
-  return { total: list.length, periodsPlayed: periods.length ? Math.max(...periods) : 0, sizeDist };
+  return { total: list.length, byPeriod, sizeDist };
 }
 
 // Matchs joués listés dans le calendrier d'une page (même bloc "display-games" sur toutes les pages) :
