@@ -17832,6 +17832,11 @@ const REP_GROUPS = [
   ["PLAYMAKING", ["pts", "pd", "padbp", "pctpad", "poss", "ortg"]],
   ["SHOOTING", ["pct2", "t2", "pct3", "t3", "pctlf", "efg", "ts", "pct3tst", "pct3poss", "ftafga"]],
   ["LIVESTATS", ["fbPts", "fbPtsPct", "scPts", "scPtsPct", "toPts", "toPtsPct", "benchPts", "benchPtsPct", "paintPts", "paintPtsPct"]],
+  // Demandé par l'utilisateur : affiché sur l'écran "General stats" (RsGeneralStats, qui réutilise
+  // REP_GROUPS tel quel), mais PAS dans l'export PDF — les 2 boucles de dessin PDF qui parcourent
+  // REP_GROUPS (sectionStart "General stats" et "Stats comparison", voir plus bas) sautent donc
+  // explicitement ce groupe par son titre.
+  ["SUBSTITUTIONS", ["subsTotal", "subsPerQuarter", "subs1", "subs2", "subs3", "subs4", "subs5"]],
   ["REBOUNDING", ["rt", "ro", "pctro", "pctrd"]],
   ["DEFENSE", ["ptse", "drtg", "int", "ct", "fte"]],
   ["ADVANCED", ["nrtg", "blk100", "stl100"]],
@@ -18619,6 +18624,7 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
   const colW = (W - 2 * M - 24) / 2;
   let ys = [yGS, yGS];
   REP_GROUPS.forEach(([title, keys]) => {
+    if (title === "SUBSTITUTIONS") return; // demandé par l'utilisateur : jamais dans l'export PDF
     const validKeys = keys.filter(k => { const sc = SCOUT_STAT_SCHEMA.find(s => s.key === k); const v = t.stats[k]; return sc && v !== undefined && v !== null && !isNaN(v); });
     if (!validKeys.length) return;
     const need = 8 + validKeys.length * 19 + 14;
@@ -18747,6 +18753,7 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
     const rcol = r => (r && r.rank <= 5 ? [REP.GRN, REP.WHITE] : r && r.rank > r.total - 5 ? [REP.RED, REP.WHITE] : [REP.GREY, REP.WHITE]);
     let y = y6 + 40;
     REP_GROUPS.forEach(([title, keys]) => {
+      if (title === "SUBSTITUTIONS") return; // demandé par l'utilisateur : jamais dans l'export PDF
       const list = keys.filter(k => ourStats[k] !== undefined && t.stats[k] !== undefined);
       if (!list.length) return;
       const need = 12 + list.length * 17 + 6;
