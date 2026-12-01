@@ -22192,7 +22192,11 @@ async function syncLeagueLivestats() {
   const res = await fetch("/.netlify/functions/ffbb-nm1-matches?mode=league");
   const list = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(list.error || "FFBB league matches unavailable (" + res.status + ").");
-  const queue = (list.matches || []).filter(m => m.livestat && !games[m.id]);
+  // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : le groupe "Substitutions" n'apparaissait jamais,
+  // même après redéploiement) : un match déjà en cache (games[m.id] déjà rempli par une synchro
+  // AVANT l'ajout des changements) n'était jamais réessayé, donc ne récupérait jamais son champ
+  // "subs" — on force maintenant un réessai tant qu'il manque sur l'une des deux équipes.
+  const queue = (list.matches || []).filter(m => m.livestat && (!games[m.id] || !games[m.id].teams || games[m.id].teams.some(t => t.subs == null)));
   let added = 0;
   await Promise.all([0, 1, 2, 3, 4].map(async () => {
     while (queue.length) {
