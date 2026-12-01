@@ -18,6 +18,30 @@ function decodeEntities(s) {
 const strip = s => decodeEntities(String(s).replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
 export const norm = s => String(s).normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
 
+// Demandé par l'utilisateur : nombre de changements (substitutions) par match, par quart-temps, et
+// par taille de changement simultané (1 à 5 joueurs) — calculé directement depuis le play-by-play
+// LiveStats (pbp, entrées "substitution" avec subType "in"/"out"), qui porte déjà ce détail minute
+// par minute (contrairement aux box scores, agrégés en fin de match, qui ne le contiennent pas).
+// Un "changement" = tous les joueurs sortis au même moment (même période + même temps de jeu "gt")
+// pour l'équipe concernée ; sa taille = nombre de joueurs sortis simultanément (jamais plus de 5,
+// une équipe n'ayant que 5 joueurs sur le terrain).
+function substitutionStats(pbp, tno) {
+  const groups = {};
+  (pbp || []).forEach(e => {
+    if (e.actionType !== "substitution" || e.tno !== tno) return;
+    const key = e.period + "|" + e.gt;
+    const g = groups[key] || (groups[key] = { period: e.period, out: 0 });
+    if (e.subType === "out") g.out++;
+  });
+  const list = Object.values(groups).filter(g => g.out > 0);
+  const byPeriod = {};
+  list.forEach(g => { byPeriod[g.period] = (byPeriod[g.period] || 0) + 1; });
+  const periods = Object.keys(byPeriod).map(Number);
+  const sizeDist = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  list.forEach(g => { if (sizeDist[g.out] !== undefined) sizeDist[g.out]++; });
+  return { total: list.length, periodsPlayed: periods.length ? Math.max(...periods) : 0, sizeDist };
+}
+
 // Matchs joués listés dans le calendrier d'une page (même bloc "display-games" sur toutes les pages) :
 // [{ id, slug, date: "JJ/MM", home, away, scoreHome, scoreAway }]
 export function parseSchedule(html) {
@@ -241,7 +265,8 @@ export const handler = async (event) => {
       return { statusCode: 200, headers, body: JSON.stringify({ fetchedAt: new Date().toISOString(), matches }) };
     }
     // ?mode=livestat&id=<id FIBA LiveStats> -> proxy serveur (CORS) de fibalivestats.dcd.shared.geniussports.com,
-    // réduit aux 2 équipes + points contre-attaque / 2e chance / après balles perdues / banc / intérieurs.
+    // réduit aux 2 équipes + points contre-attaque / 2e chance / après balles perdues / banc / intérieurs
+    // + changements (substitutions, voir substitutionStats ci-dessous).
     // Un match non diffusé (page "difficultés techniques") a un score nul des deux côtés -> traité comme indisponible.
     if (q.mode === "livestat" && q.id) {
       const lid = String(q.id).replace(/[^0-9]/g, "");
@@ -249,7 +274,7 @@ export const handler = async (event) => {
       const r = await fetch(`https://fibalivestats.dcd.shared.geniussports.com/data/${lid}/data.json`, { headers: UA });
       if (!r.ok) return { statusCode: 502, headers, body: JSON.stringify({ error: "LiveStats answered " + r.status }) };
       const d = await r.json().catch(() => null);
-      const teams = d && d.tm ? ["1", "2"].map(k => d.tm[k]).filter(Boolean).map(tm => ({
+      const teams = d && d.tm ? ["1", "2"].map(k => d.tm[k] ? { tm: d.tm[k], tno: Number(k) } : null).filter(Boolean).map(({ tm, tno }) => ({
         name: tm.name,
         pts: Number(tm.tot_sPoints) || 0,
         fbPts: Number(tm.tot_sPointsFastBreak) || 0,
@@ -257,6 +282,7 @@ export const handler = async (event) => {
         toPts: Number(tm.tot_sPointsFromTurnovers) || 0,
         benchPts: Number(tm.tot_sBenchPoints) || 0,
         paintPts: Number(tm.tot_sPointsInThePaint) || 0,
+        subs: substitutionStats(d.pbp, tno),
       })) : [];
       if (teams.length < 2 || teams.every(t => !t.pts)) return { statusCode: 404, headers, body: JSON.stringify({ error: "No LiveStats data for this match yet." }) };
       return { statusCode: 200, headers: { ...headers, "Cache-Control": "public, max-age=1800, s-maxage=3600" }, body: JSON.stringify({ id: lid, teams }) };
