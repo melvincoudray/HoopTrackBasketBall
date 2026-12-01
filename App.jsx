@@ -788,6 +788,16 @@ const SCOUT_STAT_SCHEMA = [
   { key: "benchPtsPct", label: "% of points from bench", pct: true, group: "Livestat" },
   { key: "paintPts", label: "Points in the paint", group: "Livestat" },
   { key: "paintPtsPct", label: "% of points in the paint", pct: true, group: "Livestat" },
+  // Changements (substitutions), demandés par l'utilisateur : calculés depuis le play-by-play LiveStats
+  // (voir substitutionStats côté serveur et computeLivestatStats ci-dessous) — jamais dans les box
+  // scores, qui n'en gardent aucune trace (agrégats de fin de match uniquement).
+  { key: "subsTotal", label: "Substitutions per game", group: "Substitutions" },
+  { key: "subsPerQuarter", label: "Substitutions per quarter", group: "Substitutions" },
+  { key: "subs1", label: "Subs — 1 player at a time", group: "Substitutions" },
+  { key: "subs2", label: "Subs — 2 players at a time", group: "Substitutions" },
+  { key: "subs3", label: "Subs — 3 players at a time", group: "Substitutions" },
+  { key: "subs4", label: "Subs — 4 players at a time", group: "Substitutions" },
+  { key: "subs5", label: "Subs — 5 players at a time", group: "Substitutions" },
   // Métriques propres aux exports FIBA — gardées sous leur nom d'origine (pas retraduites)
   // pour éviter de leur donner un sens que je ne suis pas sûr de connaître avec certitude.
   { key: "fgAtt", label: "FG Att (FIBA)", group: "FIBA (advanced)" },
@@ -19546,6 +19556,7 @@ function RsComparison({ ourStats, t, ourName, teamName, rankOf, pouleRankOf, tot
     ["Playmaking", ["pts", "pd", "padbp", "pctpad", "poss", "ortg"]],
     ["Shooting", ["pct2", "t2", "pct3", "t3", "pctlf", "efg", "ts", "pct3tst", "pct3poss", "ftafga"]],
     ["Livestats", ["fbPts", "fbPtsPct", "scPts", "scPtsPct", "toPts", "toPtsPct", "benchPts", "benchPtsPct", "paintPts", "paintPtsPct"]],
+    ["Substitutions", ["subsTotal", "subsPerQuarter", "subs1", "subs2", "subs3", "subs4", "subs5"]],
     ["Rebounding", ["rt", "ro", "pctro", "pctrd"]],
     ["Defense", ["ptse", "drtg", "int", "ct", "fte"]],
     ["Advanced", ["nrtg", "blk100", "stl100"]],
@@ -22186,7 +22197,9 @@ async function syncLeagueLivestats() {
         if (!d || !d.teams || d.teams.length < 2) continue;
         // "pts" (total du match) est gardé en plus des 5 clés affichées : il sert uniquement au calcul du "% du
         // total des points" (fbPtsPct, etc. — demandé par l'utilisateur), jamais affiché tel quel ici.
-        games[m.id] = { teams: d.teams.slice(0, 2).map(t => ({ name: t.name, pts: Number(t.pts) || 0, ...Object.fromEntries(LIVESTAT_KEYS.map(k => [k, Number(t[k]) || 0])) })) };
+        // "subs" (nombre de changements, par quart-temps joués et par taille de changement simultané) est calculé
+        // côté serveur (voir netlify/functions/ffbb-nm1-matches.js, substitutionStats) à partir du play-by-play.
+        games[m.id] = { teams: d.teams.slice(0, 2).map(t => ({ name: t.name, pts: Number(t.pts) || 0, ...Object.fromEntries(LIVESTAT_KEYS.map(k => [k, Number(t[k]) || 0])), subs: t.subs || null })) };
         added++;
       } catch { /* feuille LiveStats indisponible : réessayée au prochain sync */ }
     }
@@ -22194,26 +22207,38 @@ async function syncLeagueLivestats() {
   if (added) await storeSet("league_livestats", { games, updatedAt: Date.now() });
   return games;
 }
-// -> { [nom normalisé]: moyenne par match des 5 stats LiveStats + leur part en % des points marqués }
+// -> { [nom normalisé]: moyenne par match des 5 stats LiveStats + leur part en % des points marqués
+//      + les 7 stats de changements (substitutions), demandées par l'utilisateur }
 function computeLivestatStats(games) {
   const acc = {};
   Object.values(games).forEach(g => {
     if (!g.teams || g.teams.length < 2) return;
     g.teams.forEach(t => {
       const key = normTag(t.name);
-      const s = acc[key] || (acc[key] = { n: 0, pts: 0, sum: {} });
+      const s = acc[key] || (acc[key] = { n: 0, pts: 0, sum: {}, nSubs: 0, subsTotal: 0, periods: 0, sizeDist: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } });
       s.n++; s.pts += t.pts || 0;
       LIVESTAT_KEYS.forEach(k => { s.sum[k] = (s.sum[k] || 0) + (t[k] || 0); });
+      // "subs" absent sur les matchs déjà en cache avant l'ajout de cette fonctionnalité : ils sont
+      // simplement ignorés pour ces 7 stats (resynchronisés normalement, le cache n'est jamais vidé).
+      if (t.subs) {
+        s.nSubs++; s.subsTotal += t.subs.total || 0; s.periods += t.subs.periodsPlayed || 0;
+        [1, 2, 3, 4, 5].forEach(n => { s.sizeDist[n] += (t.subs.sizeDist && t.subs.sizeDist[n]) || 0; });
+      }
     });
   });
   const out = {};
-  Object.entries(acc).forEach(([key, { n, pts, sum }]) => {
+  Object.entries(acc).forEach(([key, { n, pts, sum, nSubs, subsTotal, periods, sizeDist }]) => {
     if (!n) return;
     const st = {};
     LIVESTAT_KEYS.forEach(k => {
       st[k] = Math.round((sum[k] / n) * 10) / 10;
       if (pts > 0) st[k + "Pct"] = Math.round((sum[k] / pts) * 1000) / 10; // % du total des points marqués (sur les mêmes matchs)
     });
+    if (nSubs > 0) {
+      st.subsTotal = Math.round((subsTotal / nSubs) * 10) / 10;
+      if (periods > 0) st.subsPerQuarter = Math.round((subsTotal / periods) * 10) / 10;
+      [1, 2, 3, 4, 5].forEach(size => { st["subs" + size] = Math.round((sizeDist[size] / nSubs) * 10) / 10; });
+    }
     out[key] = st;
   });
   return out;
