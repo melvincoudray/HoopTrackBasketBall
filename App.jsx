@@ -16204,7 +16204,10 @@ function ScoutingPlayerForm({ initial, onSave, onCancel, busy, teamName, onChang
     const v = def[1](st);
     if (v === null || v === undefined || isNaN(v)) { setFbErr("No value for this stat."); return; }
     const isPct = /^%/.test(label) || /usage/i.test(label);
-    setHighlights(h => [...h, { label: label.replace(/^% /, "% ").replace("Theoretical Possessions", "Poss."), value: Math.round(v) + (isPct ? "%" : "") }]);
+    // "src" (demandé par l'utilisateur) : garde la trace de la stat FFBB d'origine, pour que
+    // "Sync NM1" puisse recalculer cette bulle plus tard (voir refreshFfbbBoxHighlights) au lieu
+    // qu'elle reste figée pour toujours à la valeur du jour de l'ajout.
+    setHighlights(h => [...h, { label: label.replace(/^% /, "% ").replace("Theoretical Possessions", "Poss."), value: Math.round(v) + (isPct ? "%" : ""), src: label }]);
   }
   function addHighlight() { setHighlights(h => [...h, { label: "", value: "" }]); }
   function updateHighlight(i, field, v) { setHighlights(h => h.map((x, j) => j === i ? { ...x, [field]: v } : x)); }
@@ -17835,10 +17838,6 @@ const REP_GROUPS = [
   ["PLAYMAKING", ["pts", "pd", "padbp", "pctpad", "poss", "ortg"]],
   ["SHOOTING", ["pct2", "t2", "pct3", "t3", "pctlf", "efg", "ts", "pct3tst", "pct3poss", "ftafga"]],
   ["LIVESTATS", ["fbPts", "fbPtsPct", "scPts", "scPtsPct", "toPts", "toPtsPct", "benchPts", "benchPtsPct", "paintPts", "paintPtsPct"]],
-  // Demandé par l'utilisateur : affiché sur l'écran "General stats" (RsGeneralStats, qui réutilise
-  // REP_GROUPS tel quel), mais PAS dans l'export PDF — les 2 boucles de dessin PDF qui parcourent
-  // REP_GROUPS (sectionStart "General stats" et "Stats comparison", voir plus bas) sautent donc
-  // explicitement ce groupe par son titre.
   ["SUBSTITUTIONS", ["subsTotal", "subsQ1", "subsQ2", "subsQ3", "subsQ4", "subs1", "subs2", "subs3", "subs4", "subs5"]],
   ["REBOUNDING", ["rt", "ro", "pctro", "pctrd"]],
   ["DEFENSE", ["ptse", "drtg", "int", "ct", "fte"]],
@@ -18627,7 +18626,6 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
   const colW = (W - 2 * M - 24) / 2;
   let ys = [yGS, yGS];
   REP_GROUPS.forEach(([title, keys]) => {
-    if (title === "SUBSTITUTIONS") return; // demandé par l'utilisateur : jamais dans l'export PDF
     const validKeys = keys.filter(k => { const sc = SCOUT_STAT_SCHEMA.find(s => s.key === k); const v = t.stats[k]; return sc && v !== undefined && v !== null && !isNaN(v); });
     if (!validKeys.length) return;
     const need = 8 + validKeys.length * 19 + 14;
@@ -18756,7 +18754,6 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
     const rcol = r => (r && r.rank <= 5 ? [REP.GRN, REP.WHITE] : r && r.rank > r.total - 5 ? [REP.RED, REP.WHITE] : [REP.GREY, REP.WHITE]);
     let y = y6 + 40;
     REP_GROUPS.forEach(([title, keys]) => {
-      if (title === "SUBSTITUTIONS") return; // demandé par l'utilisateur : jamais dans l'export PDF
       const list = keys.filter(k => ourStats[k] !== undefined && t.stats[k] !== undefined);
       if (!list.length) return;
       const need = 12 + list.length * 17 + 6;
@@ -20975,6 +20972,48 @@ async function loadFfbbStatsForPlayer(observedTeamName, player, canSave) {
   return st;
 }
 
+// BUG RÉEL CORRIGÉ (signalé par l'utilisateur : les bulles "Stat badges" ajoutées via "+ Add a Box
+// Score stat" restaient figées pour toujours à la valeur du jour de l'ajout, "Sync NM1" ne les
+// touchant jamais) : appelée à chaque "Sync NM1" (voir syncNm1), elle parcourt TOUS les joueurs
+// scoutés de TOUTES les équipes (pas seulement l'équipe actuellement ouverte) et recalcule la
+// valeur de chaque bulle taguée "src" (voir addFfbbStat) à partir des stats FFBB actuelles.
+// Une bulle ajoutée via "+ Add a Box Score stat" AVANT ce correctif n'a pas encore de "src", mais
+// son "label" est resté identique au nom de la stat FFBB d'origine (ex. "Pts", "Reb Tot" — seule
+// "Theoretical Possessions" était déjà renommée en "Poss." à l'affichage) : ça suffit à la
+// reconnaître et à la faire profiter du rafraîchissement automatique, sans que l'utilisateur ait
+// à la supprimer/rajouter à la main. Un label personnalisé qui ne correspond à aucune stat FFBB
+// (ex. "% PnR Frequency" saisi à la main) n'est jamais touché.
+function ffbbSrcForHighlight(h) {
+  if (h.src) return FFBB_BOX_DEFS.some(d => d[0] === h.src) ? h.src : null;
+  if (h.label === "Poss.") return "Theoretical Possessions";
+  return FFBB_BOX_DEFS.some(d => d[0] === h.label) ? h.label : null;
+}
+async function refreshFfbbBoxHighlights() {
+  const prefix = TEAM_PREFIX + "scouting_players:";
+  const keys = await storeList("scouting_players:");
+  const teamNames = keys.map(k => k.slice(prefix.length)).filter(Boolean);
+  for (const teamName of teamNames) {
+    const ids = (await storeGet("scouting_players:" + teamName)) || [];
+    for (const id of ids) {
+      const p = await storeGet("scouting_player:" + teamName + ":" + id);
+      if (!p || !(p.highlights || []).some(h => ffbbSrcForHighlight(h))) continue;
+      let st;
+      try { st = await loadFfbbStatsForPlayer(teamName, p, false); }
+      catch { continue; } // joueur introuvable/pas de stats cette fois-ci : réessayé au prochain sync, bulles laissées telles quelles
+      const highlights = p.highlights.map(h => {
+        const src = ffbbSrcForHighlight(h);
+        if (!src) return h;
+        const def = FFBB_BOX_DEFS.find(d => d[0] === src);
+        const v = def[1](st);
+        if (v === null || v === undefined || isNaN(v)) return h;
+        const isPct = /^%/.test(src) || /usage/i.test(src);
+        return { ...h, value: Math.round(v) + (isPct ? "%" : ""), src };
+      });
+      await storeSet("scouting_player:" + teamName + ":" + id, { ...p, highlights, ffbbStats: st });
+    }
+  }
+}
+
 // Définitions des stats du Box Score FFBB (affichage des encadrés + choix d'une stat pour un badge de la fiche joueur)
 const ffbbF1 = v => (v === null || v === undefined ? "–" : Number(v).toFixed(1));
 const ffbbPctOf = (m, a) => (a > 0 ? (100 * m / a) : null);
@@ -22610,6 +22649,10 @@ function ScoutingTab({ isCoach, matchFilter, initialSubtab, initialReportTeam, v
       ffbbPendingRef.current = true;
       startPending(teams, "excel-classic");
       setSyncMsg("");
+      // Demandé par l'utilisateur : met aussi à jour les bulles "Stat badges" (Scouting Individual)
+      // ajoutées via "+ Add a Box Score stat" — en arrière-plan, sans bloquer l'affichage du sync
+      // ci-dessus (une erreur ici ne doit jamais faire échouer le sync NM1 principal).
+      refreshFfbbBoxHighlights().catch(() => {});
     } catch (err) { setSyncMsg(""); setFileErr(err.message || "FFBB sync failed."); }
   }
 
