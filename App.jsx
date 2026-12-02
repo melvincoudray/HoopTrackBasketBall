@@ -20313,8 +20313,22 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
         }
         const existing = report.players.find(p => ffbbSamePerson(p, fp));
         if (existing) {
-          // Seules la photo (si la FFBB en a une) et les stats FFBB changent ; le reste de la fiche est intact.
-          await report.savePlayer({ ...existing, ...(photo ? { photo } : {}), ffbbId: fp.ffbbId, ffbbStats: withAdvanced(fp.stats) || existing.ffbbStats || null });
+          const st = withAdvanced(fp.stats) || existing.ffbbStats || null;
+          // Rafraîchit aussi les bulles "Stat badges" ajoutées via "+ Add a Box Score stat" (voir
+          // ffbbSrcForHighlight) — demandé par l'utilisateur : "Sync roster (FFBB)", le bouton
+          // réellement utilisé pour Scouting Individual, pas "Sync NM1".
+          const highlights = st ? (existing.highlights || []).map(h => {
+            const src = ffbbSrcForHighlight(h);
+            if (!src) return h;
+            const def = FFBB_BOX_DEFS.find(d => d[0] === src);
+            const v = def[1](st);
+            if (v === null || v === undefined || isNaN(v)) return h;
+            const isPct = /^%/.test(src) || /usage/i.test(src);
+            return { ...h, value: Math.round(v) + (isPct ? "%" : ""), src };
+          }) : existing.highlights;
+          // Seules la photo (si la FFBB en a une), les stats FFBB et les bulles "Box Score" changent ;
+          // le reste de la fiche (ratings, plan, bulles manuelles…) est intact.
+          await report.savePlayer({ ...existing, ...(photo ? { photo } : {}), ffbbId: fp.ffbbId, ffbbStats: st, highlights });
           if (photo) photos++;
         } else {
           const parts = fp.name.split(/\s+/);
@@ -20973,45 +20987,16 @@ async function loadFfbbStatsForPlayer(observedTeamName, player, canSave) {
 }
 
 // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : les bulles "Stat badges" ajoutées via "+ Add a Box
-// Score stat" restaient figées pour toujours à la valeur du jour de l'ajout, "Sync NM1" ne les
-// touchant jamais) : appelée à chaque "Sync NM1" (voir syncNm1), elle parcourt TOUS les joueurs
-// scoutés de TOUTES les équipes (pas seulement l'équipe actuellement ouverte) et recalcule la
-// valeur de chaque bulle taguée "src" (voir addFfbbStat) à partir des stats FFBB actuelles.
-// Une bulle ajoutée via "+ Add a Box Score stat" AVANT ce correctif n'a pas encore de "src", mais
-// son "label" est resté identique au nom de la stat FFBB d'origine (ex. "Pts", "Reb Tot" — seule
-// "Theoretical Possessions" était déjà renommée en "Poss." à l'affichage) : ça suffit à la
-// reconnaître et à la faire profiter du rafraîchissement automatique, sans que l'utilisateur ait
-// à la supprimer/rajouter à la main. Un label personnalisé qui ne correspond à aucune stat FFBB
-// (ex. "% PnR Frequency" saisi à la main) n'est jamais touché.
+// Score stat" restaient figées pour toujours à la valeur du jour de l'ajout — "Sync roster (FFBB)",
+// le bouton réellement utilisé pour Scouting Individual, ne les touchait jamais) : utilisée par
+// syncFfbbRoster (voir plus bas) pour reconnaître une bulle liée à une stat FFBB, qu'elle porte
+// déjà "src" (ajoutée après ce correctif) ou que son label corresponde simplement au nom d'une
+// stat FFBB (ajoutée avant — seule "Theoretical Possessions" était déjà renommée en "Poss." à
+// l'affichage). Un label personnalisé qui ne correspond à aucune stat FFBB n'est jamais touché.
 function ffbbSrcForHighlight(h) {
   if (h.src) return FFBB_BOX_DEFS.some(d => d[0] === h.src) ? h.src : null;
   if (h.label === "Poss.") return "Theoretical Possessions";
   return FFBB_BOX_DEFS.some(d => d[0] === h.label) ? h.label : null;
-}
-async function refreshFfbbBoxHighlights() {
-  const prefix = TEAM_PREFIX + "scouting_players:";
-  const keys = await storeList("scouting_players:");
-  const teamNames = keys.map(k => k.slice(prefix.length)).filter(Boolean);
-  for (const teamName of teamNames) {
-    const ids = (await storeGet("scouting_players:" + teamName)) || [];
-    for (const id of ids) {
-      const p = await storeGet("scouting_player:" + teamName + ":" + id);
-      if (!p || !(p.highlights || []).some(h => ffbbSrcForHighlight(h))) continue;
-      let st;
-      try { st = await loadFfbbStatsForPlayer(teamName, p, false); }
-      catch { continue; } // joueur introuvable/pas de stats cette fois-ci : réessayé au prochain sync, bulles laissées telles quelles
-      const highlights = p.highlights.map(h => {
-        const src = ffbbSrcForHighlight(h);
-        if (!src) return h;
-        const def = FFBB_BOX_DEFS.find(d => d[0] === src);
-        const v = def[1](st);
-        if (v === null || v === undefined || isNaN(v)) return h;
-        const isPct = /^%/.test(src) || /usage/i.test(src);
-        return { ...h, value: Math.round(v) + (isPct ? "%" : ""), src };
-      });
-      await storeSet("scouting_player:" + teamName + ":" + id, { ...p, highlights, ffbbStats: st });
-    }
-  }
 }
 
 // Définitions des stats du Box Score FFBB (affichage des encadrés + choix d'une stat pour un badge de la fiche joueur)
@@ -22649,10 +22634,6 @@ function ScoutingTab({ isCoach, matchFilter, initialSubtab, initialReportTeam, v
       ffbbPendingRef.current = true;
       startPending(teams, "excel-classic");
       setSyncMsg("");
-      // Demandé par l'utilisateur : met aussi à jour les bulles "Stat badges" (Scouting Individual)
-      // ajoutées via "+ Add a Box Score stat" — en arrière-plan, sans bloquer l'affichage du sync
-      // ci-dessus (une erreur ici ne doit jamais faire échouer le sync NM1 principal).
-      refreshFfbbBoxHighlights().catch(() => {});
     } catch (err) { setSyncMsg(""); setFileErr(err.message || "FFBB sync failed."); }
   }
 
