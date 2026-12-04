@@ -2012,11 +2012,14 @@ async function runFullVideoQueue() {
       updateFullVideoJob(job.id, { status: "running" });
       BACKGROUND_FFMPEG_JOB_ACTIVE = true;
       try {
-        // "kind" distingue le téléchargement complet (clips individuels d'un joueur) du montage
-        // classique (Precise/Fast cut) — même file d'attente, un seul moteur ffmpeg à la fois de
-        // toute façon, donc un simple aiguillage suffit.
+        // "kind" distingue le téléchargement complet (clips individuels d'un joueur), le montage
+        // classique (Precise/Fast cut depuis la fenêtre de clips) et le montage de l'onglet
+        // Montage lui-même (clips + slides) — même file d'attente, un seul moteur ffmpeg à la fois
+        // de toute façon, donc un simple aiguillage suffit.
         const blob = job.kind === "montage"
           ? await buildMontage(job.spec, (progress) => updateFullVideoJob(job.id, { progress }))
+          : job.kind === "fullMontage"
+          ? await buildFullMontage(job.spec, (progress) => updateFullVideoJob(job.id, { progress }))
           : await buildFullVideo(job.spec, (progress) => updateFullVideoJob(job.id, { progress }));
         const url = URL.createObjectURL(blob);
         updateFullVideoJob(job.id, { status: "done", progress: "", url });
@@ -2051,6 +2054,18 @@ function enqueueFullVideoJob(label, spec) {
 function enqueueMontageJob(label, spec) {
   const id = "job_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
   FULL_VIDEO_JOBS = [...FULL_VIDEO_JOBS, { id, label, kind: "montage", spec, status: "waiting", progress: "", url: null, error: "" }];
+  notifyFullVideoJobs();
+  runFullVideoQueue();
+  return id;
+}
+// Demandé par l'utilisateur (BUG RÉEL CORRIGÉ : "Generate in background" n'existait que dans la
+// fenêtre de clips — Precise/Fast cut — mais pas dans l'onglet Montage lui-même, où il n'y avait
+// AUCUN moyen de lancer l'export sans garder l'onglet ouvert jusqu'à la fin) : même file d'attente,
+// pour un montage de l'onglet Montage (clips ET slides, contrairement à enqueueMontageJob
+// ci-dessus qui ne gère que des clips).
+function enqueueFullMontageJob(label, spec) {
+  const id = "job_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+  FULL_VIDEO_JOBS = [...FULL_VIDEO_JOBS, { id, label, kind: "fullMontage", spec, status: "waiting", progress: "", url: null, error: "" }];
   notifyFullVideoJobs();
   runFullVideoQueue();
   return id;
@@ -2144,6 +2159,73 @@ async function buildMontage(spec, onProgress) {
   for (let i = 0; i < clipIdx; i++) { try { await ffmpeg.deleteFile(`bgmontage_clip_${i}.mp4`); } catch (e) {} }
   try { await ffmpeg.deleteFile("bgmontage_concat.txt"); } catch (e) {}
   try { await ffmpeg.deleteFile("bgmontage_output.mp4"); } catch (e) {}
+  return blob;
+}
+
+// Demandé par l'utilisateur (BUG RÉEL CORRIGÉ : "Generate in background" manquait dans l'onglet
+// Montage lui-même) : même principe que buildMontage ci-dessus, mais pour UN montage de l'onglet
+// Montage — qui peut mélanger clips ET slides (texte/image fixe + silence), contrairement à
+// buildMontage qui ne gère que des clips. "spec.segs" est un instantané pris au clic (slides déjà
+// rendues en PNG dans spec.segs[i].pngBytes, vidéos déjà en mémoire dans spec.files), indépendant
+// de React — même contrat que buildMontage/buildFullVideo. Reproduit exactement exportMontage()
+// (onglet Montage, au premier plan), sans son support d'annulation (pas utile en arrière-plan :
+// un job en cours n'est pas annulable depuis BackgroundJobsTray, comme les autres jobs).
+async function buildFullMontage(spec, onProgress) {
+  const ffmpeg = await getFfmpeg();
+  const segs = spec.segs;
+  const mountOf = {};
+  const keys = Array.from(new Set(segs.filter(s => s.kind === "clip").map(s => s.sourceKey)));
+  for (let k = 0; k < keys.length; k++) {
+    onProgress(`Reading video ${k + 1}/${keys.length}…`);
+    mountOf[keys[k]] = await mountVideoForFfmpeg(ffmpeg, spec.files[keys[k]], "bgfm" + k);
+  }
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i].kind !== "slide") continue;
+    onProgress(`Writing slide ${i + 1}/${segs.length}…`);
+    await ffmpeg.writeFile(`bgfms_${i}.png`, segs[i].pngBytes);
+  }
+  const cutAll = async (precise) => {
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      onProgress(`${s.kind === "slide" ? "Encoding slide" : "Cutting clip"} ${i + 1}/${segs.length}…`);
+      let args;
+      if (s.kind === "slide") {
+        args = ["-loop", "1", "-framerate", "30", "-i", `bgfms_${i}.png`, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", String(Math.max(1, s.duration || 1)),
+          "-vf", "scale=1280:720,format=yuv420p", "-r", "30", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", `bgfm_${i}.mp4`];
+      } else {
+        const d = Math.max(0.1, s.end - s.start);
+        args = precise
+          ? ["-ss", String(s.start), "-i", mountOf[s.sourceKey].path, "-t", String(d),
+             "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", `bgfm_${i}.mp4`]
+          : ["-ss", String(s.start), "-i", mountOf[s.sourceKey].path, "-t", String(d), "-c", "copy", "-avoid_negative_ts", "make_zero", `bgfm_${i}.mp4`];
+      }
+      const code = await ffmpeg.exec(args);
+      if (code !== 0) throw new Error(`Could not ${s.kind === "slide" ? "encode slide" : "cut clip"} ${i + 1}.`);
+    }
+  };
+  const assemble = async () => {
+    await ffmpeg.writeFile("bgfm_concat.txt", segs.map((_, i) => `file 'bgfm_${i}.mp4'`).join("\n"));
+    try { await ffmpeg.deleteFile("bgfm_out.mp4"); } catch (e) {}
+    const code = await ffmpeg.exec(["-f", "concat", "-safe", "0", "-i", "bgfm_concat.txt", "-c", "copy", "bgfm_out.mp4"]);
+    return code === 0;
+  };
+  const precise = !!spec.precise;
+  await cutAll(precise);
+  onProgress("Assembling the montage…");
+  let ok = await assemble();
+  if (!ok && !precise) {
+    onProgress("These videos have different formats — re-encoding the montage, this can take a few minutes…");
+    await cutAll(true);
+    ok = await assemble();
+  }
+  if (!ok) throw new Error("Could not assemble the montage.");
+  const data = await ffmpeg.readFile("bgfm_out.mp4");
+  const blob = new Blob([data.buffer], { type: "video/mp4" });
+  for (let i = 0; i < segs.length; i++) { try { await ffmpeg.deleteFile(`bgfm_${i}.mp4`); } catch (e) {} try { await ffmpeg.deleteFile(`bgfms_${i}.png`); } catch (e) {} }
+  try { await ffmpeg.deleteFile("bgfm_concat.txt"); } catch (e) {}
+  try { await ffmpeg.deleteFile("bgfm_out.mp4"); } catch (e) {}
+  for (const k of keys) await unmountVideoForFfmpeg(ffmpeg, mountOf[k].dir);
   return blob;
 }
 
@@ -4977,6 +5059,32 @@ function MontageTab({ isCoach }) {
     runIdRef.current++; resetFfmpeg();
     setBusy(false); setError(""); setProgress("Cancelled — you can start again.");
   }
+  // Demandé par l'utilisateur (BUG RÉEL CORRIGÉ : aucun moyen de lancer l'export de l'onglet
+  // Montage en arrière-plan — contrairement à la fenêtre de clips, qui a déjà "Generate/Download in
+  // background") : mêmes vérifications qu'exportMontage(), mais instantané pris ICI au clic (slides
+  // déjà rendues en PNG, vidéos déjà en mémoire) puis envoyé à la file d'attente partagée
+  // (enqueueFullMontageJob), pour ne pas avoir à garder cet onglet ouvert jusqu'à la fin.
+  async function exportMontageInBackground() {
+    const segs = items.filter(i => i.type === "clip" || i.type === "slide");
+    setError("");
+    if (!segs.length) { setError("Add at least one clip or slide first."); return; }
+    const clips = segs.filter(i => i.type === "clip");
+    const missing = Array.from(new Set(clips.filter(c => !CLIP_VIDEO_CACHE.get(c.sourceKey)).map(c => c.sourceName)));
+    if (missing.length) { setError("Import the missing video(s) first: " + missing.join(", ")); return; }
+    const hasSlides = segs.some(s => s.type === "slide");
+    const files = {};
+    for (const k of Array.from(new Set(clips.map(c => c.sourceKey)))) files[k] = CLIP_VIDEO_CACHE.get(k);
+    const specSegs = [];
+    for (const s of segs) {
+      if (s.type === "slide") {
+        const blob = await renderSlidePng(s, sdata, simgs);
+        specSegs.push({ kind: "slide", duration: s.duration, pngBytes: new Uint8Array(await blob.arrayBuffer()) });
+      } else {
+        specSegs.push({ kind: "clip", sourceKey: s.sourceKey, start: s.trimStart, end: s.trimEnd });
+      }
+    }
+    enqueueFullMontageJob(active.name, { segs: specSegs, files, precise: exportMode === "precise" || hasSlides });
+  }
 
   if (montages === null) return <EmptyState text="Loading…" />;
   const clipCount = items.filter(i => i.type === "clip").length;
@@ -5185,6 +5293,10 @@ function MontageTab({ isCoach }) {
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
                 <button disabled={busy} onClick={exportMontage} style={{ ...btnPrimary, flex: "none", opacity: busy ? 0.6 : 1 }}>{busy ? (progress || "Processing…") : "Export as a video file"}</button>
                 {busy && <button onClick={cancelExport} style={{ background: "none", border: `1px solid ${LINE}`, borderRadius: 8, color: "#8B93A1", cursor: "pointer", fontSize: 12, padding: "6px 12px", fontFamily: "inherit" }}>Cancel</button>}
+                {/* Demandé par l'utilisateur : pouvoir continuer à utiliser le site pendant que ce
+                    montage se génère (même file d'attente que "Generate in background" dans la
+                    fenêtre de clips — voir BackgroundJobsTray, visible depuis n'importe quel onglet). */}
+                {!busy && <button onClick={exportMontageInBackground} style={{ background: "none", border: `1px solid ${LINE}`, borderRadius: 8, color: "#8B93A1", cursor: "pointer", fontSize: 12, padding: "6px 12px", fontFamily: "inherit" }}>Generate in background</button>}
               </div>
               {error && <div style={{ color: RED, fontSize: 12.5 }}>{error}</div>}
               {!busy && progress && <div style={{ color: TEAL, fontSize: 12.5 }}>{progress}</div>}
@@ -5479,7 +5591,10 @@ function shootingSelection(plays, cats) {
 // apostrophe droite (') et une apostrophe typographique (\u2019, venant souvent d'un import/Excel) ne
 // sont pas le m\u00eame caract\u00e8re, donc deux noms par ailleurs identiques ne matchaient jamais. On les
 // retire maintenant au m\u00eame titre que les espaces/tirets/underscores/slash.
-function normTag(s) { return String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s\-_/'\u2019\u2018`\u00b4]/g, ""); }
+// Demand\u00e9 par l'utilisateur : "+" ne doit pas compter comme une diff\u00e9rence non plus (ex.
+// "Diamond + Dallas" == "Diamond Dallas"), au m\u00eame titre que les accents/majuscules/espaces d\u00e9j\u00e0
+// ignor\u00e9s \u2014 partout o\u00f9 normTag est utilis\u00e9 (tags, plays, noms de joueurs/\u00e9quipes\u2026).
+function normTag(s) { return String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s\-_/'\u2019\u2018`\u00b4+]/g, ""); }
 
 function tagIsSet(tags, canonicalLabel) {
   const norm = normTag(canonicalLabel);
@@ -20996,8 +21111,33 @@ async function loadFfbbStatsForPlayer(observedTeamName, player, canSave) {
 function ffbbSrcForHighlight(h) {
   if (h.src) return FFBB_BOX_DEFS.some(d => d[0] === h.src) ? h.src : null;
   if (h.label === "Poss.") return "Theoretical Possessions";
-  return FFBB_BOX_DEFS.some(d => d[0] === h.label) ? h.label : null;
+  if (h.label) return FFBB_BOX_DEFS.some(d => d[0] === h.label) ? h.label : null;
+  // Bulles historiques créées à la main AVANT ce système (champ "Label" vide, texte entier tapé
+  // dans "Valeur", ex. "16,0 Pts") : on devine la stat d'origine à partir du mot final de la
+  // valeur, via la table d'alias ci-dessous. Les valeurs composites (ex. "9.0 / 40%") ne
+  // correspondent à aucun motif simple et restent figées (impossible à deviner sans risque d'erreur).
+  if (h.value) {
+    const m = String(h.value).trim().match(/^-?[\d.,]+\s*([A-Za-zÀ-ÿ%]+)\.?$/);
+    if (m) {
+      const alias = FFBB_HIGHLIGHT_ALIASES[m[1].toLowerCase()];
+      if (alias) return alias;
+    }
+  }
+  return null;
 }
+// Table d'alias pour deviner la stat d'une bulle historique à partir du mot tapé à la main
+// (abréviations françaises et anglaises courantes) → libellé exact dans FFBB_BOX_DEFS.
+const FFBB_HIGHLIGHT_ALIASES = {
+  pts: "Pts", pt: "Pts",
+  ast: "Assists", asts: "Assists", pd: "Assists",
+  reb: "Reb Tot", rebs: "Reb Tot", reboffs: "Reb Off",
+  stl: "Steals", stls: "Steals", int: "Steals", ints: "Steals",
+  blk: "Blocks", blks: "Blocks", ctr: "Blocks", ct: "Blocks", contres: "Blocks",
+  to: "Turnovers", tov: "Turnovers", tovs: "Turnovers", bp: "Turnovers",
+  eff: "Eff",
+  min: "Time", mins: "Time",
+  mj: "Games played",
+};
 
 // Définitions des stats du Box Score FFBB (affichage des encadrés + choix d'une stat pour un badge de la fiche joueur)
 const ffbbF1 = v => (v === null || v === undefined ? "–" : Number(v).toFixed(1));
