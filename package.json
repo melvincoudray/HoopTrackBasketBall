@@ -14,7 +14,7 @@
     "recharts": "^2.12.7",
     "lucide-react": "^0.383.0",
     "xlsx": "^0.18.5",
-    "sql.js": "^1.14.2",
+    "sql.js": "1.14.2",
     "@ffmpeg/ffmpeg": "^0.12.15",
     "@ffmpeg/util": "^0.12.2",
     "@supabase/supabase-js": "^2.49.4",
