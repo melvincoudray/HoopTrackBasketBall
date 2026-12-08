@@ -21391,11 +21391,11 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
           <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 150, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "4vh 20px", overflowY: "auto" }}>
             <div style={{ background: INK, border: `1px solid ${LINE}`, borderRadius: 14, padding: 22, maxWidth: 1200, width: "100%", position: "relative" }}>
               {/* Demandé par l'utilisateur : photo du joueur dans un coin en haut de sa fiche (ce
-                  composant est partagé par Scouting Observation ET Scouting Report → Staff) — en
-                  débord au-dessus de la carte pour ne jamais gêner l'affichage existant (titre,
-                  bouton fermer, stats…). */}
+                  composant est partagé par Scouting Observation ET Scouting Report → Staff) — flotte
+                  entièrement au-dessus de la carte (son bord bas reste au-dessus du padding interne,
+                  là où commencent le titre et la croix) pour ne jamais gêner l'affichage existant. */}
               {openPlayer.photo && (
-                <div style={{ position: "absolute", top: -18, right: 26, width: 64, height: 64, borderRadius: 10, overflow: "hidden", border: `2px solid ${LINE}`, boxShadow: "0 4px 10px rgba(0,0,0,0.4)", zIndex: 2 }}>
+                <div style={{ position: "absolute", top: -72, right: 26, width: 88, height: 88, borderRadius: 12, overflow: "hidden", border: `3px solid ${LINE}`, boxShadow: "0 4px 12px rgba(0,0,0,0.45)", zIndex: 2 }}>
                   <img src={openPlayer.photo} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
                 </div>
               )}
