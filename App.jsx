@@ -16811,24 +16811,28 @@ const DRAW_TOOLS = [
   ["o", "Attacker", '<svg viewBox="0 0 22 14"><circle cx="11" cy="7" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>'],
   ["x", "Defender", '<svg viewBox="0 0 22 14"><path d="M7 2 L15 12 M15 2 L7 12" stroke="currentColor" stroke-width="2" fill="none"/></svg>'],
   ["ball", "Ball", '<svg viewBox="0 0 22 14"><circle cx="11" cy="7" r="4" fill="currentColor"/></svg>'],
-  ["cut", "Cut", '<svg viewBox="0 0 22 14"><path d="M1 12 L16 4" stroke="currentColor" stroke-width="1.8"/><path d="M21 2 L13 2.5 L16.5 9z" fill="currentColor"/></svg>'],
-  ["pass", "Pass", '<svg viewBox="0 0 22 14"><path d="M1 12 L16 4" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2"/><path d="M21 2 L13 2.5 L16.5 9z" fill="currentColor"/></svg>'],
-  ["dribble", "Dribble", '<svg viewBox="0 0 22 14"><path d="M1 9 Q3 4 5 9 T9 9 T13 9" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M21 9 L13 5.5 L13 12.5z" fill="currentColor"/></svg>'],
-  ["screen", "Screen", '<svg viewBox="0 0 22 14"><path d="M1 7 H16 M16 2 V12" stroke="currentColor" stroke-width="2" fill="none"/></svg>'],
-  ["shoot", "Shoot", '<svg viewBox="0 0 22 14"><path d="M1 5.5 H14 M1 8.5 H14" stroke="currentColor" stroke-width="1.5"/><path d="M21 7 L13 2.5 L13 11.5z" fill="currentColor"/></svg>'],
+  ["arrow", "Arrow", '<svg viewBox="0 0 22 14"><path d="M1 12 L16 4" stroke="currentColor" stroke-width="1.8"/><path d="M21 2 L13 2.5 L16.5 9z" fill="currentColor"/></svg>'],
   ["dho", "Handoff", '<svg viewBox="0 0 22 14"><path d="M5 4.5 H17 M5 9.5 H17" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M8 13 L14 1" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>'],
   ["del", "Erase", '<svg viewBox="0 0 22 14"><path d="M5 3 H17 M8 3 V1 H14 V3 M7 3 L8 13 H14 L15 3" stroke="currentColor" stroke-width="1.4" fill="none"/></svg>'],
 ];
+// Demandé par l'utilisateur : plus de bouton par style de flèche dans la barre d'outils — un seul
+// outil "Arrow" générique, puis ce menu de styles proposé juste après le tracé (voir pendingStyleFor).
+const DRAW_ARROW_STYLES = [
+  ["cut", "Continuous", '<svg viewBox="0 0 22 14"><path d="M1 12 L16 4" stroke="currentColor" stroke-width="1.8"/><path d="M21 2 L13 2.5 L16.5 9z" fill="currentColor"/></svg>'],
+  ["pass", "Dashed", '<svg viewBox="0 0 22 14"><path d="M1 12 L16 4" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2"/><path d="M21 2 L13 2.5 L16.5 9z" fill="currentColor"/></svg>'],
+  ["dribble", "Dribble", '<svg viewBox="0 0 22 14"><path d="M1 9 Q3 4 5 9 T9 9 T13 9" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M21 9 L13 5.5 L13 12.5z" fill="currentColor"/></svg>'],
+  ["screen", "Screen", '<svg viewBox="0 0 22 14"><path d="M1 7 H16 M16 2 V12" stroke="currentColor" stroke-width="2" fill="none"/></svg>'],
+  ["shoot", "Shot", '<svg viewBox="0 0 22 14"><path d="M1 5.5 H14 M1 8.5 H14" stroke="currentColor" stroke-width="1.5"/><path d="M21 7 L13 2.5 L13 11.5z" fill="currentColor"/></svg>'],
+];
 const LINE_HINT = (w) => `Click to start ${w} (on a player to attach it), click again at each change of direction (rounded if “Curved” is on), double-click to finish. Esc cancels.`;
 const DRAW_HINTS = {
-  sel: "Drag a player or the ball. Click a line to select it, then drag its round handles to reshape it (double-click a handle to switch that bend between rounded and sharp). Double-click an attacker to ring the ball handler.",
+  sel: "Drag a player or the ball. Click a line to select it, then drag its round handles to reshape it (double-click a handle to switch that bend between rounded and sharp). Click an attacker (without dragging) to ring the ball handler — click again to remove the ring.",
   o: "Click the court to place the next attacker (1 to 5).", x: "Click the court to place a defender.", ball: "Click the court to place the ball.",
-  cut: LINE_HINT("the cut"), pass: LINE_HINT("the pass"), dribble: LINE_HINT("the dribble"),
-  screen: LINE_HINT("the screen"), shoot: LINE_HINT("the shot (double line, one arrowhead)"),
+  arrow: LINE_HINT("the arrow") + " Once finished, pick its style (continuous, dashed, dribble, screen, shot).",
   dho: "Click between the two players to place a hand-to-hand handoff (a crossed-out equals sign). Drag it with Move; Erase removes it.",
   del: "Click a player or a line to erase it.",
 };
-const DRAW_LINE_TOOLS = ["cut", "pass", "dribble", "screen", "shoot"];
+const DRAW_LINE_TOOLS = ["arrow"];
 const DRAW_OWN = "__own__"; // valeur de "club" pour notre propre équipe
 
 // Zone derrière la ligne de fond (pour dessiner une touche) : toujours visible dans l'éditeur,
@@ -16926,7 +16930,7 @@ function drawLineSvg(l, pal) {
     return `<path d="M${drawF(tx)} ${drawF(ty)} L${drawF(tx - ux * DRAW_HEAD + nx * DRAW_HW)} ${drawF(ty - uy * DRAW_HEAD + ny * DRAW_HW)} L${drawF(tx - ux * DRAW_HEAD - nx * DRAW_HW)} ${drawF(ty - uy * DRAW_HEAD - ny * DRAW_HW)} Z" fill="${col}" stroke="${col}" stroke-width="1" stroke-linejoin="round"/>`;
   };
   const sw = `fill="none" stroke="${col}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"`;
-  if (l.kind === "cut") return `<path d="${drawToPath(drawSlice(pts, start, tot - DRAW_HEAD + 2))}" ${sw}/>` + head(0);
+  if (l.kind === "cut" || l.kind === "arrow") return `<path d="${drawToPath(drawSlice(pts, start, tot - DRAW_HEAD + 2))}" ${sw}/>` + head(0);
   if (l.kind === "pass") return `<path d="${drawToPath(drawSlice(pts, start, tot - DRAW_HEAD + 2))}" ${sw} stroke-dasharray="6 5"/>` + head(0);
   if (l.kind === "shoot") {
     const rs = drawResample(drawSlice(pts, start, tot - DRAW_HEAD + 2), 3), a1 = [], a2 = [];
@@ -17234,7 +17238,7 @@ function DrawExportPanel({ book, teamLogo, scoutingTeams, onSetClub, onClose }) 
 // ---------------------------------------------------------------------------
 
 function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault }) {
-  const S = useRef({ full: false, tool: "sel", frames: [{ items: [], lines: [], cap: "" }], fi: 0, items: [], lines: [], nid: 100, undo: [], draft: null, drag: null, dragH: null, sel: -1, curved: false }).current;
+  const S = useRef({ full: false, tool: "sel", frames: [{ items: [], lines: [], cap: "" }], fi: 0, items: [], lines: [], nid: 100, undo: [], draft: null, drag: null, dragH: null, sel: -1, curved: false, pendingStyleFor: null, clickStart: null }).current;
   const svgRef = useRef();
   const [, bump] = useState(0);
   const redraw = () => bump(x => x + 1);
@@ -17247,7 +17251,7 @@ function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault 
   function loadFrame(i, frames) {
     if (frames) { S.frames = frames; S.full = !!(frames[0] && frames[0].full); }
     S.fi = i; const f = S.frames[i] || { items: [], lines: [], cap: "" };
-    S.items = f.items; S.lines = f.lines; S.undo = []; S.sel = -1; S.nid = 100;
+    S.items = f.items; S.lines = f.lines; S.undo = []; S.sel = -1; S.nid = 100; S.pendingStyleFor = null;
     setCap(f.cap || ""); redraw();
   }
   function syncFrame() { S.frames[S.fi] = { items: S.items, lines: S.lines, cap, full: S.full }; }
@@ -17302,6 +17306,9 @@ function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault 
       snap();
       S.lines.push({ kind: d.kind, from: d.from, pts: P.map((q, i) => (i > 0 && i < P.length - 1 && q.c) ? { x: q.x, y: q.y, c: true } : { x: q.x, y: q.y }) });
       S.sel = S.lines.length - 1;
+      // Demandé par l'utilisateur : plus de bouton par style en haut — on propose le choix du style
+      // (continu, tirets, écran…) juste après le tracé, via ce popup ancré sur la fin de la flèche.
+      S.pendingStyleFor = S.lines.length - 1;
     }
     redraw();
   }
@@ -17309,6 +17316,7 @@ function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault 
   function onDown(e) {
     const p = pt(e), tool = S.tool;
     try { svgRef.current.setPointerCapture(e.pointerId); } catch (err) { /* non bloquant */ }
+    S.pendingStyleFor = null; // toute nouvelle interaction referme le choix de style resté en attente
     if (tool === "o" || tool === "x" || tool === "ball" || tool === "dho") {
       if (tool === "ball" && S.items.some(i => i.t === "ball")) { S.items = S.items.filter(i => i.t !== "ball"); S.frames[S.fi].items = S.items; } else snap();
       S.items.push({ id: S.nid++, t: tool, x: p.x, y: p.y, n: tool === "o" ? nextNum() : "" }); redraw(); return;
@@ -17325,7 +17333,10 @@ function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault 
     }
     if (tool === "sel") {
       const hh = hitHandle(p); if (hh) { snap(); S.dragH = hh; return; }
-      const h2 = hitItem(p, 20); if (h2) { snap(); S.drag = h2.id; return; }
+      // Demandé par l'utilisateur : un simple clic (sans glisser) sur un attaquant bascule le rond du
+      // porteur du ballon — reclic = il ne l'a plus. On démarre quand même un drag normalement (pour
+      // pouvoir déplacer le joueur), et onUp décide après coup si c'était un clic ou un vrai glissé.
+      const h2 = hitItem(p, 20); if (h2) { snap(); S.drag = h2.id; S.clickStart = { id: h2.id, x: p.x, y: p.y }; return; }
       S.sel = hitLine(p); redraw(); return;
     }
     if (tool === "del") {
@@ -17347,20 +17358,33 @@ function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault 
       if (it) { it.x = p.x; it.y = p.y; S.lines.forEach(l => { if (l.from === it.id) { drawNorm(l); l.pts[0].x = it.x; l.pts[0].y = it.y; } }); redraw(); }
     }
   }
-  function onUp() { S.drag = null; S.dragH = null; }
+  function onUp(e) {
+    // Clic (quasi pas de déplacement depuis le pointerdown) sur un attaquant → bascule le porteur du
+    // ballon. Un vrai glissé (déplacement du joueur) ne déclenche pas la bascule.
+    if (S.clickStart && S.drag === S.clickStart.id && e && e.type === "pointerup") {
+      const p = pt(e);
+      if (Math.hypot(p.x - S.clickStart.x, p.y - S.clickStart.y) < 6) {
+        const it = S.items.find(i => i.id === S.clickStart.id);
+        if (it && it.t === "o") { it.h = !it.h; redraw(); }
+      }
+    }
+    S.clickStart = null; S.drag = null; S.dragH = null;
+  }
   function onDbl(e) {
     if (S.tool !== "sel") return; const p = pt(e);
     const hh = hitHandle(p);
-    if (hh) { const l = drawNorm(S.lines[hh.li]); if (hh.pi > 0 && hh.pi < l.pts.length - 1) { snap(); l.pts[hh.pi].c = !l.pts[hh.pi].c; redraw(); } return; }
-    const h = hitItem(p, 20); if (h && h.t === "o") { snap(); h.h = !h.h; redraw(); }
+    if (hh) { const l = drawNorm(S.lines[hh.li]); if (hh.pi > 0 && hh.pi < l.pts.length - 1) { snap(); l.pts[hh.pi].c = !l.pts[hh.pi].c; redraw(); } }
   }
-  function undo() { if (!S.undo.length) return; const s = JSON.parse(S.undo.pop()); S.items = s.items; S.lines = s.lines; S.nid = s.nid; S.sel = -1; S.frames[S.fi] = { ...S.frames[S.fi], items: S.items, lines: S.lines }; redraw(); }
-  function clearAll() { snap(); S.items = []; S.lines = []; S.sel = -1; S.frames[S.fi] = { ...S.frames[S.fi], items: S.items, lines: S.lines }; redraw(); }
+  function undo() { if (!S.undo.length) return; const s = JSON.parse(S.undo.pop()); S.items = s.items; S.lines = s.lines; S.nid = s.nid; S.sel = -1; S.pendingStyleFor = null; S.frames[S.fi] = { ...S.frames[S.fi], items: S.items, lines: S.lines }; redraw(); }
+  function clearAll() { snap(); S.items = []; S.lines = []; S.sel = -1; S.pendingStyleFor = null; S.frames[S.fi] = { ...S.frames[S.fi], items: S.items, lines: S.lines }; redraw(); }
 
   function addFrame(keep) {
     syncFrame();
     const cur = S.frames[S.fi], nf = { items: [], lines: [], cap: "", full: S.full };
     if (keep) {
+      // Une flèche dont le style n'a pas été choisi (popup ignoré) compte comme une flèche continue,
+      // pour que "+ Next step" fonctionne quand même.
+      cur.lines.forEach(l => { if (l.kind === "arrow") l.kind = "cut"; });
       // étape suivante : les flèches sont "jouées" (déplacements, passes → nouveau porteur du ballon), puis effacées
       nf.items = drawAdvance(cur.items, cur.lines, S.full);
     }
@@ -17408,7 +17432,7 @@ function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault 
       <style>{`.draw-tool svg { width: 22px; height: 14px; flex: none; }`}</style>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
         {DRAW_TOOLS.map(([id, label, icon]) => (
-          <button key={id} className="draw-tool" onClick={() => { S.tool = id; S.sel = -1; S.draft = null; redraw(); }} style={toolBtn(S.tool === id)}>
+          <button key={id} className="draw-tool" onClick={() => { S.tool = id; S.sel = -1; S.draft = null; S.pendingStyleFor = null; redraw(); }} style={toolBtn(S.tool === id)}>
             <span style={{ display: "inline-flex" }} dangerouslySetInnerHTML={{ __html: icon }} />{label}
           </button>
         ))}
@@ -17425,10 +17449,24 @@ function DrawEditor({ books, loadKey, initial, onSave, onInsert, bookIdxDefault 
         <button onClick={() => addFrame(false)} style={smallBtn}>+ Blank</button>
         {S.frames.length > 1 && <button onClick={delFrame} style={{ ...smallBtn, color: "#8B93A1", background: "transparent" }}>Delete diagram</button>}
       </div>
-      <div style={{ background: "#1D232C", border: `1px solid ${LINE}`, borderRadius: 8, padding: 6, touchAction: "none" }}>
+      <div style={{ background: "#1D232C", border: `1px solid ${LINE}`, borderRadius: 8, padding: 6, touchAction: "none", position: "relative" }}>
         <svg ref={svgRef} viewBox={drawVB({ full: S.full }, true)} style={{ display: "block", width: "100%", height: "auto", maxHeight: 560, cursor: "crosshair", userSelect: "none" }}
           onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onDoubleClick={onDbl}
           dangerouslySetInnerHTML={{ __html: drawFrameSvg({ items: S.items, lines: S.lines, full: S.full }, DRAW_PAL_EDIT, extra) }} />
+        {S.pendingStyleFor != null && S.lines[S.pendingStyleFor] && (() => {
+          const vb = drawVB({ full: S.full }, true).split(" ").map(Number);
+          const end = drawLast(S.lines[S.pendingStyleFor]);
+          const left = ((end.x - vb[0]) / vb[2]) * 100, top = ((end.y - vb[1]) / vb[3]) * 100;
+          return (
+            <div style={{ position: "absolute", left: `${left}%`, top: `${top}%`, transform: "translate(-50%, 10px)", background: PANEL2, border: `1px solid ${AMBER}`, borderRadius: 8, padding: 6, display: "flex", gap: 4, flexWrap: "wrap", maxWidth: 220, zIndex: 5, boxShadow: "0 4px 14px rgba(0,0,0,0.45)" }}>
+              {DRAW_ARROW_STYLES.map(([id, label, icon]) => (
+                <button key={id} className="draw-tool" title={label} onClick={() => { S.lines[S.pendingStyleFor].kind = id; S.pendingStyleFor = null; redraw(); }} style={{ ...toolBtn(S.lines[S.pendingStyleFor].kind === id), padding: "5px 7px" }}>
+                  <span style={{ display: "inline-flex" }} dangerouslySetInnerHTML={{ __html: icon }} />
+                </button>
+              ))}
+            </div>
+          );
+        })()}
       </div>
       <div style={{ fontSize: 12, color: "#8B93A1", lineHeight: 1.5 }}>{DRAW_HINTS[S.tool]}</div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10 }}>
@@ -21351,7 +21389,16 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
         const { playerOff, playerDef } = playsFor(openPlayer);
         return (
           <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 150, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "4vh 20px", overflowY: "auto" }}>
-            <div style={{ background: INK, border: `1px solid ${LINE}`, borderRadius: 14, padding: 22, maxWidth: 1200, width: "100%" }}>
+            <div style={{ background: INK, border: `1px solid ${LINE}`, borderRadius: 14, padding: 22, maxWidth: 1200, width: "100%", position: "relative" }}>
+              {/* Demandé par l'utilisateur : photo du joueur dans un coin en haut de sa fiche (ce
+                  composant est partagé par Scouting Observation ET Scouting Report → Staff) — en
+                  débord au-dessus de la carte pour ne jamais gêner l'affichage existant (titre,
+                  bouton fermer, stats…). */}
+              {openPlayer.photo && (
+                <div style={{ position: "absolute", top: -18, right: 26, width: 64, height: 64, borderRadius: 10, overflow: "hidden", border: `2px solid ${LINE}`, boxShadow: "0 4px 10px rgba(0,0,0,0.4)", zIndex: 2 }}>
+                  <img src={openPlayer.photo} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                </div>
+              )}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
                 <div style={{ fontSize: 17, fontWeight: 800, color: PAPER }}>{[openPlayer.firstName, openPlayer.lastName].filter(Boolean).join(" ")}{openPlayer.jersey ? ` #${openPlayer.jersey}` : ""}</div>
                 <button onClick={() => { setOpenPlayer(null); setShotZoneClip(null); }} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer" }}><X size={20} /></button>
