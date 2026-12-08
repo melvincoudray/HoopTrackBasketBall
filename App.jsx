@@ -1797,6 +1797,14 @@ async function hidePlaysForDemo() {
   const existingAliases = await loadTagAliases();
   const existingFromNorm = new Set(existingAliases.map(a => normTag(a.from)));
   const knownNorm = new Set(labels.map(normTag));
+
+  // Demandé par l'utilisateur : désactiver puis réactiver le mode démo doit TOUJOURS redonner les
+  // mêmes "Play A", "Play B"… à chaque vrai nom de play, jamais de nouvelles lettres ("Play AA").
+  // On mémorise donc cette correspondance une bonne fois pour toutes (elle survit à la
+  // désactivation, qui ne touche jamais "demo_play_name_map" — seulement les équivalences actives).
+  const nameMap = (await storeGet("demo_play_name_map")) || {}; // { normTag(vrai nom): nom générique }
+  const usedGenericNorm = new Set(Object.values(nameMap).map(normTag));
+
   function* genericNames() {
     const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     for (const c of letters) yield "Play " + c;
@@ -1804,14 +1812,21 @@ async function hidePlaysForDemo() {
   }
   const gen = genericNames();
   const additions = [];
+  let mapChanged = false;
   for (const g of freq) {
     if (g.count === 0) continue;
     if (/^play\s+[a-z]+$/i.test(g.label)) continue; // déjà un nom générique
     if (existingFromNorm.has(normTag(g.label))) continue; // déjà une équivalence (manuelle ou passage précédent)
-    let name;
-    do { name = gen.next().value; } while (knownNorm.has(normTag(name)) || additions.some(a => normTag(a.to) === normTag(name)));
+    let name = nameMap[normTag(g.label)];
+    if (!name) {
+      do { name = gen.next().value; } while (knownNorm.has(normTag(name)) || usedGenericNorm.has(normTag(name)));
+      nameMap[normTag(g.label)] = name;
+      usedGenericNorm.add(normTag(name));
+      mapChanged = true;
+    }
     additions.push({ from: g.label, to: name, demo: true }); // demo:true = ajouté par ce bouton, pour pouvoir le désactiver ensuite
   }
+  if (mapChanged) await storeSet("demo_play_name_map", nameMap);
   if (!additions.length) return { added: 0, matches: 0, observations: 0 };
   const nextList = [...existingAliases, ...additions];
   await storeSet("tag_aliases", nextList);
@@ -1876,7 +1891,9 @@ async function reimportAllStoredMatchFiles(teamName) {
   let matchIdx = (await storeGet("match_index")) || [];
   let refreshed = 0, skipped = 0, failed = 0;
   const detectedPlayers = new Set();
+  const failedDetails = []; // {label, error} — pour afficher la vraie cause à l'utilisateur, pas juste un compteur
   for (const m of matchIdx) {
+    const label = [m.date, m.opponent].filter(Boolean).join(" — ") || m.id;
     const f = await storeGet("match_file:" + m.id);
     if (!f || !f.dataUrl) { skipped++; continue; }
     try {
@@ -1888,10 +1905,10 @@ async function reimportAllStoredMatchFiles(teamName) {
       matchIdx = matchIdx.map(x => x.id === m.id ? { ...x, playsCount: parsed.plays.length } : x);
       (parsed.detectedPlayers || []).forEach(n => detectedPlayers.add(n));
       refreshed++;
-    } catch (e) { failed++; }
+    } catch (e) { failed++; failedDetails.push({ label, error: (e && e.message) || String(e) }); }
   }
   if (refreshed > 0) await storeSet("match_index", matchIdx);
-  return { refreshed, skipped, failed, total: matchIdx.length, detectedPlayers: [...detectedPlayers] };
+  return { refreshed, skipped, failed, failedDetails, total: matchIdx.length, detectedPlayers: [...detectedPlayers] };
 }
 
 async function parseTextCodingFile(arrayBuffer, cats, unknownColumnDefault = "player", teamName) {
@@ -24032,9 +24049,10 @@ function ReimportFilesCard({ roster, teamName }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const [failedDetails, setFailedDetails] = useState([]);
 
   async function run() {
-    setBusy(true); setError(""); setStatus("");
+    setBusy(true); setError(""); setStatus(""); setFailedDetails([]);
     try {
       const r = await reimportAllStoredMatchFiles(teamName);
       if (r.detectedPlayers.length) {
@@ -24053,7 +24071,8 @@ function ReimportFilesCard({ roster, teamName }) {
       }
       setStatus(`Done — ${r.refreshed}/${r.total} match(es) re-read from their original file`
         + (r.skipped ? `, ${r.skipped} skipped (no original file kept — imported before this was saved)` : "")
-        + (r.failed ? `, ${r.failed} failed` : "") + ". Reload the page to see the corrected stats.");
+        + (r.failed ? `, ${r.failed} failed (see detail below)` : "") + ". Reload the page to see the corrected stats.");
+      if (r.failedDetails && r.failedDetails.length) setFailedDetails(r.failedDetails);
     } catch (err) { setError("Failed: " + (err.message || "unknown error")); }
     setBusy(false);
   }
@@ -24073,6 +24092,11 @@ function ReimportFilesCard({ roster, teamName }) {
         {busy ? "Re-reading…" : "Re-read all original files"}
       </button>
       {status && <div style={{ fontSize: 13, color: TEAL, marginTop: 10 }}>{status}</div>}
+      {failedDetails.length > 0 && (
+        <ul style={{ margin: "8px 0 0", paddingLeft: 18, fontSize: 12.5, color: "#8B93A1" }}>
+          {failedDetails.map((d, i) => <li key={i}><strong style={{ color: PAPER }}>{d.label}</strong> : {d.error}</li>)}
+        </ul>
+      )}
       {error && <div style={{ fontSize: 13, color: RED, marginTop: 10 }}>{error}</div>}
     </div>
   );
