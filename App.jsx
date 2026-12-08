@@ -1810,13 +1810,35 @@ async function hidePlaysForDemo() {
     if (existingFromNorm.has(normTag(g.label))) continue; // déjà une équivalence (manuelle ou passage précédent)
     let name;
     do { name = gen.next().value; } while (knownNorm.has(normTag(name)) || additions.some(a => normTag(a.to) === normTag(name)));
-    additions.push({ from: g.label, to: name });
+    additions.push({ from: g.label, to: name, demo: true }); // demo:true = ajouté par ce bouton, pour pouvoir le désactiver ensuite
   }
   if (!additions.length) return { added: 0, matches: 0, observations: 0 };
   const nextList = [...existingAliases, ...additions];
   await storeSet("tag_aliases", nextList);
   const r = await applyTagAliasesToExistingData(nextList, { matches: true, observations: false });
   return { added: additions.length, ...r };
+}
+
+// Repère si une équivalence vient du mode démo : soit le marqueur demo:true (ajouté ci-dessus),
+// soit, pour une équivalence créée avant ce marqueur, son motif "Play X"/"Play XX" généré par
+// genericNames — ce qui permet de désactiver proprement le mode démo même s'il a été activé une
+// fois avant cette fonctionnalité.
+function isDemoAlias(a) {
+  return !!a.demo || /^play\s+[a-z]{1,2}$/i.test(String(a.to || "").trim());
+}
+
+// Demandé par l'utilisateur : pouvoir désactiver le mode démo. Supprime toutes les équivalences
+// "Play A", "Play B"… puis relit tous les fichiers originaux (même mécanisme que le bouton
+// "Re-read all original files") pour retrouver les vrais noms de plays — supprimer une équivalence
+// seule ne suffit jamais à annuler un renommage déjà appliqué aux données.
+async function disableDemoMode(teamName) {
+  const existingAliases = await loadTagAliases();
+  const remaining = existingAliases.filter(a => !isDemoAlias(a));
+  const removedCount = existingAliases.length - remaining.length;
+  if (removedCount === 0) return { removed: 0, refreshed: 0, skipped: 0, failed: 0, total: 0 };
+  await storeSet("tag_aliases", remaining);
+  const r = await reimportAllStoredMatchFiles(teamName);
+  return { removed: removedCount, ...r };
 }
 
 // Point d'entrée unique pour tous les imports de codage : reconnaît le type de fichier d'après
@@ -24056,8 +24078,9 @@ function ReimportFilesCard({ roster, teamName }) {
   );
 }
 
-function HidePlaysCard() {
+function HidePlaysCard({ teamName }) {
   const [busy, setBusy] = useState(false);
+  const [busyOff, setBusyOff] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
@@ -24072,6 +24095,17 @@ function HidePlaysCard() {
     setBusy(false);
   }
 
+  async function runOff() {
+    setBusyOff(true); setError(""); setStatus("");
+    try {
+      const r = await disableDemoMode(teamName);
+      if (r.removed === 0) { setStatus("Demo mode is already off — no \"Play A/B…\" equivalence found."); setBusyOff(false); return; }
+      setStatus(`Done — demo mode disabled (${r.removed} equivalence(s) removed). ${r.refreshed}/${r.total} match(es) re-read from their original file to bring back the real play names`
+        + (r.skipped ? `, ${r.skipped} skipped (no original file kept)` : "") + (r.failed ? `, ${r.failed} failed` : "") + ". Reload the page to see it.");
+    } catch (err) { setError("Failed: " + (err.message || "unknown error")); }
+    setBusyOff(false);
+  }
+
   return (
     <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 22, marginBottom: 20 }}>
       <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 8 }}>Hide play names (demo mode)</div>
@@ -24079,11 +24113,17 @@ function HidePlaysCard() {
         Renames every real play name still visible in your own matches to a generic "Play A", "Play B"…, from the most
         used to the least used — in Team AND in each player's own sheet (same underlying data). Never touches Scouting
         Observation. Uses the same equivalence mechanism as above: a play already renamed, or already covered by a
-        manual equivalence, is left untouched, and it keeps applying to future imports too. Cannot be undone automatically.
+        manual equivalence, is left untouched, and it keeps applying to future imports too. Use "Disable demo mode"
+        below to bring the real names back.
       </p>
-      <button disabled={busy} onClick={run} style={{ ...btnPrimary, width: "auto", padding: "10px 20px", opacity: busy ? 0.5 : 1, cursor: busy ? "default" : "pointer" }}>
-        {busy ? "Hiding…" : "Hide play names"}
-      </button>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+        <button disabled={busy || busyOff} onClick={run} style={{ ...btnPrimary, width: "auto", padding: "10px 20px", opacity: (busy || busyOff) ? 0.5 : 1, cursor: (busy || busyOff) ? "default" : "pointer" }}>
+          {busy ? "Hiding…" : "Hide play names"}
+        </button>
+        <button disabled={busy || busyOff} onClick={runOff} style={{ ...btnPrimary, background: "transparent", border: `1px solid ${LINE}`, width: "auto", padding: "10px 20px", opacity: (busy || busyOff) ? 0.5 : 1, cursor: (busy || busyOff) ? "default" : "pointer" }}>
+          {busyOff ? "Disabling…" : "Disable demo mode"}
+        </button>
+      </div>
       {status && <div style={{ fontSize: 13, color: TEAL, marginTop: 10 }}>{status}</div>}
       {error && <div style={{ fontSize: 13, color: RED, marginTop: 10 }}>{error}</div>}
     </div>
@@ -24259,7 +24299,7 @@ function BackupTab({ team, roster }) {
 
       <TagAliasesCard />
       <ReimportFilesCard roster={roster} teamName={team?.name} />
-      <HidePlaysCard />
+      <HidePlaysCard teamName={team?.name} />
       <ScreenCoverageAliasesCard />
       <TagFinderCard />
 
