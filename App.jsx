@@ -1777,6 +1777,48 @@ async function renameTagInData(oldName, newName, scope) {
   return applyTagAliasesToExistingData(list, scope);
 }
 
+// Demandé par l'utilisateur : masquer en un clic tous les noms de plays encore "en clair" dans ses
+// PROPRES matchs (jamais Scouting Observation, qui concerne les équipes adverses) — renommés en
+// "Play A", "Play B"… du plus utilisé au moins utilisé. Team ET la fiche d'un joueur affichent les
+// mêmes données (les mêmes plays enregistrés), donc les masquer ici les masque aussi là-bas, sans
+// code séparé. Réutilise exactement le même mécanisme d'équivalences que TagAliasesCard : un play
+// déjà renommé (générique ou via une équivalence manuelle) n'est jamais retouché, et un futur
+// import reste masqué lui aussi automatiquement (comme toute équivalence enregistrée).
+async function hidePlaysForDemo() {
+  const cats = currentTagCategories();
+  const labels = PLAYS_LIST(cats);
+  const matchIdx = (await storeGet("match_index")) || [];
+  let allOff = [];
+  for (const m of matchIdx) {
+    const data = await storeGet("match:" + m.id);
+    if (data && Array.isArray(data.plays)) allOff.push(...data.plays.filter(isOffense));
+  }
+  const freq = categoryBreakdown(allOff, labels).sort((a, b) => b.count - a.count);
+  const existingAliases = await loadTagAliases();
+  const existingFromNorm = new Set(existingAliases.map(a => normTag(a.from)));
+  const knownNorm = new Set(labels.map(normTag));
+  function* genericNames() {
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (const c of letters) yield "Play " + c;
+    for (const c of letters) for (const d of letters) yield "Play " + c + d;
+  }
+  const gen = genericNames();
+  const additions = [];
+  for (const g of freq) {
+    if (g.count === 0) continue;
+    if (/^play\s+[a-z]+$/i.test(g.label)) continue; // déjà un nom générique
+    if (existingFromNorm.has(normTag(g.label))) continue; // déjà une équivalence (manuelle ou passage précédent)
+    let name;
+    do { name = gen.next().value; } while (knownNorm.has(normTag(name)) || additions.some(a => normTag(a.to) === normTag(name)));
+    additions.push({ from: g.label, to: name });
+  }
+  if (!additions.length) return { added: 0, matches: 0, observations: 0 };
+  const nextList = [...existingAliases, ...additions];
+  await storeSet("tag_aliases", nextList);
+  const r = await applyTagAliasesToExistingData(nextList, { matches: true, observations: false });
+  return { added: additions.length, ...r };
+}
+
 // Point d'entrée unique pour tous les imports de codage : reconnaît le type de fichier d'après
 // son CONTENU (une base SQLite commence par "SQLite format 3"), pas d'après son extension.
 async function parseCodingFile(arrayBuffer, cats, unknownColumnDefault = "player", teamName) {
@@ -1798,6 +1840,36 @@ async function parseCodingFile(arrayBuffer, cats, unknownColumnDefault = "player
     }
   }
   return parsed;
+}
+
+// Demandé par l'utilisateur : supprimer une équivalence (Tag & player name equivalences) n'annule
+// JAMAIS un renommage déjà appliqué aux données — seuls les FUTURS imports/fusions en tiennent
+// compte. Si un tag a été fusionné par erreur dans un autre, il reste donc introuvable dans les
+// données déjà enregistrées, même après avoir supprimé l'équivalence fautive. La seule façon de le
+// récupérer est de reconstruire les actions depuis le fichier .dnk/.SCTimeline D'ORIGINE (conservé
+// depuis l'import, voir match_file:<id>), qui n'a lui jamais été modifié — plutôt que de devoir
+// réimporter chaque match un par un à la main. parseCodingFile réapplique de toute façon les
+// équivalences ACTUELLES (ci-dessus) en un seul passage propre, ce qui corrige la dérive.
+async function reimportAllStoredMatchFiles(teamName) {
+  let matchIdx = (await storeGet("match_index")) || [];
+  let refreshed = 0, skipped = 0, failed = 0;
+  const detectedPlayers = new Set();
+  for (const m of matchIdx) {
+    const f = await storeGet("match_file:" + m.id);
+    if (!f || !f.dataUrl) { skipped++; continue; }
+    try {
+      const buf = await (await fetch(f.dataUrl)).arrayBuffer();
+      const parsed = await parseCodingFile(buf, undefined, undefined, teamName);
+      const record = await storeGet("match:" + m.id);
+      if (!record) { skipped++; continue; }
+      await storeSet("match:" + m.id, { ...record, plays: parsed.plays });
+      matchIdx = matchIdx.map(x => x.id === m.id ? { ...x, playsCount: parsed.plays.length } : x);
+      (parsed.detectedPlayers || []).forEach(n => detectedPlayers.add(n));
+      refreshed++;
+    } catch (e) { failed++; }
+  }
+  if (refreshed > 0) await storeSet("match_index", matchIdx);
+  return { refreshed, skipped, failed, total: matchIdx.length, detectedPlayers: [...detectedPlayers] };
 }
 
 async function parseTextCodingFile(arrayBuffer, cats, unknownColumnDefault = "player", teamName) {
@@ -23930,6 +24002,94 @@ function TagAliasesCard() {
   );
 }
 
+// Demandé par l'utilisateur : masquer en un clic les noms de plays encore "en clair" (mode démo),
+// sans les déclarer un par un comme ci-dessus — voir hidePlaysForDemo.
+// Demandé par l'utilisateur : un bouton pour tout relire depuis les fichiers d'origine (plutôt que
+// de réimporter chaque match à la main) — voir reimportAllStoredMatchFiles.
+function ReimportFilesCard({ roster, teamName }) {
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  async function run() {
+    setBusy(true); setError(""); setStatus("");
+    try {
+      const r = await reimportAllStoredMatchFiles(teamName);
+      if (r.detectedPlayers.length) {
+        // Même synchronisation du roster qu'un remplacement de fichier normal (voir onReplaceFile
+        // dans l'onglet Import) : un nouveau joueur révélé par la relecture n'est pas perdu.
+        const known = new Set((roster || []).map(p => p.first.toLowerCase()));
+        const newPlayers = r.detectedPlayers.filter(n => !known.has(String(n).trim().toLowerCase()));
+        if (newPlayers.length) {
+          const additions = newPlayers.map(n => ({ id: uid(), name: n.trim(), first: n.trim(), position: positionOf(n.trim()) }));
+          await storeSet("roster", [...(roster || []), ...additions]);
+          const cats = currentTagCategories();
+          const playerList = new Set((cats["Player"] || []).map(t => t.toLowerCase()));
+          const toAdd = newPlayers.filter(n => !playerList.has(String(n).trim().toLowerCase()));
+          if (toAdd.length) await saveTagCategories({ ...cats, "Player": [...(cats["Player"] || []), ...toAdd.map(n => n.trim())] });
+        }
+      }
+      setStatus(`Done — ${r.refreshed}/${r.total} match(es) re-read from their original file`
+        + (r.skipped ? `, ${r.skipped} skipped (no original file kept — imported before this was saved)` : "")
+        + (r.failed ? `, ${r.failed} failed` : "") + ". Reload the page to see the corrected stats.");
+    } catch (err) { setError("Failed: " + (err.message || "unknown error")); }
+    setBusy(false);
+  }
+
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 22, marginBottom: 20 }}>
+      <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 8 }}>Re-read all original files</div>
+      <p style={{ color: "#8B93A1", fontSize: 13, lineHeight: 1.6, margin: "0 0 16px" }}>
+        Rebuilds every match's tagged actions from scratch, straight from its original .dnk / .SCTimeline file (kept
+        since import) — not from what's currently stored. Use this if a tag or player seems to have disappeared or
+        merged into another one by mistake (for example after removing a wrong equivalence above — that never undoes
+        a rename already applied to your data): it starts fresh from the untouched original file and re-applies your
+        current equivalences in one clean pass. A match imported a long time ago, before its original file started
+        being kept, is skipped — you'd need to reimport that one by hand.
+      </p>
+      <button disabled={busy} onClick={run} style={{ ...btnPrimary, width: "auto", padding: "10px 20px", opacity: busy ? 0.5 : 1, cursor: busy ? "default" : "pointer" }}>
+        {busy ? "Re-reading…" : "Re-read all original files"}
+      </button>
+      {status && <div style={{ fontSize: 13, color: TEAL, marginTop: 10 }}>{status}</div>}
+      {error && <div style={{ fontSize: 13, color: RED, marginTop: 10 }}>{error}</div>}
+    </div>
+  );
+}
+
+function HidePlaysCard() {
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  async function run() {
+    setBusy(true); setError(""); setStatus("");
+    try {
+      const r = await hidePlaysForDemo();
+      setStatus(r.added === 0
+        ? "Nothing to hide — every play already has a generic name or an equivalence."
+        : `Done — ${r.added} play name(s) renamed to "Play A", "Play B"… from most to least used (${r.matches} action(s) updated). Reload the page to see it — this also hides them in each player's own sheet, since it's the same data.`);
+    } catch (err) { setError("Failed: " + (err.message || "unknown error")); }
+    setBusy(false);
+  }
+
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 22, marginBottom: 20 }}>
+      <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 8 }}>Hide play names (demo mode)</div>
+      <p style={{ color: "#8B93A1", fontSize: 13, lineHeight: 1.6, margin: "0 0 16px" }}>
+        Renames every real play name still visible in your own matches to a generic "Play A", "Play B"…, from the most
+        used to the least used — in Team AND in each player's own sheet (same underlying data). Never touches Scouting
+        Observation. Uses the same equivalence mechanism as above: a play already renamed, or already covered by a
+        manual equivalence, is left untouched, and it keeps applying to future imports too. Cannot be undone automatically.
+      </p>
+      <button disabled={busy} onClick={run} style={{ ...btnPrimary, width: "auto", padding: "10px 20px", opacity: busy ? 0.5 : 1, cursor: busy ? "default" : "pointer" }}>
+        {busy ? "Hiding…" : "Hide play names"}
+      </button>
+      {status && <div style={{ fontSize: 13, color: TEAL, marginTop: 10 }}>{status}</div>}
+      {error && <div style={{ fontSize: 13, color: RED, marginTop: 10 }}>{error}</div>}
+    </div>
+  );
+}
+
 // Demandé par l'utilisateur : un espace séparé, propre au comparatif "Screen coverage match-up"
 // de Scouting Report Stats, où déclarer que deux tags de couverture d'écran désignent la même
 // chose (ex. Step = Yellow), un même nom pouvant recevoir plusieurs variantes. Contrairement à
@@ -24098,6 +24258,8 @@ function BackupTab({ team, roster }) {
       </div>
 
       <TagAliasesCard />
+      <ReimportFilesCard roster={roster} teamName={team?.name} />
+      <HidePlaysCard />
       <ScreenCoverageAliasesCard />
       <TagFinderCard />
 
