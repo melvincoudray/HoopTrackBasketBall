@@ -1796,7 +1796,11 @@ async function hidePlaysForDemo() {
   const freq = categoryBreakdown(allOff, labels).sort((a, b) => b.count - a.count);
   const existingAliases = await loadTagAliases();
   const existingFromNorm = new Set(existingAliases.map(a => normTag(a.from)));
-  const knownNorm = new Set(labels.map(normTag));
+  // Exclut les noms "Play X"/"Play XX" déjà présents dans Settings → Column categories (résidus
+  // d'un ancien passage en mode démo, ex. confirmés comme tag par erreur lors d'un import) : sinon
+  // ils bloquent inutilement la réutilisation de "Play A" et décalent la numérotation ("Play AG"
+  // au lieu de "Play A" — signalé par l'utilisateur).
+  const knownNorm = new Set(labels.filter(l => !/^play\s+[a-z]{1,2}$/i.test(String(l).trim())).map(normTag));
 
   // Demandé par l'utilisateur : désactiver puis réactiver le mode démo doit TOUJOURS redonner les
   // mêmes "Play A", "Play B"… à chaque vrai nom de play, jamais de nouvelles lettres ("Play AA").
@@ -1850,6 +1854,10 @@ async function disableDemoMode(teamName) {
   const existingAliases = await loadTagAliases();
   const remaining = existingAliases.filter(a => !isDemoAlias(a));
   const removedCount = existingAliases.length - remaining.length;
+  // On efface aussi la mémoire des correspondances "vrai nom -> Play X" : elle sera reconstruite
+  // au prochain "Hide play names", proprement, à partir de "Play A" (voir le filtre knownNorm
+  // ci-dessus qui évite désormais qu'un résidu bloque cette réinitialisation).
+  await storeDelete("demo_play_name_map");
   if (removedCount === 0) return { removed: 0, refreshed: 0, skipped: 0, failed: 0, total: 0 };
   await storeSet("tag_aliases", remaining);
   const r = await reimportAllStoredMatchFiles(teamName);
