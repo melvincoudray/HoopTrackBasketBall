@@ -21552,18 +21552,20 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
         return (
           <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 150, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "4vh 20px", overflowY: "auto" }}>
             <div style={{ background: INK, border: `1px solid ${LINE}`, borderRadius: 14, padding: 22, maxWidth: 1200, width: "100%", position: "relative" }}>
-              {/* Demandé par l'utilisateur : photo du joueur dans un coin en haut de sa fiche (ce
-                  composant est partagé par Scouting Observation ET Scouting Report → Staff) — flotte
-                  entièrement au-dessus de la carte (son bord bas reste au-dessus du padding interne,
-                  là où commencent le titre et la croix) pour ne jamais gêner l'affichage existant. */}
-              {openPlayer.photo && (
-                <div style={{ position: "absolute", top: -72, right: 26, width: 88, height: 88, borderRadius: 12, overflow: "hidden", border: `3px solid ${LINE}`, boxShadow: "0 4px 12px rgba(0,0,0,0.45)", zIndex: 2 }}>
-                  <img src={openPlayer.photo} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                </div>
-              )}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+              {/* Demandé par l'utilisateur : photo du joueur dans la fiche (ce composant est partagé
+                  par Scouting Observation ET Scouting Report → Staff) — placée simplement dans la
+                  ligne d'en-tête, juste à côté de la croix, plutôt qu'en position flottante au-dessus
+                  de la carte (coupée par le défilement de la fenêtre dans ce cas). */}
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, gap: 14 }}>
                 <div style={{ fontSize: 17, fontWeight: 800, color: PAPER }}>{[openPlayer.firstName, openPlayer.lastName].filter(Boolean).join(" ")}{openPlayer.jersey ? ` #${openPlayer.jersey}` : ""}</div>
-                <button onClick={() => { setOpenPlayer(null); setShotZoneClip(null); }} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer" }}><X size={20} /></button>
+                <div style={{ display: "flex", alignItems: "center", gap: 14, flexShrink: 0 }}>
+                  {openPlayer.photo && (
+                    <div style={{ width: 72, height: 72, borderRadius: 10, overflow: "hidden", border: `2px solid ${LINE}`, flexShrink: 0 }}>
+                      <img src={openPlayer.photo} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                    </div>
+                  )}
+                  <button onClick={() => { setOpenPlayer(null); setShotZoneClip(null); }} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer" }}><X size={20} /></button>
+                </div>
               </div>
               {(() => { const live = ffbbLive[openPlayer.id]; const stats = (live && typeof live === "object" ? live : null) || openPlayer.ffbbStats; return <FfbbBoxScoreTiles teammates={rosterStats ? [...rosterStats.filter(x => !ffbbSamePerson(openPlayer, x.fp)).map(x => x.st), stats] : [...players.filter(p => p.id !== openPlayer.id).map(p => p.ffbbStats), stats]} stats={stats} loading={!stats && (live === "loading" || live === undefined)} error={typeof live === "string" && live.startsWith("error:") ? live.slice(6) : ""} roleClipCounts={roleClipCounts} onRoleClipClick={openRoleClips} />; })()}
               {/* Demandé par l'utilisateur : shot map PAR JOUEUR dans Scouting Observation (jusqu'ici
