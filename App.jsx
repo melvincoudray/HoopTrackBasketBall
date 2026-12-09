@@ -7934,7 +7934,12 @@ function PlayerAvatar({ playerName, size = 34, editable = false, exportSafe = fa
     <div style={{ position: "relative", width: size, height: size, flexShrink: 0 }}>
       <div style={{
         width: size, height: size, borderRadius: size > 60 ? 16 : 8, overflow: "hidden",
-        background: PANEL2, border: `1px solid ${LINE}`, display: "flex", alignItems: "center", justifyContent: "center",
+        // Demandé par l'utilisateur ("le noir qui remplit le carré des têtes des joueurs me
+        // perturbe") : en mode exportSafe, la photo garde son ratio d'origine (pas de recadrage
+        // en carré) donc de fines bandes du fond de la case peuvent rester visibles — ce fond est
+        // alors blanc (au lieu du PANEL2 sombre habituel de l'appli) pour se fondre dans
+        // l'affiche claire plutôt que de laisser apparaître du noir autour des photos.
+        background: exportSafe ? "#ffffff" : PANEL2, border: `1px solid ${exportSafe ? "#E3E6EA" : LINE}`, display: "flex", alignItems: "center", justifyContent: "center",
       }}>
         {photo ? (
           exportSafe ? (
