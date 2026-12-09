@@ -13647,9 +13647,12 @@ function TrainingLog({ playerName, isCoach }) {
   // deux fois le même jour, ça signifie deux séances différentes, pas une seule. Toute autre
   // catégorie (Individual, ou une catégorie personnalisée) compte toujours séparément, jamais
   // fusionnée avec Coll Off/Coll Def.
-  const total = useMemo(() => {
+  // Factorisé pour pouvoir compter aussi bien toutes les séances (total, pour savoir si la
+  // section doit s'afficher du tout) qu'uniquement les séances visibles après filtre (voir
+  // visibleTotal plus bas) — même règle de comptage dans les deux cas.
+  function countSessions(list) {
     const byDate = {};
-    for (const e of entries) { if (!byDate[e.date]) byDate[e.date] = []; byDate[e.date].push(e); }
+    for (const e of list) { if (!byDate[e.date]) byDate[e.date] = []; byDate[e.date].push(e); }
     let sum = 0;
     for (const dateEntries of Object.values(byDate)) {
       const collOff = dateEntries.filter(e => e.thematique === "Coll Off").length;
@@ -13658,7 +13661,8 @@ function TrainingLog({ playerName, isCoach }) {
       sum += Math.max(collOff, collDef) + others;
     }
     return sum;
-  }, [entries]);
+  }
+  const total = useMemo(() => countSessions(entries), [entries]);
   const ratedEntries = entries.filter(e => e.eval !== null && e.eval !== undefined);
   const avgEval = ratedEntries.length ? ratedEntries.reduce((s, e) => s + Number(e.eval), 0) / ratedEntries.length : null;
   const totalDuree = entries.reduce((s, e) => s + (Number(e.duree) || 0), 0);
@@ -13667,12 +13671,17 @@ function TrainingLog({ playerName, isCoach }) {
     name: t, value: dureeByTheme(t), color: trainingThemeColor(t, themes),
   })).filter(d => d.value > 0);
   const realPct = themes.map(t => ({ theme: t, real: totalDuree ? (100 * dureeByTheme(t)) / totalDuree : 0, target: plan ? Number(plan[t]) || 0 : 0 }));
+  // Demandé par l'utilisateur : "Sessions completed" doit lui aussi refléter temporairement le
+  // filtre (catégories masquées via les puces plus bas) — uniquement l'affichage de ce chiffre,
+  // jamais "total" lui-même (qui continue de décider si ces sections s'affichent du tout, pour ne
+  // jamais faire disparaître les puces si tout est filtré).
+  const visibleTotal = hiddenThemes.length ? countSessions(entries.filter(e => !hiddenThemes.includes(e.thematique))) : total;
 
   return (
     <div>
       <div style={{ fontSize: 11, color: "#5C6470", marginBottom: 12 }}>Looking up sessions saved under: "{playerName}"</div>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 20 }}>
-        <StatPill label="Sessions completed" value={total} />
+        <StatPill label="Sessions completed" value={visibleTotal} sub={hiddenThemes.length ? "some categories hidden" : undefined} tone={hiddenThemes.length ? "teal" : undefined} />
         <StatPill label="Average rating" value={avgEval !== null ? avgEval.toFixed(1) + "/5" : "–"} sub={avgEval !== null ? undefined : "no session rated"} tone={avgEval !== null ? undefined : "teal"} />
       </div>
       {avgEval !== null && (
