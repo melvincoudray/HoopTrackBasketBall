@@ -13594,6 +13594,12 @@ function TrainingLog({ playerName, isCoach }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const { plan, save: savePlan } = useTrainingPlan(playerName);
   const formRef = useRef();
+  // Demandé par l'utilisateur : pouvoir masquer temporairement une ou plusieurs catégories du
+  // graphique "Actual breakdown" (ex. cacher Coll Off/Coll Def pour mieux voir la répartition des
+  // catégories individuelles, écrasées sinon par les plus grosses) — juste un filtre d'affichage,
+  // jamais enregistré, remis à zéro à chaque rechargement.
+  const [hiddenThemes, setHiddenThemes] = useState([]);
+  function toggleThemeHidden(t) { setHiddenThemes(h => h.includes(t) ? h.filter(x => x !== t) : [...h, t]); }
 
   useEffect(() => { load(); }, [playerName]);
   // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : les séances s'affichaient dans l'ordre
@@ -13701,8 +13707,24 @@ function TrainingLog({ playerName, isCoach }) {
       <TrainingPlanEditor plan={plan || { "Pts + Indiv": 25, "Pts - Indiv": 25, "Coll Off": 25, "Coll Def": 25 }} onSave={savePlan} isCoach={isCoach} />
 
       {total > 0 && (
-        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 20 }}>
-          <DonutCard title="Actual breakdown (by duration)" data={realDistribution} note="No session with a category and duration." unit="min" />
+        <div style={{ marginBottom: 20 }}>
+          {realDistribution.length > 1 && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+              {realDistribution.map(d => {
+                const hidden = hiddenThemes.includes(d.name);
+                return (
+                  <button key={d.name} onClick={() => toggleThemeHidden(d.name)} title={hidden ? "Click to show again" : "Click to hide temporarily"}
+                    style={{ fontSize: 11.5, fontWeight: 700, padding: "4px 10px", borderRadius: 999, cursor: "pointer",
+                      border: `1px solid ${hidden ? LINE : d.color}`, background: hidden ? "transparent" : d.color + "22",
+                      color: hidden ? "#5C6470" : d.color, textDecoration: hidden ? "line-through" : "none" }}>
+                    {d.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+          <DonutCard title="Actual breakdown (by duration)" data={realDistribution.filter(d => !hiddenThemes.includes(d.name))} note="No session with a category and duration." unit="min" />
           <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 18, flex: "1 1 320px" }}>
             <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>Target vs actual plan</div>
             {realPct.map(r => (
@@ -13717,6 +13739,7 @@ function TrainingLog({ playerName, isCoach }) {
                 </div>
               </div>
             ))}
+          </div>
           </div>
         </div>
       )}
@@ -13757,9 +13780,19 @@ function TrainingLog({ playerName, isCoach }) {
           <button disabled={busy} onClick={save} style={{ ...btnPrimary, width: "auto", padding: "9px 18px", display: "flex", alignItems: "center", gap: 6 }}>{editingId ? "Save changes" : (<><Plus size={14} /> Add the session</>)}</button>
         </div>
       )}
-      {entries.length === 0 ? <EmptyState text="No session recorded." /> : (
+      {/* Demandé par l'utilisateur : les puces de filtre ci-dessus cachent aussi les séances
+          correspondantes dans la liste ci-dessous — AFFICHAGE UNIQUEMENT. "entries" (donc le
+          stockage, remove(), etc.) n'est jamais touché : masquer une catégorie ne supprime et ne
+          modifie aucune séance enregistrée, seul "visibleEntries" (local à ce rendu) en tient
+          compte. */}
+      {(() => {
+        const visibleEntries = hiddenThemes.length ? entries.filter(e => !hiddenThemes.includes(e.thematique)) : entries;
+        if (visibleEntries.length === 0) {
+          return <EmptyState text={entries.length === 0 ? "No session recorded." : "No session for the categories currently shown — click a hidden category above to see it again."} />;
+        }
+        return (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {entries.map(e => (
+          {visibleEntries.map(e => (
             <div key={e.id} style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, padding: 14, position: "relative" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -13788,7 +13821,8 @@ function TrainingLog({ playerName, isCoach }) {
             </div>
           ))}
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }
