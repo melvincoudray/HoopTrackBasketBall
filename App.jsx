@@ -194,7 +194,7 @@ function tryDownload(full, filename) {
 // plus de pages au total, ce qui est très bien) plutôt que de couper un graphique en deux.
 // Les éléments marqués data-new-page="true" démarrent TOUJOURS une nouvelle page (même s'il
 // restait de la place sur la précédente) — utilisé pour garantir une page par joueur.
-async function tryExportPdf(elementId, filename, theme = "light", orientation = "portrait", scale = 1.15, jpegQuality = 0.72) {
+async function tryExportPdf(elementId, filename, theme = "light", orientation = "portrait", scale = 1.15, jpegQuality = 0.72, fitSinglePage = false) {
   const el = document.getElementById(elementId);
   if (!el) return false;
   try {
@@ -240,6 +240,14 @@ async function tryExportPdf(elementId, filename, theme = "light", orientation = 
     const pageHeight = orientation === "landscape" ? 595.28 : 841.89;
     const imgWidth = pageWidth;
     const imgHeight = (canvas.height * imgWidth) / canvas.width;
+    // Demandé par l'utilisateur (export Rebound/Screen Contest) : "un espace blanc est inutilisé
+    // en bas de page" — quand tout le contenu tient sur une seule page A4 ET que l'appelant a
+    // explicitement demandé fitSinglePage, on crée une page PDF à la hauteur EXACTE du contenu
+    // plutôt qu'une page A4 complète. Ne change rien pour les appels existants (fitSinglePage
+    // reste à false par défaut), et si le contenu est trop grand pour une page, on retombe
+    // normalement sur la pagination A4 habituelle ci-dessous.
+    const singlePageFit = fitSinglePage && imgHeight <= pageHeight;
+    const pdfPageHeight = singlePageFit ? imgHeight : pageHeight;
     // Conversion des rectangles DOM (px) vers l'échelle de l'image finale dans le PDF (pt) :
     // même ratio que celui utilisé pour convertir la hauteur totale de l'image.
     const domToImgRatio = imgWidth / el.getBoundingClientRect().width;
@@ -247,18 +255,18 @@ async function tryExportPdf(elementId, filename, theme = "light", orientation = 
     const newPageRanges = newPageEls.map(r => ({ top: r.top * domToImgRatio, bottom: r.bottom * domToImgRatio }));
     const sharpImgRanges = sharpImgEls.map(r => ({ top: r.top * domToImgRatio, bottom: r.bottom * domToImgRatio, left: r.left * domToImgRatio, right: r.right * domToImgRatio, src: r.src }));
 
-    const pdf = new jsPDF({ unit: "pt", format: "a4", orientation, compress: true });
+    const pdf = new jsPDF({ unit: "pt", format: singlePageFit ? [pageWidth, pdfPageHeight] : "a4", orientation, compress: true });
     let pageTop = 0; // position (en pt, dans l'image totale) du haut de la page courante
     let firstPage = true;
     while (pageTop < imgHeight - 2) { // tolérance de 2 pt : évite une page blanche finale due aux arrondis
-      let pageBottom = Math.min(pageTop + pageHeight, imgHeight);
+      let pageBottom = Math.min(pageTop + pdfPageHeight, imgHeight);
       // Si un élément protégé chevauche cette limite de page (commence avant, finit après),
       // on raccourcit la page pour s'arrêter juste avant lui — il passera entièrement sur la
       // page suivante. On ignore les éléments plus grands qu'une page entière : rien à faire
       // dans ce cas, ils seront coupés de toute façon faute de place, mais c'est un cas limite.
       for (const r of noSplitRanges) {
         const spansBreak = r.top < pageBottom - 0.5 && r.bottom > pageBottom + 0.5;
-        const fitsOnOnePage = (r.bottom - r.top) <= pageHeight;
+        const fitsOnOnePage = (r.bottom - r.top) <= pdfPageHeight;
         if (spansBreak && fitsOnOnePage && r.top > pageTop + 0.5) {
           pageBottom = r.top;
         }
@@ -277,7 +285,7 @@ async function tryExportPdf(elementId, filename, theme = "light", orientation = 
       // fond, pour que le contenu des pages suivantes n'apparaisse pas en dessous.
       if (pageBottom < imgHeight - 0.5) {
         pdf.setFillColor(bg);
-        pdf.rect(0, pageBottom - pageTop, pageWidth, pageHeight - (pageBottom - pageTop), "F");
+        pdf.rect(0, pageBottom - pageTop, pageWidth, pdfPageHeight - (pageBottom - pageTop), "F");
       }
       // Redessine par-dessus, en pleine qualité, chaque image marquée "sharp" entièrement visible
       // sur cette page (une image à cheval sur deux pages resterait en qualité compressée, cas
@@ -7893,7 +7901,7 @@ function useAllBoxScores(filterKeys) {
   return { byPlayer, loading, reload: load };
 }
 
-function PlayerAvatar({ playerName, size = 34, editable = false }) {
+function PlayerAvatar({ playerName, size = 34, editable = false, exportSafe = false }) {
   const [photo, setPhoto] = useState(undefined); // undefined = loading, null = none
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -7929,7 +7937,17 @@ function PlayerAvatar({ playerName, size = 34, editable = false }) {
         background: PANEL2, border: `1px solid ${LINE}`, display: "flex", alignItems: "center", justifyContent: "center",
       }}>
         {photo ? (
-          <img src={photo} alt={playerName} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+          exportSafe ? (
+            // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : photos "aplaties" sur l'export PDF du
+            // classement Rebound/Screen Contest) : html2canvas ignore la propriété CSS object-fit
+            // et étire l'image brute aux dimensions exactes de la boîte, déformant toute photo qui
+            // n'est pas déjà carrée. En dimensionnant l'image elle-même (max-width/height + auto),
+            // le ratio d'origine est respecté — et le marquage data-sharp-image permet en plus à
+            // tryExportPdf de la redessiner en pleine résolution par-dessus l'export JPEG compressé.
+            <img data-sharp-image="true" src={photo} alt={playerName} style={{ maxWidth: "100%", maxHeight: "100%", width: "auto", height: "auto", display: "block" }} />
+          ) : (
+            <img src={photo} alt={playerName} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+          )
         ) : (
           <span style={{ fontFamily: "ui-monospace, monospace", fontSize: size * 0.34, color: AMBER, fontWeight: 700 }}>{initials}</span>
         )}
@@ -11048,9 +11066,10 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
   const podiumHeights = [62, 84, 48];
 
   // Nombre de colonnes pour le reste du classement : plus il y a de joueurs, plus on compacte en
-  // colonnes pour tenir sur une seule page (1 colonne jusqu'à 4, puis 2, puis 3 au-delà de 8).
+  // colonnes pour tenir sur une seule page (photos de podium agrandies = moins de place
+  // verticale disponible pour le classement, donc seuils plus bas qu'avant).
   const restWithRank = rest.map((p, i) => ({ p, rank: i + 4 }));
-  const numCols = restWithRank.length <= 4 ? 1 : restWithRank.length <= 8 ? 2 : 3;
+  const numCols = restWithRank.length <= 3 ? 1 : restWithRank.length <= 6 ? 2 : 3;
   const colSize = Math.ceil(restWithRank.length / numCols);
   const restCols = Array.from({ length: numCols }, (_, ci) => restWithRank.slice(ci * colSize, (ci + 1) * colSize));
 
@@ -11060,7 +11079,13 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 32px 11px", borderBottom: "2px solid #E3E6EA" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
           {teamLogo
-            ? <img data-sharp-image="true" src={teamLogo} alt="" style={{ width: 38, height: 38, borderRadius: 10, objectFit: "contain", background: "#F6F7F9", border: "1px solid #E3E6EA" }} />
+            // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "le logo de club est également
+            // aplati") : même cause que pour les photos de joueur — object-fit n'est pas respecté
+            // par html2canvas. On dimensionne l'image elle-même (max-width/height + auto) dans un
+            // conteneur centré, pour préserver son ratio d'origine au lieu de l'étirer en carré.
+            ? <div style={{ width: 38, height: 38, borderRadius: 10, background: "#F6F7F9", border: "1px solid #E3E6EA", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", flexShrink: 0 }}>
+                <img data-sharp-image="true" src={teamLogo} alt="" style={{ maxWidth: "100%", maxHeight: "100%", width: "auto", height: "auto", display: "block" }} />
+              </div>
             : <div style={{ width: 38, height: 38, borderRadius: 10, background: "#F6F7F9", border: "1px solid #E3E6EA", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, color: "#9A6B00", fontSize: 14, fontFamily: "ui-monospace, monospace" }}>{(teamName || "Team").slice(0, 2).toUpperCase()}</div>}
           <div>
             <div style={{ fontSize: 17, fontWeight: 800, color: "#1A1D24", lineHeight: 1.1 }}>{teamName || "Team"}</div>
@@ -11079,11 +11104,13 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
             const rank = ranked.indexOf(p) + 1;
             const m = medalDefs[rank] || medalDefs[3];
             const height = podiumHeights[slotIdx];
-            const avatarSize = rank === 1 ? 116 : rank === 2 ? 96 : 88;
+            // Demandé par l'utilisateur ("je dois pouvoir voir la photo des personnes du podium de
+            // loin") : photos sensiblement plus grandes que la première version.
+            const avatarSize = rank === 1 ? 150 : rank === 2 ? 124 : 112;
             const medalSize = rank === 1 ? 32 : rank === 2 ? 26 : 24;
             return (
               <div key={p.id} style={{ display: "flex", flexDirection: "column", alignItems: "center", width: slotWidth, flexShrink: 0 }}>
-                <PlayerAvatar playerName={p.name} size={avatarSize} />
+                <PlayerAvatar playerName={p.name} size={avatarSize} exportSafe />
                 <div style={{ fontWeight: rank === 1 ? 800 : 700, fontSize: rank === 1 ? 15.5 : 13.5, color: "#1A1D24", marginTop: 7 }}>{p.name}</div>
                 {p.position && <div style={{ fontSize: 8.5, letterSpacing: "0.07em", textTransform: "uppercase", color: rank === 1 ? "#9A6B00" : "#8B93A1", fontWeight: 700, margin: "1px 0 8px" }}>{p.position}</div>}
                 <div style={{ display: "flex", gap: rank === 1 ? 7 : 6, marginBottom: rank === 1 ? 10 : 9, flexWrap: "wrap", justifyContent: "center" }}>
@@ -11125,7 +11152,7 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
               {col.map(({ p, rank }) => (
                 <div key={p.id} data-no-split="true" style={{ display: "flex", alignItems: "center", gap: 8, background: "linear-gradient(135deg, #FFE9BE 0%, #FFD27A 100%)", border: "1px solid #E8960C", borderRadius: 8, padding: "6px 10px" }}>
                   <div style={{ width: 16, textAlign: "center", color: "#5C3A00", fontWeight: 700, fontSize: 11, fontFamily: "ui-monospace, monospace", flexShrink: 0 }}>{rank}</div>
-                  <PlayerAvatar playerName={p.name} size={32} />
+                  <PlayerAvatar playerName={p.name} size={32} exportSafe />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 700, fontSize: 11, color: "#1A1300", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</div>
                     {p.position && <div style={{ fontSize: 8, color: "#5C3A00", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.position}</div>}
@@ -11249,7 +11276,7 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
         {ranked.length > 0 && (
           <button onClick={async () => {
             const filename = `${tabName.replace(/\s+/g, "_")}_${todayLocal()}.html`;
-            const pdfOk = await tryExportPdf("rebound-contest-print-content", filename, "light", "landscape", 1.5, 0.85);
+            const pdfOk = await tryExportPdf("rebound-contest-print-content", filename, "light", "landscape", 1.5, 0.85, true);
             if (pdfOk) return;
             const r = buildReportHtml("rebound-contest-print-content", filename, "light");
             if (!r) { alert("Content not found — try again after the page has fully loaded."); return; }
@@ -11483,7 +11510,7 @@ function ScreenContestTab({ roster, isCoach, teamLogo, teamName }) {
         {ranked.length > 0 && (
           <button onClick={async () => {
             const filename = `${tabName.replace(/\s+/g, "_")}_${todayLocal()}.html`;
-            const pdfOk = await tryExportPdf("screen-contest-print-content", filename, "light", "landscape", 1.5, 0.85);
+            const pdfOk = await tryExportPdf("screen-contest-print-content", filename, "light", "landscape", 1.5, 0.85, true);
             if (pdfOk) return;
             const r = buildReportHtml("screen-contest-print-content", filename, "light");
             if (!r) { alert("Content not found — try again after the page has fully loaded."); return; }
