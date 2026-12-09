@@ -11023,9 +11023,14 @@ function useMatchTypeByDate() {
 // exports PDF du site (fond clair, plus grand, plus "poster") plutôt qu'un simple tableau de
 // données. Partagée entre les deux onglets, qui ont exactement la même structure de classement.
 function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked, teamTotal, scopeLabel }) {
-  // Demandé par l'utilisateur : fond BLANC pour limiter l'encre à l'impression, mais en gardant
-  // les barres (podium, classement, bannière Team Total) bien colorées — paysage, podium pour
-  // le top 3, photos/initiales de joueur agrandies.
+  // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : export "format coupé") : ce composant faisait
+  // 1120px de large, mais le conteneur partagé ".print-only" utilisé par tryExportPdf (et par
+  // tous les autres exports PDF du site) a une largeur FIXE de 900px (cf. le <style> global juste
+  // avant <TopBar>) — tout ce qui dépassait 900px à droite était donc purement et simplement
+  // rogné par html2canvas. On aligne maintenant la largeur du poster sur ces 900px, et on
+  // compacte les dimensions (en-tête, podium, lignes) pour que même un roster complet (12-15
+  // joueurs) tienne sur UNE seule page A4 paysage, sans saut de page — demandé explicitement par
+  // l'utilisateur plutôt qu'un classement qui déborde sur une 2e page.
   const catColors = ["#9A6B00", "#1E6F9F", "#7A3FA0", "#B3261E", "#1E7D6B", "#A85A00"];
   const catTints = ["#FFF6E0", "#EAF4FA", "#F5EBFA", "#FBEAE8", "#E8F5F2", "#FBF0E0"];
   const medalDefs = {
@@ -11040,120 +11045,121 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
   const top3 = ranked.slice(0, 3);
   const rest = ranked.slice(3);
   const podiumSlots = [top3[1], top3[0], top3[2]]; // ordre visuel : argent, or, bronze
-  const podiumHeights = [118, 164, 86];
+  const podiumHeights = [62, 84, 48];
+
+  // Nombre de colonnes pour le reste du classement : plus il y a de joueurs, plus on compacte en
+  // colonnes pour tenir sur une seule page (1 colonne jusqu'à 4, puis 2, puis 3 au-delà de 8).
+  const restWithRank = rest.map((p, i) => ({ p, rank: i + 4 }));
+  const numCols = restWithRank.length <= 4 ? 1 : restWithRank.length <= 8 ? 2 : 3;
+  const colSize = Math.ceil(restWithRank.length / numCols);
+  const restCols = Array.from({ length: numCols }, (_, ci) => restWithRank.slice(ci * colSize, (ci + 1) * colSize));
 
   return (
-    <div style={{ width: 1120, background: "#ffffff", color: "#1A1D24", fontFamily: "-apple-system, Segoe UI, Arial, sans-serif", display: "flex", flexDirection: "column" }}>
+    <div style={{ width: 900, background: "#ffffff", color: "#1A1D24", fontFamily: "-apple-system, Segoe UI, Arial, sans-serif", display: "flex", flexDirection: "column" }}>
       {/* En-tête */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "22px 40px 16px", borderBottom: "2px solid #E3E6EA" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 32px 11px", borderBottom: "2px solid #E3E6EA" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
           {teamLogo
-            ? <img data-sharp-image="true" src={teamLogo} alt="" style={{ width: 46, height: 46, borderRadius: 12, objectFit: "contain", background: "#F6F7F9", border: "1px solid #E3E6EA" }} />
-            : <div style={{ width: 46, height: 46, borderRadius: 12, background: "#F6F7F9", border: "1px solid #E3E6EA", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, color: "#9A6B00", fontSize: 16, fontFamily: "ui-monospace, monospace" }}>{(teamName || "Team").slice(0, 2).toUpperCase()}</div>}
+            ? <img data-sharp-image="true" src={teamLogo} alt="" style={{ width: 38, height: 38, borderRadius: 10, objectFit: "contain", background: "#F6F7F9", border: "1px solid #E3E6EA" }} />
+            : <div style={{ width: 38, height: 38, borderRadius: 10, background: "#F6F7F9", border: "1px solid #E3E6EA", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, color: "#9A6B00", fontSize: 14, fontFamily: "ui-monospace, monospace" }}>{(teamName || "Team").slice(0, 2).toUpperCase()}</div>}
           <div>
-            <div style={{ fontSize: 21, fontWeight: 800, color: "#1A1D24", lineHeight: 1.1 }}>{teamName || "Team"}</div>
-            <div style={{ fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase", color: "#8B93A1", fontWeight: 700, marginTop: 3 }}>{scopeLabel}</div>
+            <div style={{ fontSize: 17, fontWeight: 800, color: "#1A1D24", lineHeight: 1.1 }}>{teamName || "Team"}</div>
+            <div style={{ fontSize: 8.5, letterSpacing: "0.07em", textTransform: "uppercase", color: "#8B93A1", fontWeight: 700, marginTop: 2, maxWidth: 560 }}>{scopeLabel}</div>
           </div>
         </div>
-        <div style={{ display: "inline-block", background: "#F2A93B", color: "#1A1300", fontWeight: 800, fontSize: 13, letterSpacing: "0.04em", textTransform: "uppercase", padding: "7px 18px", borderRadius: 999 }}>{tabName}</div>
+        <div style={{ display: "inline-block", background: "#F2A93B", color: "#1A1300", fontWeight: 800, fontSize: 11.5, letterSpacing: "0.04em", textTransform: "uppercase", padding: "6px 15px", borderRadius: 999, flexShrink: 0 }}>{tabName}</div>
       </div>
 
       {/* Podium top 3 */}
       {top3.length > 0 && (
-        <div data-no-split="true" style={{ display: "flex", alignItems: "flex-end", justifyContent: "center", gap: 28, padding: "26px 60px 0" }}>
+        <div data-no-split="true" style={{ display: "flex", alignItems: "flex-end", justifyContent: "center", gap: 18, padding: "14px 32px 0" }}>
           {podiumSlots.map((p, slotIdx) => {
-            const slotWidth = slotIdx === 1 ? 220 : 200;
+            const slotWidth = slotIdx === 1 ? 184 : 168;
             if (!p) return <div key={"empty-" + slotIdx} style={{ width: slotWidth, flexShrink: 0 }} />;
             const rank = ranked.indexOf(p) + 1;
             const m = medalDefs[rank] || medalDefs[3];
             const height = podiumHeights[slotIdx];
-            const avatarSize = rank === 1 ? 104 : rank === 2 ? 84 : 78;
-            const medalSize = rank === 1 ? 52 : rank === 2 ? 40 : 36;
+            const avatarSize = rank === 1 ? 116 : rank === 2 ? 96 : 88;
+            const medalSize = rank === 1 ? 32 : rank === 2 ? 26 : 24;
             return (
               <div key={p.id} style={{ display: "flex", flexDirection: "column", alignItems: "center", width: slotWidth, flexShrink: 0 }}>
                 <PlayerAvatar playerName={p.name} size={avatarSize} />
-                <div style={{ fontWeight: rank === 1 ? 800 : 700, fontSize: rank === 1 ? 18 : 15, color: "#1A1D24", marginTop: 10 }}>{p.name}</div>
-                {p.position && <div style={{ fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase", color: rank === 1 ? "#9A6B00" : "#8B93A1", fontWeight: 700, margin: "2px 0 10px" }}>{p.position}</div>}
-                <div style={{ display: "flex", gap: rank === 1 ? 9 : 8, marginBottom: rank === 1 ? 16 : 14, flexWrap: "wrap", justifyContent: "center" }}>
+                <div style={{ fontWeight: rank === 1 ? 800 : 700, fontSize: rank === 1 ? 15.5 : 13.5, color: "#1A1D24", marginTop: 7 }}>{p.name}</div>
+                {p.position && <div style={{ fontSize: 8.5, letterSpacing: "0.07em", textTransform: "uppercase", color: rank === 1 ? "#9A6B00" : "#8B93A1", fontWeight: 700, margin: "1px 0 8px" }}>{p.position}</div>}
+                <div style={{ display: "flex", gap: rank === 1 ? 7 : 6, marginBottom: rank === 1 ? 10 : 9, flexWrap: "wrap", justifyContent: "center" }}>
                   {categories.map((cat, ci) => (
                     <div key={cat.key} style={{
                       textAlign: "center",
                       background: rank === 1 ? catTints[ci % catTints.length] : "#F6F7F9",
                       border: `1px solid ${rank === 1 ? catColors[ci % catColors.length] : "#E3E6EA"}`,
-                      borderRadius: rank === 1 ? 9 : 8, padding: rank === 1 ? "7px 11px" : "5px 9px", minWidth: rank === 1 ? 52 : 46, fontFamily: "ui-monospace, monospace",
+                      borderRadius: rank === 1 ? 8 : 7, padding: rank === 1 ? "5px 9px" : "4px 8px", minWidth: rank === 1 ? 44 : 40, fontFamily: "ui-monospace, monospace",
                     }}>
-                      <div style={{ fontWeight: 800, fontSize: rank === 1 ? 16 : 14, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</div>
-                      <div style={{ fontSize: rank === 1 ? 8 : 7.5, color: "#8B93A1", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
+                      <div style={{ fontWeight: 800, fontSize: rank === 1 ? 13.5 : 12.5, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</div>
+                      <div style={{ fontSize: rank === 1 ? 7 : 6.5, color: "#8B93A1", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
                     </div>
                   ))}
                 </div>
-                <div style={{ width: "100%", height, borderRadius: "12px 12px 0 0", background: `linear-gradient(180deg, ${m.bandFrom} 0%, ${m.bandTo} 100%)`, border: `${rank === 1 ? 1.5 : 1}px solid ${m.ring}`, borderBottom: "none", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-start", paddingTop: rank === 1 ? 16 : rank === 2 ? 12 : 10 }}>
-                  <svg width={medalSize} height={medalSize} viewBox="0 0 100 100" style={{ marginBottom: rank === 1 ? 8 : rank === 2 ? 6 : 5 }}>
+                <div style={{ width: "100%", height, borderRadius: "10px 10px 0 0", background: `linear-gradient(180deg, ${m.bandFrom} 0%, ${m.bandTo} 100%)`, border: `${rank === 1 ? 1.5 : 1}px solid ${m.ring}`, borderBottom: "none", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-start", paddingTop: rank === 1 ? 9 : rank === 2 ? 7 : 6 }}>
+                  <svg width={medalSize} height={medalSize} viewBox="0 0 100 100" style={{ marginBottom: rank === 1 ? 4 : rank === 2 ? 3 : 2 }}>
                     <defs><linearGradient id={`contest-medal-${rank}`} x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor={m.grad[0]} /><stop offset="1" stopColor={m.grad[1]} /></linearGradient></defs>
-                    <path d="M50 6 90 28V72L50 94 10 72V28Z" fill={`url(#contest-medal-${rank})`} stroke={m.stroke} strokeWidth="3" />
-                    <text x="50" y={rank === 1 ? 64 : 62} textAnchor="middle" fontSize={rank === 1 ? 42 : rank === 2 ? 38 : 36} fontWeight="800" fill={m.text} fontFamily="Arial">{rank}</text>
+                    <path d="M50 6 90 28V72L50 94 10 72V28Z" fill={`url(#contest-medal-${rank})`} stroke={m.stroke} strokeWidth="4" />
+                    <text x="50" y={rank === 1 ? 66 : 64} textAnchor="middle" fontSize={rank === 1 ? 44 : rank === 2 ? 40 : 38} fontWeight="800" fill={m.text} fontFamily="Arial">{rank}</text>
                   </svg>
-                  <div style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 27 : rank === 2 ? 22 : 20, fontWeight: 800, color: m.totalColor }}>{pctOf(p.stats, "total")}</div>
-                  <div style={{ fontSize: rank === 1 ? 9.5 : 8.5, color: m.labelColor, textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 700 }}>Total</div>
+                  <div style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 17.5 : rank === 2 ? 15 : 13.5, fontWeight: 800, color: m.totalColor }}>{pctOf(p.stats, "total")}</div>
+                  <div style={{ fontSize: rank === 1 ? 7.5 : 6.5, color: m.labelColor, textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 700 }}>Total</div>
                 </div>
               </div>
             );
           })}
         </div>
       )}
-      {top3.length > 0 && <div style={{ height: 2, background: "#E3E6EA", margin: "0 60px" }} />}
+      {top3.length > 0 && <div style={{ height: 2, background: "#E3E6EA", margin: "0 32px" }} />}
 
       {/* Reste du classement (4e et suivants) — demandé par l'utilisateur : pas de saut de page à
-          l'export, donc au-delà d'un certain nombre de joueurs on passe à 2 colonnes (2 noms par
-          ligne) plutôt que de laisser le classement déborder sur une 2e page. */}
-      {rest.length > 0 && (() => {
-        const restWithRank = rest.map((p, i) => ({ p, rank: i + 4 }));
-        const twoColumns = restWithRank.length > 5;
-        const half = Math.ceil(restWithRank.length / 2);
-        const cols = twoColumns ? [restWithRank.slice(0, half), restWithRank.slice(half)] : [restWithRank];
-        return (
-          <div style={{ padding: "14px 60px 0", display: "flex", gap: 14 }}>
-            {cols.map((col, colIdx) => (
-              <div key={colIdx} style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 8 }}>
-                {col.map(({ p, rank }) => (
-                  <div key={p.id} data-no-split="true" style={{ display: "flex", alignItems: "center", gap: 12, background: "linear-gradient(135deg, #FFE9BE 0%, #FFD27A 100%)", border: "1px solid #E8960C", borderRadius: 10, padding: "9px 14px" }}>
-                    <div style={{ width: 22, textAlign: "center", color: "#5C3A00", fontWeight: 700, fontSize: 13, fontFamily: "ui-monospace, monospace", flexShrink: 0 }}>{rank}</div>
-                    <PlayerAvatar playerName={p.name} size={46} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontWeight: 700, fontSize: 13, color: "#1A1300" }}>{p.name}</div>
-                      {p.position && <div style={{ fontSize: 9.5, color: "#5C3A00" }}>{p.position}</div>}
-                    </div>
-                    <div style={{ display: "flex", gap: 16 }}>
-                      {categories.map((cat, ci) => (
-                        <div key={cat.key} style={{ fontFamily: "ui-monospace, monospace", fontSize: 12, fontWeight: 700, color: catColors[ci % catColors.length], width: 36, textAlign: "right" }}>{pctOf(p.stats, cat.key)}</div>
-                      ))}
-                      <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 14, fontWeight: 800, color: "#1A1300", width: 40, textAlign: "right" }}>{pctOf(p.stats, "total")}</div>
-                    </div>
+          l'export, donc on compacte en 2 ou 3 colonnes selon le nombre de joueurs plutôt que de
+          laisser le classement déborder sur une 2e page. */}
+      {restWithRank.length > 0 && (
+        <div style={{ padding: "10px 32px 0", display: "flex", gap: 10 }}>
+          {restCols.map((col, colIdx) => (
+            <div key={colIdx} style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+              {col.map(({ p, rank }) => (
+                <div key={p.id} data-no-split="true" style={{ display: "flex", alignItems: "center", gap: 8, background: "linear-gradient(135deg, #FFE9BE 0%, #FFD27A 100%)", border: "1px solid #E8960C", borderRadius: 8, padding: "6px 10px" }}>
+                  <div style={{ width: 16, textAlign: "center", color: "#5C3A00", fontWeight: 700, fontSize: 11, fontFamily: "ui-monospace, monospace", flexShrink: 0 }}>{rank}</div>
+                  <PlayerAvatar playerName={p.name} size={32} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: 11, color: "#1A1300", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</div>
+                    {p.position && <div style={{ fontSize: 8, color: "#5C3A00", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.position}</div>}
                   </div>
-                ))}
-              </div>
-            ))}
-          </div>
-        );
-      })()}
-
-      {/* Bannière Team Total */}
-      <div data-no-split="true" style={{ margin: top3.length > 0 ? "18px 0 0" : "16px 0 0", padding: "16px 60px", background: "linear-gradient(135deg, #F2A93B 0%, #D08A12 100%)", display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
-        <div style={{ width: 8, height: 8, borderRadius: "50%", background: "#1A1300", flexShrink: 0 }} />
-        <div style={{ fontWeight: 800, fontSize: 12.5, textTransform: "uppercase", letterSpacing: "0.08em", color: "#1A1300", flex: 1 }}>Team Total — All Players Combined</div>
-        <div style={{ display: "flex", gap: 22 }}>
-          {categories.map((cat, ci) => (
-            <div key={cat.key} style={{ textAlign: "center", minWidth: 46, fontFamily: "ui-monospace, monospace" }}>
-              <div style={{ fontWeight: 800, fontSize: 17, color: "#1A1300" }}>{pctOf(teamTotal, cat.key)}</div>
-              <div style={{ fontSize: 8, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
+                  <div style={{ display: "flex", gap: 9, flexShrink: 0 }}>
+                    {categories.map((cat, ci) => (
+                      <div key={cat.key} style={{ fontFamily: "ui-monospace, monospace", fontSize: 10, fontWeight: 700, color: catColors[ci % catColors.length], width: 26, textAlign: "right" }}>{pctOf(p.stats, cat.key)}</div>
+                    ))}
+                    <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, fontWeight: 800, color: "#1A1300", width: 28, textAlign: "right" }}>{pctOf(p.stats, "total")}</div>
+                  </div>
+                </div>
+              ))}
             </div>
           ))}
-          <div style={{ textAlign: "center", minWidth: 50, fontFamily: "ui-monospace, monospace" }}>
-            <div style={{ fontWeight: 900, fontSize: 19, color: "#1A1300" }}>{pctOf(teamTotal, "total")}</div>
-            <div style={{ fontSize: 8, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>Total</div>
+        </div>
+      )}
+
+      {/* Bannière Team Total */}
+      <div data-no-split="true" style={{ margin: top3.length > 0 ? "10px 0 0" : "8px 0 0", padding: "9px 32px", background: "linear-gradient(135deg, #F2A93B 0%, #D08A12 100%)", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div style={{ width: 7, height: 7, borderRadius: "50%", background: "#1A1300", flexShrink: 0 }} />
+        <div style={{ fontWeight: 800, fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.07em", color: "#1A1300", flex: 1 }}>Team Total — All Players Combined</div>
+        <div style={{ display: "flex", gap: 16 }}>
+          {categories.map((cat, ci) => (
+            <div key={cat.key} style={{ textAlign: "center", minWidth: 38, fontFamily: "ui-monospace, monospace" }}>
+              <div style={{ fontWeight: 800, fontSize: 14, color: "#1A1300" }}>{pctOf(teamTotal, cat.key)}</div>
+              <div style={{ fontSize: 6.5, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
+            </div>
+          ))}
+          <div style={{ textAlign: "center", minWidth: 42, fontFamily: "ui-monospace, monospace" }}>
+            <div style={{ fontWeight: 900, fontSize: 15, color: "#1A1300" }}>{pctOf(teamTotal, "total")}</div>
+            <div style={{ fontSize: 6.5, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>Total</div>
           </div>
         </div>
-        <div style={{ fontSize: 9, color: "#5C6470", marginLeft: 10 }}>Generated on {new Date().toLocaleDateString("en-US")}</div>
+        <div style={{ fontSize: 7.5, color: "#5C3A00", marginLeft: 6 }}>Generated on {new Date().toLocaleDateString("en-US")}</div>
       </div>
     </div>
   );
