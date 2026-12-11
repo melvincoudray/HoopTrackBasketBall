@@ -22530,10 +22530,20 @@ function ObservationTab({ isCoach }) {
   // complètement le premier import au lieu de s'y ajouter — impossible de combiner plusieurs
   // matchs observés de la même équipe adverse. Chaque import garde maintenant un identifiant,
   // pour pouvoir les combiner (et, si besoin, en retirer un seul plus tard) sans tout perdre.
+  // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "je ne peux importer de timeline, cela reste
+  // en boucle") : quand l'enregistrement sur Supabase échoue (confirmé par les logs Supabase de
+  // l'utilisateur : "canceling statement due to statement timeout", code 57014 — le bloc
+  // "scouting_observations" a grossi avec les imports successifs, et l'écriture complète finit
+  // par dépasser le délai autorisé par la base), storeSet relançait l'erreur mais rien ici ne
+  // l'attrapait : setBusy(false) n'était jamais exécuté, le bouton Import restait donc bloqué
+  // indéfiniment sur "en cours", sans aucun message — d'où l'impression de boucle infinie. On
+  // attrape maintenant l'échec, on redonne la main (bouton réactivé, fichier toujours prêt pour
+  // réessayer) et on affiche un message clair au lieu de rester bloqué silencieusement.
   async function confirmImport() {
     if (!teamName.trim()) { setFileErr("Enter the observed team's name before confirming."); return; }
     if (!preview || preview.forTeamName !== teamName.trim()) { setFileErr("The team name changed after reading the file — please choose the file again."); return; }
     setBusy(true);
+    setFileErr("");
     const name = teamName.trim();
     const existing = observed[name] || { plays: [], imports: [] };
     const importId = uid();
@@ -22546,7 +22556,14 @@ function ObservationTab({ isCoach }) {
         importedAt: new Date().toISOString(), // dernier import, pour l'affichage rétrocompatible
       },
     };
-    await storeSet("scouting_observations", next);
+    try {
+      await storeSet("scouting_observations", next);
+    } catch (e) {
+      console.error("[scouting] confirmImport storeSet FAILED:", e);
+      setBusy(false);
+      setFileErr("Save failed (server busy or data too large) — please try again in a moment. If it keeps failing, split this file into smaller imports.");
+      return;
+    }
     setObserved(next);
     setSelected(name);
     logActivity("scoutingObservation", `${name} · ${preview.fileName || "file"}`);
