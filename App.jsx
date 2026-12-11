@@ -1719,14 +1719,15 @@ async function applyTagAliasesToExistingData(list, scope = { matches: false, obs
     const r = applyTagAliasesToPlays(data.plays, map);
     if (r.changedCount > 0) { await storeSet("match:" + m.id, { ...data, plays: r.plays }); matches += r.changedCount; }
   }
-  const allObserved = scope.observations ? ((await storeGet("scouting_observations")) || {}) : {};
-  let obsChanged = false;
-  const nextObserved = { ...allObserved };
+  const allObserved = scope.observations ? (await loadAllObservedTeams()) : {};
   for (const [teamName, team] of Object.entries(allObserved)) {
     if (!team || !Array.isArray(team.plays)) continue;
     const r = applyTagAliasesToPlays(team.plays, map);
     if (r.changedCount > 0) {
-      nextObserved[teamName] = { ...team, plays: r.plays }; observations += r.changedCount; obsChanged = true;
+      observations += r.changedCount;
+      // N'écrit QUE cette équipe (voir saveOneObservedTeam plus haut) — pas tout le reste des
+      // équipes observées, même si plusieurs sont modifiées dans la même passe.
+      await saveOneObservedTeam(teamName, { ...team, plays: r.plays });
       // Les joueurs taggés se "confirment" par équipe, sous leur nom exact : si l'ancienne
       // orthographe était confirmée, la nouvelle l'est aussi — sinon les actions fusionnées ne
       // seraient pas comptées dans la fiche du joueur tant qu'on ne recoche pas son nom.
@@ -1744,7 +1745,6 @@ async function applyTagAliasesToExistingData(list, scope = { matches: false, obs
       } catch (e) { /* non bloquant */ }
     }
   }
-  if (obsChanged) await storeSet("scouting_observations", nextObserved);
   return { matches, observations };
 }
 
@@ -1769,7 +1769,7 @@ async function scanTagNamesInData(query) {
       }
     }
   }
-  const allObserved = (await storeGet("scouting_observations")) || {};
+  const allObserved = await loadAllObservedTeams();
   for (const team of Object.values(allObserved)) {
     for (const p of ((team && team.plays) || [])) {
       for (const name of [...Object.keys(p.tags || {}), ...(p.player ? [p.player] : [])]) {
@@ -3462,7 +3462,7 @@ async function loadSlideData(names, playerTeams, needMine, standingTeams = [], f
   const teamNames = (await storeGet("scouting_teams")) || [];
   const teams = {};
   for (const n of teamNames) { const t = await storeGet("scouting:" + n); if (t) teams[n] = t; }
-  const obs = (await storeGet("scouting_observations")) || {};
+  const obs = await loadAllObservedTeams();
   const layout = { ...DEFAULT_SCOUTING_LAYOUT, ...((await storeGet("scouting_layout")) || {}) };
   const logos = {};
   for (const n of names) {
@@ -18292,7 +18292,7 @@ function ScoutingStaffPanel({ teamName, isCoach }) {
   async function load() {
     setLoading(true);
     setFiles((await storeGet("scouting_staff_files:" + teamName)) || []);
-    const allObserved = (await storeGet("scouting_observations")) || {};
+    const allObserved = await loadAllObservedTeams();
     // Même correspondance insensible à la casse/aux espaces que partout ailleurs entre
     // Observation et Scouting Report.
     const key = Object.keys(allObserved).find(k => normTag(k) === normTag(teamName)) || null;
@@ -18304,8 +18304,7 @@ function ScoutingStaffPanel({ teamName, isCoach }) {
   // Enregistre une modification faite depuis ce panneau (case cochée, fichier remplacé…) dans le
   // même stockage qu'Observation — les deux écrans restent donc toujours identiques.
   async function saveObservationTeam(nextTeam) {
-    const all = (await storeGet("scouting_observations")) || {};
-    await storeSet("scouting_observations", { ...all, [obsKey]: nextTeam });
+    await saveOneObservedTeam(obsKey, nextTeam);
     setObservation(nextTeam);
   }
 
@@ -18973,7 +18972,7 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
     // by playtype" (même dénominateur = somme des comptes de la catégorie) — même % par playtype,
     // et une somme qui fait toujours 100%.
     const calc = plays => categoryFreqMap(plays, PT.labels);
-    const obs = (await storeGet("scouting_observations")) || {};
+    const obs = await loadAllObservedTeams();
     Object.entries(obs).forEach(([n, tm]) => { const pl = observationIncludedPlays(tm); if (normTag(n) === normTag(teamName)) PT.myPlays = pl; PT.teams[n] = { off: calc(pl.filter(isOffense)), def: calc(pl.filter(isDefense)) }; });
     // BUG RÉEL CORRIGÉ (demandé par l'utilisateur) : "nos" stats (playtypes, défense d'écran…)
     // prenaient TOUS nos matchs codés, sans tenir compte des matchs sélectionnés ailleurs dans
@@ -22115,7 +22114,7 @@ function useAllObservations(matchFilter, side = "off") {
   useEffect(() => {
     let alive = true;
     (async () => {
-      const all = (await storeGet("scouting_observations")) || {};
+      const all = await loadAllObservedTeams();
       let out = {};
       for (const [name, team] of Object.entries(all)) {
         const plays = observationIncludedPlays(team).filter(keep);
@@ -22487,7 +22486,7 @@ function ObservationTab({ isCoach }) {
   useEffect(() => { load(); }, []);
   async function load() {
     setLoading(true);
-    setObserved((await storeGet("scouting_observations")) || {});
+    setObserved(await loadAllObservedTeams());
     setLoading(false);
   }
 
@@ -22548,23 +22547,22 @@ function ObservationTab({ isCoach }) {
     const existing = observed[name] || { plays: [], imports: [] };
     const importId = uid();
     const taggedPlays = preview.plays.map(p => ({ ...p, importId }));
-    const next = {
-      ...observed,
-      [name]: {
-        plays: [...(existing.plays || []), ...taggedPlays],
-        imports: [...(existing.imports || []), { id: importId, fileName: preview.fileName || "file.dnk", importedAt: new Date().toISOString(), playsCount: taggedPlays.length }],
-        importedAt: new Date().toISOString(), // dernier import, pour l'affichage rétrocompatible
-      },
+    const nextTeam = {
+      plays: [...(existing.plays || []), ...taggedPlays],
+      imports: [...(existing.imports || []), { id: importId, fileName: preview.fileName || "file.dnk", importedAt: new Date().toISOString(), playsCount: taggedPlays.length }],
+      importedAt: new Date().toISOString(), // dernier import, pour l'affichage rétrocompatible
     };
     try {
-      await storeSet("scouting_observations", next);
+      // N'écrit QUE cette équipe (voir saveOneObservedTeam plus haut) — plus la totalité de
+      // toutes les équipes observées, qui est exactement ce qui causait le timeout.
+      await saveOneObservedTeam(name, nextTeam);
     } catch (e) {
       console.error("[scouting] confirmImport storeSet FAILED:", e);
       setBusy(false);
       setFileErr("Save failed (server busy or data too large) — please try again in a moment. If it keeps failing, split this file into smaller imports.");
       return;
     }
-    setObserved(next);
+    setObserved({ ...observed, [name]: nextTeam });
     setSelected(name);
     logActivity("scoutingObservation", `${name} · ${preview.fileName || "file"}`);
     setPreview(null); setTeamName("");
@@ -22575,15 +22573,14 @@ function ObservationTab({ isCoach }) {
   // Enregistre la version modifiée de l'équipe affichée (cases cochées, fichier remplacé ou
   // retiré…) — utilisée par ObservationTeamPanel.
   async function saveSelectedTeam(nextTeam) {
-    const next = { ...observed, [selected]: nextTeam };
-    setObserved(next);
-    await storeSet("scouting_observations", next);
+    setObserved({ ...observed, [selected]: nextTeam });
+    await saveOneObservedTeam(selected, nextTeam);
   }
 
   async function removeObserved(name) {
     const next = { ...observed };
     delete next[name];
-    await storeSet("scouting_observations", next);
+    await deleteOneObservedTeam(name);
     setObserved(next);
     if (selected === name) setSelected(null);
   }
