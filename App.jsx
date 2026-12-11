@@ -626,6 +626,60 @@ async function storeDelete(key) {
   } catch (e) {}
   delete memoryStore[k];
 }
+// Stockage éclaté par équipe observée (BUG RÉEL CORRIGÉ, signalé par l'utilisateur : "je ne
+// peux importer de timeline, cela reste en boucle" — confirmé par ses logs Supabase : "canceling
+// statement due to statement timeout", code Postgres 57014). Avant, TOUTES les équipes observées
+// étaient stockées dans un seul bloc "scouting_observations" : chaque import, même d'une seule
+// équipe, réécrivait la totalité de ce bloc (toutes les équipes confondues), dont la taille ne
+// pouvait que grossir au fil des imports — jusqu'à dépasser le délai d'écriture autorisé par la
+// base. On garde maintenant un petit index ("scouting_observations_index", juste la liste des
+// noms) et une clé séparée par équipe ("scouting_observations:<nom>") : chaque import/
+// modification/suppression n'écrit ainsi QUE les données de l'équipe concernée (plus l'index,
+// seulement si la liste des noms a changé), au lieu de la somme de toutes les équipes observées.
+let scoutingObsMigrationDone = false;
+async function migrateScoutingObservationsIfNeeded() {
+  if (scoutingObsMigrationDone) return;
+  scoutingObsMigrationDone = true; // une seule tentative par session, même si elle échoue
+  try {
+    const old = await storeGet("scouting_observations");
+    if (!old || typeof old !== "object" || !Object.keys(old).length) return;
+    const names = Object.keys(old);
+    for (const name of names) {
+      await storeSet("scouting_observations:" + name, old[name]);
+    }
+    await storeSet("scouting_observations_index", names);
+    await storeDelete("scouting_observations");
+  } catch (e) {
+    console.error("[scouting] migration de scouting_observations échouée :", e);
+    scoutingObsMigrationDone = false; // on retentera au prochain accès de cette session
+  }
+}
+async function loadObservedIndex() {
+  await migrateScoutingObservationsIfNeeded();
+  return (await storeGet("scouting_observations_index")) || [];
+}
+async function loadAllObservedTeams() {
+  const names = await loadObservedIndex();
+  const result = {};
+  for (const name of names) {
+    const team = await storeGet("scouting_observations:" + name);
+    if (team) result[name] = team;
+  }
+  return result;
+}
+async function saveOneObservedTeam(name, data) {
+  await migrateScoutingObservationsIfNeeded();
+  await storeSet("scouting_observations:" + name, data);
+  const names = await loadObservedIndex();
+  if (!names.includes(name)) await storeSet("scouting_observations_index", [...names, name]);
+}
+async function deleteOneObservedTeam(name) {
+  await migrateScoutingObservationsIfNeeded();
+  await storeDelete("scouting_observations:" + name);
+  const names = await loadObservedIndex();
+  if (names.includes(name)) await storeSet("scouting_observations_index", names.filter(n => n !== name));
+}
+
 async function storeList(prefix) {
   await supabaseInit;
   const p = TEAM_PREFIX + prefix;
