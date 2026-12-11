@@ -5775,7 +5775,7 @@ function shootingSelection(plays, cats) {
 // Demand\u00e9 par l'utilisateur : "+" ne doit pas compter comme une diff\u00e9rence non plus (ex.
 // "Diamond + Dallas" == "Diamond Dallas"), au m\u00eame titre que les accents/majuscules/espaces d\u00e9j\u00e0
 // ignor\u00e9s \u2014 partout o\u00f9 normTag est utilis\u00e9 (tags, plays, noms de joueurs/\u00e9quipes\u2026).
-function normTag(s) { return String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s\-_/'\u2019\u2018`\u00b4+]/g, ""); }
+function normTag(s) { return String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[\s\-_/'\u2019\u2018`\u00b4]/g, ""); }
 
 function tagIsSet(tags, canonicalLabel) {
   const norm = normTag(canonicalLabel);
