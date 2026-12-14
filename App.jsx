@@ -4,7 +4,7 @@ import * as XLSX from "xlsx";
 import initSqlJs from "sql.js";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { toBlobURL } from "@ffmpeg/util";
-import { Upload, Users, LayoutGrid, LogOut, Trash2, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ShieldCheck, Plus, X, AlertTriangle, TrendingUp, TrendingDown, Minus, BarChart3, ClipboardList, Download, Camera, Search, Home, Video, Link as LinkIcon, Calendar, Star, Bell, BellOff, Pencil, RefreshCw, Film } from "lucide-react";
+import { Upload, Users, LayoutGrid, LogOut, Trash2, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ShieldCheck, Plus, X, AlertTriangle, TrendingUp, TrendingDown, Minus, BarChart3, ClipboardList, Download, Camera, Search, Home, Video, Link as LinkIcon, Calendar, Star, Bell, BellOff, Pencil, RefreshCw, Film, Check } from "lucide-react";
 import {
   PieChart, Pie, Cell, ComposedChart, Bar as RBar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
   RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar,
@@ -5091,13 +5091,19 @@ function MontageTab({ isCoach }) {
   const selectedIndex = selectedItem ? items.indexOf(selectedItem) : -1;
 
   // Demandé par l'utilisateur : copier plusieurs séquences (clips et/ou slides) d'un montage pour
-  // les coller dans un autre — voir MONTAGE_CLIPBOARD plus haut. Sélection multiple via case à
-  // cocher sur chaque vignette, indépendante de la sélection "carte détaillée" (selectedId)
-  // ci-dessus, pour ne pas perdre la case cochée en cliquant juste pour prévisualiser un élément.
+  // les coller dans un autre — voir MONTAGE_CLIPBOARD plus haut. D'abord fait avec une toute
+  // petite case à cocher sur chaque vignette : l'utilisateur l'a trouvée difficile à viser
+  // rapidement. "selectMode" bascule donc le clic sur la vignette ENTIÈRE (le grand encadré) : pas
+  // de case à cocher, le clic direct sur une vignette la sélectionne/désélectionne, et la
+  // prévisualisation normale (carte détaillée) est mise en pause tant qu'on est dans ce mode —
+  // sinon chaque clic de sélection ouvrirait aussi la carte, ce qui serait déroutant.
+  const [selectMode, setSelectMode] = useState(false);
   const [checkedIds, setCheckedIds] = useState(() => new Set());
   const [clipboardVersion, setClipboardVersion] = useState(0); // forcé à changer pour re-rendre après un copier/coller
-  useEffect(() => { setCheckedIds(new Set()); }, [activeId]); // changer de montage vide la sélection (pas le presse-papier)
+  const [confirmDeleteChecked, setConfirmDeleteChecked] = useState(false);
+  useEffect(() => { setCheckedIds(new Set()); setSelectMode(false); setConfirmDeleteChecked(false); }, [activeId]); // changer de montage vide la sélection (pas le presse-papier)
   function toggleChecked(id) {
+    setConfirmDeleteChecked(false);
     setCheckedIds(s => { const next = new Set(s); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   }
   function copyChecked() {
@@ -5106,11 +5112,21 @@ function MontageTab({ isCoach }) {
     MONTAGE_CLIPBOARD = chosen.map(i => JSON.parse(JSON.stringify(i))); // snapshot, voir commentaire sur MONTAGE_CLIPBOARD
     setClipboardVersion(v => v + 1);
     setCheckedIds(new Set());
+    setSelectMode(false);
   }
   function pasteClipboard() {
     if (!MONTAGE_CLIPBOARD || !MONTAGE_CLIPBOARD.length) return;
     const copies = MONTAGE_CLIPBOARD.map(i => ({ ...JSON.parse(JSON.stringify(i)), id: uid() }));
     persist(mapActive(m => ({ ...m, items: [...m.items, ...copies] })));
+  }
+  // Demandé par l'utilisateur : pouvoir aussi supprimer d'un coup tous les éléments sélectionnés
+  // (pas seulement les copier) — confirmation obligatoire comme pour la suppression d'un montage
+  // entier juste au-dessus (confirmDel), vu que l'action n'est pas réversible.
+  function deleteChecked() {
+    persist(mapActive(m => ({ ...m, items: m.items.filter(i => !checkedIds.has(i.id)) })));
+    setCheckedIds(new Set());
+    setConfirmDeleteChecked(false);
+    setSelectMode(false);
   }
 
   // Enregistrement : immédiat pour les actions ponctuelles, différé (600 ms) pour les curseurs.
@@ -5425,21 +5441,30 @@ function MontageTab({ isCoach }) {
             </div>
           )}
 
-          {/* Demandé par l'utilisateur : copier plusieurs séquences (clips et/ou slides) d'un
-              montage pour les coller dans un autre. Case à cocher par vignette (ci-dessous) +
-              cette petite barre : "Copy" devient actif dès qu'au moins une vignette est cochée,
-              "Paste" dès qu'un copier a déjà eu lieu (dans N'IMPORTE QUEL montage visité depuis
-              l'ouverture du site — voir MONTAGE_CLIPBOARD), y compris après avoir changé de
-              montage actif entre-temps. */}
-          {isCoach && (checkedIds.size > 0 || MONTAGE_CLIPBOARD) && (
+          {/* Demandé par l'utilisateur : copier (ou supprimer) plusieurs séquences (clips et/ou
+              slides) d'un montage pour les coller dans un autre. D'abord fait avec une toute
+              petite case à cocher sur chaque vignette, jugée trop difficile à viser rapidement —
+              remplacée par un bouton "Select clips" qui bascule le clic sur la vignette ENTIÈRE
+              (voir selectMode, onClick des vignettes plus bas). */}
+          {isCoach && (
             <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}>
-              {checkedIds.size > 0 && (
+              {!selectMode ? (
+                <button onClick={() => setSelectMode(true)} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5 }}>Select clips</button>
+              ) : confirmDeleteChecked ? (
                 <>
-                  <button onClick={copyChecked} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5 }}>Copy {checkedIds.size} selected</button>
-                  <button onClick={() => setCheckedIds(new Set())} style={{ background: "none", border: "none", color: "#5C6470", fontSize: 12, cursor: "pointer" }}>Clear selection</button>
+                  <span style={{ fontSize: 12.5, color: RED }}>Delete {checkedIds.size} item{checkedIds.size > 1 ? "s" : ""}? This can't be undone.</span>
+                  <button onClick={deleteChecked} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5, borderColor: RED, color: RED }}>Confirm delete</button>
+                  <button onClick={() => setConfirmDeleteChecked(false)} style={{ background: "none", border: "none", color: "#5C6470", fontSize: 12, cursor: "pointer" }}>Cancel</button>
+                </>
+              ) : (
+                <>
+                  <span style={{ fontSize: 12.5, color: "#8B93A1" }}>{checkedIds.size} selected — click thumbnails to toggle</span>
+                  <button disabled={!checkedIds.size} onClick={copyChecked} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5, opacity: checkedIds.size ? 1 : 0.5 }}>Copy</button>
+                  <button disabled={!checkedIds.size} onClick={() => setConfirmDeleteChecked(true)} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5, opacity: checkedIds.size ? 1 : 0.5, borderColor: checkedIds.size ? RED : LINE, color: checkedIds.size ? RED : "#8B93A1" }}>Delete</button>
+                  <button onClick={() => { setSelectMode(false); setCheckedIds(new Set()); }} style={{ background: "none", border: "none", color: "#5C6470", fontSize: 12, cursor: "pointer" }}>Done</button>
                 </>
               )}
-              {MONTAGE_CLIPBOARD && (
+              {!selectMode && MONTAGE_CLIPBOARD && (
                 <button onClick={pasteClipboard} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5 }}>
                   Paste {MONTAGE_CLIPBOARD.length} item{MONTAGE_CLIPBOARD.length > 1 ? "s" : ""} here
                 </button>
@@ -5451,7 +5476,10 @@ function MontageTab({ isCoach }) {
               80 éléments par exemple —, des cartes pleine taille côte à côte restent trop longues
               à parcourir). Chaque vignette est petite et fixe (clic = sélection, glisser = réordonner,
               même logique d'index qu'avant) ; la carte complète (vidéo + trim, ou slide + édition)
-              ne s'affiche que pour l'élément sélectionné — jamais tous les lecteurs vidéo à la fois. */}
+              ne s'affiche que pour l'élément sélectionné — jamais tous les lecteurs vidéo à la fois.
+              En mode sélection (selectMode), le clic sur la vignette entière coche/décoche au lieu
+              d'ouvrir la carte détaillée — demandé par l'utilisateur, la case à cocher d'origine
+              étant trop petite pour être visée rapidement. */}
           <div style={{ display: "flex", flexDirection: "row", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 8 }}>
             {items.length === 0 && <EmptyState text="This montage is empty." />}
             {items.map((it, i) => {
@@ -5460,18 +5488,19 @@ function MontageTab({ isCoach }) {
               const dur = it.type === "slide" ? Number(it.duration || 0) : (it.trimEnd - it.trimStart);
               return (
                 <div key={it.id} title={it.type === "slide" ? slideTitle(it) : it.label}
-                  draggable={isCoach} onDragStart={() => setDragFrom(i)} onDragOver={e => { if (isCoach) e.preventDefault(); }}
-                  onDrop={() => { if (isCoach && dragFrom !== null) moveItem(dragFrom, i); setDragFrom(null); }}
-                  onClick={() => setSelectedId(it.id)}
+                  draggable={isCoach && !selectMode} onDragStart={() => setDragFrom(i)} onDragOver={e => { if (isCoach && !selectMode) e.preventDefault(); }}
+                  onDrop={() => { if (isCoach && !selectMode && dragFrom !== null) moveItem(dragFrom, i); setDragFrom(null); }}
+                  onClick={() => selectMode ? toggleChecked(it.id) : setSelectedId(it.id)}
                   style={{
                     flex: "0 0 72px", width: 72, height: 60, borderRadius: 8, cursor: "pointer", position: "relative", overflow: "hidden",
-                    border: `2px solid ${sel ? AMBER : LINE}`, background: it.type === "slide" ? AMBER_DIM : PANEL2,
+                    border: `2px solid ${selectMode ? (checked ? TEAL : LINE) : (sel ? AMBER : LINE)}`, background: it.type === "slide" ? AMBER_DIM : PANEL2,
                     display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2,
                   }}>
                   <span style={{ position: "absolute", top: 3, left: 5, fontSize: 9, color: "#5C6470", fontFamily: "ui-monospace, monospace" }}>{i + 1}</span>
-                  {isCoach && (
-                    <input type="checkbox" checked={checked} onClick={e => e.stopPropagation()} onChange={() => toggleChecked(it.id)}
-                      style={{ position: "absolute", top: 2, right: 3, margin: 0, cursor: "pointer" }} />
+                  {selectMode && checked && (
+                    <div style={{ position: "absolute", inset: 0, background: "rgba(45,212,191,0.28)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                      <Check size={20} color={TEAL} strokeWidth={3} />
+                    </div>
                   )}
                   {it.type === "slide" ? <LayoutGrid size={16} color={AMBER} /> : <Film size={16} color="#8B93A1" />}
                   <span style={{ fontSize: 8.5, color: "#8B93A1" }}>{dur.toFixed(1)}s</span>
