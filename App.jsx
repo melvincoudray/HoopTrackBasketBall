@@ -2147,6 +2147,16 @@ function SecondaryTagPickerModal({ name, side, category, cats, onConfirm, onClos
 // Team et Scouting. Rien n'est envoyé nulle part, et tout disparaît au rechargement de la page.
 const CLIP_VIDEO_CACHE = new Map();
 
+// Demandé par l'utilisateur : pouvoir copier plusieurs séquences (clips et/ou slides) d'un
+// montage pour les coller dans un autre. Presse-papier partagé en mémoire (comme
+// CLIP_VIDEO_CACHE juste au-dessus) : une copie SNAPSHOT des éléments sélectionnés, pour que
+// modifier l'original APRÈS un copier n'altère pas ce qui sera collé. Les clips gardent leur
+// "sourceKey" tel quel (la vidéo reste à réimporter dans le montage de destination si elle n'y
+// est pas déjà en cache, exactement comme pour tout autre clip) ; de nouveaux "id" sont générés
+// au moment du collage (pas de la copie) pour permettre plusieurs collages successifs sans jamais
+// produire d'id en double, y compris en recollant plusieurs fois le même presse-papier.
+let MONTAGE_CLIPBOARD = null;
+
 // Demandé par l'utilisateur : pouvoir lancer le téléchargement du montage complet (clips
 // individuels d'un joueur, voir downloadFullVideo plus bas) en arrière-plan — naviguer ailleurs
 // sur le site pendant que ça tourne, et enchaîner plusieurs téléchargements à la suite plutôt que
@@ -5080,6 +5090,29 @@ function MontageTab({ isCoach }) {
   const selectedItem = items.find(i => i.id === selectedId) || null;
   const selectedIndex = selectedItem ? items.indexOf(selectedItem) : -1;
 
+  // Demandé par l'utilisateur : copier plusieurs séquences (clips et/ou slides) d'un montage pour
+  // les coller dans un autre — voir MONTAGE_CLIPBOARD plus haut. Sélection multiple via case à
+  // cocher sur chaque vignette, indépendante de la sélection "carte détaillée" (selectedId)
+  // ci-dessus, pour ne pas perdre la case cochée en cliquant juste pour prévisualiser un élément.
+  const [checkedIds, setCheckedIds] = useState(() => new Set());
+  const [clipboardVersion, setClipboardVersion] = useState(0); // forcé à changer pour re-rendre après un copier/coller
+  useEffect(() => { setCheckedIds(new Set()); }, [activeId]); // changer de montage vide la sélection (pas le presse-papier)
+  function toggleChecked(id) {
+    setCheckedIds(s => { const next = new Set(s); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+  }
+  function copyChecked() {
+    const chosen = items.filter(i => checkedIds.has(i.id));
+    if (!chosen.length) return;
+    MONTAGE_CLIPBOARD = chosen.map(i => JSON.parse(JSON.stringify(i))); // snapshot, voir commentaire sur MONTAGE_CLIPBOARD
+    setClipboardVersion(v => v + 1);
+    setCheckedIds(new Set());
+  }
+  function pasteClipboard() {
+    if (!MONTAGE_CLIPBOARD || !MONTAGE_CLIPBOARD.length) return;
+    const copies = MONTAGE_CLIPBOARD.map(i => ({ ...JSON.parse(JSON.stringify(i)), id: uid() }));
+    persist(mapActive(m => ({ ...m, items: [...m.items, ...copies] })));
+  }
+
   // Enregistrement : immédiat pour les actions ponctuelles, différé (600 ms) pour les curseurs.
   function persist(next, soon) {
     setMontages(next);
@@ -5392,6 +5425,28 @@ function MontageTab({ isCoach }) {
             </div>
           )}
 
+          {/* Demandé par l'utilisateur : copier plusieurs séquences (clips et/ou slides) d'un
+              montage pour les coller dans un autre. Case à cocher par vignette (ci-dessous) +
+              cette petite barre : "Copy" devient actif dès qu'au moins une vignette est cochée,
+              "Paste" dès qu'un copier a déjà eu lieu (dans N'IMPORTE QUEL montage visité depuis
+              l'ouverture du site — voir MONTAGE_CLIPBOARD), y compris après avoir changé de
+              montage actif entre-temps. */}
+          {isCoach && (checkedIds.size > 0 || MONTAGE_CLIPBOARD) && (
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}>
+              {checkedIds.size > 0 && (
+                <>
+                  <button onClick={copyChecked} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5 }}>Copy {checkedIds.size} selected</button>
+                  <button onClick={() => setCheckedIds(new Set())} style={{ background: "none", border: "none", color: "#5C6470", fontSize: 12, cursor: "pointer" }}>Clear selection</button>
+                </>
+              )}
+              {MONTAGE_CLIPBOARD && (
+                <button onClick={pasteClipboard} style={{ ...btnSecondary, width: "auto", padding: "6px 14px", fontSize: 12.5 }}>
+                  Paste {MONTAGE_CLIPBOARD.length} item{MONTAGE_CLIPBOARD.length > 1 ? "s" : ""} here
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Timeline HORIZONTALE EN MINIATURES (demandé par l'utilisateur : avec un gros montage —
               80 éléments par exemple —, des cartes pleine taille côte à côte restent trop longues
               à parcourir). Chaque vignette est petite et fixe (clic = sélection, glisser = réordonner,
@@ -5401,6 +5456,7 @@ function MontageTab({ isCoach }) {
             {items.length === 0 && <EmptyState text="This montage is empty." />}
             {items.map((it, i) => {
               const sel = it.id === selectedId;
+              const checked = checkedIds.has(it.id);
               const dur = it.type === "slide" ? Number(it.duration || 0) : (it.trimEnd - it.trimStart);
               return (
                 <div key={it.id} title={it.type === "slide" ? slideTitle(it) : it.label}
@@ -5413,6 +5469,10 @@ function MontageTab({ isCoach }) {
                     display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2,
                   }}>
                   <span style={{ position: "absolute", top: 3, left: 5, fontSize: 9, color: "#5C6470", fontFamily: "ui-monospace, monospace" }}>{i + 1}</span>
+                  {isCoach && (
+                    <input type="checkbox" checked={checked} onClick={e => e.stopPropagation()} onChange={() => toggleChecked(it.id)}
+                      style={{ position: "absolute", top: 2, right: 3, margin: 0, cursor: "pointer" }} />
+                  )}
                   {it.type === "slide" ? <LayoutGrid size={16} color={AMBER} /> : <Film size={16} color="#8B93A1" />}
                   <span style={{ fontSize: 8.5, color: "#8B93A1" }}>{dur.toFixed(1)}s</span>
                 </div>
@@ -16894,6 +16954,47 @@ function ScoutingPlayerForm({ initial, onSave, onCancel, busy, teamName, onChang
     // qu'elle reste figée pour toujours à la valeur du jour de l'ajout.
     setHighlights(h => [...h, { label: label.replace(/^% /, "% ").replace("Theoretical Possessions", "Poss."), value: Math.round(v) + (isPct ? "%" : ""), src: label }]);
   }
+  // Demandé par l'utilisateur : pouvoir ajouter directement, comme pour les stats Box Score FFBB
+  // ci-dessus, une bulle "Frequency" ou "PPPP" d'un playtype — mais calculée UNIQUEMENT sur les
+  // actions de CE joueur dans les données de Scouting Observation (et non sur toute l'équipe
+  // observée). Le fichier importé (.dnk) ne tague chaque action que par un numéro de maillot (voir
+  // useObservationPlayerTagMap plus haut, et son commentaire sur l'ambiguïté des numéros partagés
+  // entre les deux équipes d'un même match) : on ne retient donc que les actions tagées avec LE
+  // numéro de maillot de ce joueur, et seulement si ce numéro a déjà été confirmé comme appartenant
+  // à cette équipe dans l'onglet Observation (sinon on risquerait de compter les actions de
+  // l'adversaire du jour, qui peut partager le même numéro). Frequency arrondie au multiple de 5
+  // SUPÉRIEUR, PPPP arrondi au dixième SUPÉRIEUR — jamais au plus proche ni vers le bas, comme
+  // demandé.
+  const [obsBusy, setObsBusy] = useState(false);
+  const [obsErr, setObsErr] = useState("");
+  async function addObservedPlaytypeStat(value) {
+    if (!value) return;
+    const sep = value.lastIndexOf("||");
+    const playtypeLabel = value.slice(0, sep);
+    const metricKey = value.slice(sep + 2);
+    setObsErr(""); setObsBusy(true);
+    try {
+      const team = await loadOneObservedTeam(teamName);
+      if (!team || !Array.isArray(team.plays) || !team.plays.length) { setObsErr("No Scouting Observation data for this team yet."); return; }
+      const myJersey = String(jersey || "").trim();
+      if (!myJersey) { setObsErr("Enter this player's jersey number first."); return; }
+      const tagMap = (await storeGet("scouting_observation_player_tags:" + teamName)) || {};
+      if (tagMap[myJersey] !== true) { setObsErr(`Jersey #${myJersey} isn't confirmed yet as belonging to this team in the Observation tab.`); return; }
+      const playerPlays = team.plays.filter(p => String(p.player) === myJersey);
+      if (!playerPlays.length) { setObsErr(`No action tagged #${myJersey} found in the Observation data.`); return; }
+      const stat = obsTagStat(playerPlays, playtypeLabel, currentTagCategories());
+      const rounded = metricKey === "freq" ? Math.ceil(stat.freq / 5) * 5 : Math.ceil(stat.pppp * 10) / 10;
+      setHighlights(h => [...h, {
+        label: `${playtypeLabel} ${metricKey === "freq" ? "Frequency" : "PPPP"}`,
+        value: metricKey === "freq" ? `${rounded}%` : rounded.toFixed(1),
+        src: "obs:" + playtypeLabel + ":" + metricKey,
+      }]);
+    } catch (e) {
+      setObsErr(e.message || "Could not compute this stat.");
+    } finally {
+      setObsBusy(false);
+    }
+  }
   function addHighlight() { setHighlights(h => [...h, { label: "", value: "" }]); }
   function updateHighlight(i, field, v) { setHighlights(h => h.map((x, j) => j === i ? { ...x, [field]: v } : x)); }
   function removeHighlight(i) { setHighlights(h => h.filter((_, j) => j !== i)); }
@@ -16979,6 +17080,14 @@ function ScoutingPlayerForm({ initial, onSave, onCancel, busy, teamName, onChang
               {FFBB_BOX_DEFS.filter(d => d[0] !== "Games played").map(d => <option key={d[0]} value={d[0]}>{d[0]}</option>)}
             </select>
             {fbErr && <span style={{ fontSize: 11.5, color: RED }}>{fbErr}</span>}
+            <select value="" disabled={obsBusy} onChange={e => { const v = e.target.value; e.target.value = ""; addObservedPlaytypeStat(v); }} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: 280 }}>
+              <option value="">{obsBusy ? "Computing…" : "+ Add a playtype stat (Scouting Observation)"}</option>
+              {PLAYTYPES_LIST().map(label => [
+                <option key={label + "||freq"} value={label + "||freq"}>{label} — Frequency</option>,
+                <option key={label + "||pppp"} value={label + "||pppp"}>{label} — PPPP</option>,
+              ])}
+            </select>
+            {obsErr && <span style={{ fontSize: 11.5, color: RED }}>{obsErr}</span>}
           </div>
         )}
         {highlights.map((h, i) => (
