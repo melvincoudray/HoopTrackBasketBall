@@ -4988,6 +4988,15 @@ function MontageTab({ isCoach }) {
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const [resultUrl, setResultUrl] = useState(null);
+  // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "Generate in background" met du temps à
+  // démarrer — surtout avec des slides, qui doivent être rendues en PNG une à une AVANT d'entrer
+  // dans la file d'attente — et rien à l'écran ne montrait que le clic avait été pris en compte,
+  // poussant à recliquer pendant ce temps, ce qui mettait PLUSIEURS fois le même montage dans la
+  // file). Ce nouvel état passe à true DÈS le clic (avant le moindre rendu de slide), désactive
+  // aussitôt le bouton et affiche "Adding to the background queue…" à sa place — le clic est donc
+  // visiblement pris en compte tout de suite, et un reclic pendant la préparation ne fait plus
+  // rien (bouton désactivé) au lieu d'ajouter un doublon.
+  const [bgQueuing, setBgQueuing] = useState(false);
   const resultRef = useRef(null);
   const runIdRef = useRef(0);
   const busyRef = useRef(false);
@@ -5246,25 +5255,36 @@ function MontageTab({ isCoach }) {
   // déjà rendues en PNG, vidéos déjà en mémoire) puis envoyé à la file d'attente partagée
   // (enqueueFullMontageJob), pour ne pas avoir à garder cet onglet ouvert jusqu'à la fin.
   async function exportMontageInBackground() {
+    if (bgQueuing) return; // reclic pendant la préparation (bouton déjà désactivé, voir ci-dessous) : ignoré plutôt que d'ajouter un doublon
     const segs = items.filter(i => i.type === "clip" || i.type === "slide");
     setError("");
     if (!segs.length) { setError("Add at least one clip or slide first."); return; }
     const clips = segs.filter(i => i.type === "clip");
     const missing = Array.from(new Set(clips.filter(c => !CLIP_VIDEO_CACHE.get(c.sourceKey)).map(c => c.sourceName)));
     if (missing.length) { setError("Import the missing video(s) first: " + missing.join(", ")); return; }
-    const hasSlides = segs.some(s => s.type === "slide");
-    const files = {};
-    for (const k of Array.from(new Set(clips.map(c => c.sourceKey)))) files[k] = CLIP_VIDEO_CACHE.get(k);
-    const specSegs = [];
-    for (const s of segs) {
-      if (s.type === "slide") {
-        const blob = await renderSlidePng(s, sdata, simgs);
-        specSegs.push({ kind: "slide", duration: s.duration, pngBytes: new Uint8Array(await blob.arrayBuffer()) });
-      } else {
-        specSegs.push({ kind: "clip", sourceKey: s.sourceKey, start: s.trimStart, end: s.trimEnd });
+    // Passe à true AVANT le moindre rendu de slide (potentiellement long) : le clic est donc
+    // visiblement pris en compte tout de suite (bouton désactivé, libellé "Adding…"), au lieu de
+    // ne rien montrer pendant la préparation — ce qui poussait à recliquer.
+    setBgQueuing(true);
+    try {
+      const hasSlides = segs.some(s => s.type === "slide");
+      const files = {};
+      for (const k of Array.from(new Set(clips.map(c => c.sourceKey)))) files[k] = CLIP_VIDEO_CACHE.get(k);
+      const specSegs = [];
+      for (const s of segs) {
+        if (s.type === "slide") {
+          const blob = await renderSlidePng(s, sdata, simgs);
+          specSegs.push({ kind: "slide", duration: s.duration, pngBytes: new Uint8Array(await blob.arrayBuffer()) });
+        } else {
+          specSegs.push({ kind: "clip", sourceKey: s.sourceKey, start: s.trimStart, end: s.trimEnd });
+        }
       }
+      enqueueFullMontageJob(active.name, { segs: specSegs, files, precise: exportMode === "precise" || hasSlides });
+    } catch (e) {
+      setError(e.message || "Could not add this montage to the background queue.");
+    } finally {
+      setBgQueuing(false);
     }
-    enqueueFullMontageJob(active.name, { segs: specSegs, files, precise: exportMode === "precise" || hasSlides });
   }
 
   if (montages === null) return <EmptyState text="Loading…" />;
@@ -5477,7 +5497,11 @@ function MontageTab({ isCoach }) {
                 {/* Demandé par l'utilisateur : pouvoir continuer à utiliser le site pendant que ce
                     montage se génère (même file d'attente que "Generate in background" dans la
                     fenêtre de clips — voir BackgroundJobsTray, visible depuis n'importe quel onglet). */}
-                {!busy && <button onClick={exportMontageInBackground} style={{ background: "none", border: `1px solid ${LINE}`, borderRadius: 8, color: "#8B93A1", cursor: "pointer", fontSize: 12, padding: "6px 12px", fontFamily: "inherit" }}>Generate in background</button>}
+                {!busy && (
+                  <button disabled={bgQueuing} onClick={exportMontageInBackground} style={{ background: "none", border: `1px solid ${LINE}`, borderRadius: 8, color: "#8B93A1", cursor: bgQueuing ? "default" : "pointer", opacity: bgQueuing ? 0.6 : 1, fontSize: 12, padding: "6px 12px", fontFamily: "inherit" }}>
+                    {bgQueuing ? "Adding to the background queue…" : "Generate in background"}
+                  </button>
+                )}
               </div>
               {error && <div style={{ color: RED, fontSize: 12.5 }}>{error}</div>}
               {!busy && progress && <div style={{ color: TEAL, fontSize: 12.5 }}>{progress}</div>}
