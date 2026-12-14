@@ -4997,6 +4997,15 @@ function MontageTab({ isCoach }) {
   // visiblement pris en compte tout de suite, et un reclic pendant la préparation ne fait plus
   // rien (bouton désactivé) au lieu d'ajouter un doublon.
   const [bgQueuing, setBgQueuing] = useState(false);
+  // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "ça me met énormément de temps avant de
+  // commencer l'export" — en réalité la file d'attente démarre tout de suite, mais le rendu de
+  // CHAQUE slide en PNG, fait ICI avant la mise en file pour que le montage survive si l'on quitte
+  // cet onglet entre-temps — attente des polices/images, délai fixe de 450 ms… — pouvait prendre
+  // plusieurs secondes par slide, pendant lesquelles seul "Adding to the background queue…" restait
+  // affiché sans bouger, donnant l'impression que rien ne se passait). Ce texte détaille maintenant
+  // quelle slide est en cours de rendu, exactement comme "Rendering slide i/N…" pour l'export au
+  // premier plan juste au-dessus.
+  const [bgQueueProgress, setBgQueueProgress] = useState("");
   const resultRef = useRef(null);
   const runIdRef = useRef(0);
   const busyRef = useRef(false);
@@ -5266,13 +5275,18 @@ function MontageTab({ isCoach }) {
     // visiblement pris en compte tout de suite (bouton désactivé, libellé "Adding…"), au lieu de
     // ne rien montrer pendant la préparation — ce qui poussait à recliquer.
     setBgQueuing(true);
+    setBgQueueProgress("");
     try {
       const hasSlides = segs.some(s => s.type === "slide");
+      const slideCountForProgress = segs.filter(s => s.type === "slide").length;
       const files = {};
       for (const k of Array.from(new Set(clips.map(c => c.sourceKey)))) files[k] = CLIP_VIDEO_CACHE.get(k);
       const specSegs = [];
+      let slideDone = 0;
       for (const s of segs) {
         if (s.type === "slide") {
+          slideDone++;
+          setBgQueueProgress(`Rendering slide ${slideDone}/${slideCountForProgress}…`);
           const blob = await renderSlidePng(s, sdata, simgs);
           specSegs.push({ kind: "slide", duration: s.duration, pngBytes: new Uint8Array(await blob.arrayBuffer()) });
         } else {
@@ -5284,6 +5298,7 @@ function MontageTab({ isCoach }) {
       setError(e.message || "Could not add this montage to the background queue.");
     } finally {
       setBgQueuing(false);
+      setBgQueueProgress("");
     }
   }
 
@@ -5499,7 +5514,7 @@ function MontageTab({ isCoach }) {
                     fenêtre de clips — voir BackgroundJobsTray, visible depuis n'importe quel onglet). */}
                 {!busy && (
                   <button disabled={bgQueuing} onClick={exportMontageInBackground} style={{ background: "none", border: `1px solid ${LINE}`, borderRadius: 8, color: "#8B93A1", cursor: bgQueuing ? "default" : "pointer", opacity: bgQueuing ? 0.6 : 1, fontSize: 12, padding: "6px 12px", fontFamily: "inherit" }}>
-                    {bgQueuing ? "Adding to the background queue…" : "Generate in background"}
+                    {bgQueuing ? (bgQueueProgress || "Adding to the background queue…") : "Generate in background"}
                   </button>
                 )}
               </div>
