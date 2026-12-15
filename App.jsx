@@ -18176,6 +18176,79 @@ function drawFrameSvg(fr, pal, extra) {
   }
   return drawCourtSvg(pal, pal.big && drawVB(fr) !== `0 0 500 ${drawH(fr)}`, !!fr.full) + (fr.lines || []).map(l => drawLineSvg(l, pal)).join("") + items.map(it => drawItemSvg(it, pal)).join("") + (extra || "");
 }
+// Rendu VECTORIEL natif jsPDF d'un schéma de play — solution de repli pour le PDF "Player handout"
+// (demandé : "donne-moi une possibilité pour le schéma du Play", le rendu via SVG→Image→Canvas→PNG
+// échouant silencieusement pour certains schémas, cause non identifiée malgré plusieurs correctifs
+// successifs — encodage, viewBox dégénérée, etc.). Cette version ne charge AUCUNE image de façon
+// asynchrone : elle dessine directement avec les primitives de jsPDF (rect/circle/line/text), donc
+// elle ne peut pas échouer de la même manière. Le terrain est volontairement simplifié (juste le
+// contour et la raquette, pas l'arc à 3pts) : à la taille d'une vignette, seules les positions et
+// les flèches comptent vraiment pour le coach.
+function drawFramePdfVector(doc, fr, pal, boxX, boxY, boxW, boxH) {
+  let items = fr.items || [];
+  if (pal.big && !items.some(i => i.t === "o" && i.h)) {
+    const ball = items.find(i => i.t === "ball");
+    if (ball) {
+      let best = null, bd = 34;
+      items.forEach(i => { if (i.t === "o") { const d = Math.hypot(i.x - ball.x, i.y - ball.y); if (d < bd) { bd = d; best = i; } } });
+      if (best) items = items.map(i => i === best ? { ...i, h: true } : i);
+    }
+  }
+  const vb = drawVB(fr), [vx, vy, vw, vh] = vb.split(" ").map(Number);
+  const scale = Math.min(boxW / vw, boxH / vh);
+  const ox = boxX + (boxW - vw * scale) / 2 - vx * scale, oy = boxY + (boxH - vh * scale) / 2 - vy * scale;
+  const px = x => ox + x * scale, py = y => oy + y * scale;
+  const hexToRgb = hex => { const n = parseInt(String(hex || "#000000").replace("#", ""), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+  const lineRgb = hexToRgb(pal.line), offRgb = hexToRgb(pal.off), defRgb = hexToRgb(pal.def), courtRgb = hexToRgb(pal.court), offTxtRgb = hexToRgb(pal.offtxt);
+
+  doc.setFillColor(...courtRgb); doc.rect(boxX, boxY, boxW, boxH, "F");
+  doc.setDrawColor(...lineRgb); doc.setLineWidth(Math.max(0.15, 0.9 * scale));
+  const H = drawH(fr);
+  doc.rect(px(1), py(1), 498 * scale, (H - 1) * scale);
+  doc.rect(px(168), py(1), 164 * scale, 192 * scale); // raquette (arc à 3pts omis à cette échelle)
+
+  (fr.lines || []).forEach(l => {
+    const pts = drawSamplePts(l);
+    if (pts.length < 2) return;
+    doc.setDrawColor(...offRgb); doc.setLineWidth(Math.max(0.15, 1 * scale));
+    if (doc.setLineDashPattern) doc.setLineDashPattern(l.kind === "pass" ? [Math.max(0.6, 1.2 * scale), Math.max(0.5, 1 * scale)] : [], 0);
+    for (let i = 1; i < pts.length; i++) doc.line(px(pts[i - 1].x), py(pts[i - 1].y), px(pts[i].x), py(pts[i].y));
+    if (doc.setLineDashPattern) doc.setLineDashPattern([], 0);
+    if (l.kind !== "screen") {
+      const e = pts[pts.length - 1], p = pts[Math.max(0, pts.length - 4)];
+      let ux = e.x - p.x, uy = e.y - p.y; const d = Math.hypot(ux, uy) || 1; ux /= d; uy /= d;
+      const nx = -uy, ny = ux;
+      const t1 = { x: e.x - ux * DRAW_HEAD + nx * DRAW_HW, y: e.y - uy * DRAW_HEAD + ny * DRAW_HW };
+      const t2 = { x: e.x - ux * DRAW_HEAD - nx * DRAW_HW, y: e.y - uy * DRAW_HEAD - ny * DRAW_HW };
+      doc.setFillColor(...offRgb);
+      if (doc.triangle) doc.triangle(px(e.x), py(e.y), px(t1.x), py(t1.y), px(t2.x), py(t2.y), "F");
+    }
+  });
+
+  items.forEach(it => {
+    if (it.t === "o") {
+      const R = (pal.big ? 21 : 12) * scale, RH = (pal.big ? 28 : 18) * scale, FS = Math.max(3.5, (pal.big ? 27 : 13) * scale * 0.62);
+      if (it.h) { doc.setDrawColor(...offRgb); doc.setLineWidth(Math.max(0.2, (pal.big ? 3 : 1.8) * scale)); doc.circle(px(it.x), py(it.y), RH, "S"); }
+      doc.setFillColor(...offRgb); doc.circle(px(it.x), py(it.y), R, "F");
+      if (it.n != null && String(it.n) !== "") {
+        doc.setFont("helvetica", "bold"); doc.setFontSize(FS); doc.setTextColor(...offTxtRgb);
+        doc.text(String(it.n), px(it.x), py(it.y) + FS * 0.33, { align: "center" });
+      }
+    } else if (it.t === "x") {
+      const D = (pal.big ? 14 : 9) * scale;
+      doc.setDrawColor(...defRgb); doc.setLineWidth(Math.max(0.25, (pal.big ? 3.6 : 3) * scale));
+      doc.line(px(it.x) - D, py(it.y) - D, px(it.x) + D, py(it.y) + D);
+      doc.line(px(it.x) + D, py(it.y) - D, px(it.x) - D, py(it.y) + D);
+    } else if (it.t === "dho") {
+      const k = pal.big ? 1.45 : 1, w = 13 * k * scale, g = 5 * k * scale;
+      doc.setDrawColor(...offRgb); doc.setLineWidth(Math.max(0.2, (pal.big ? 4 : 3) * scale));
+      doc.line(px(it.x) - w, py(it.y) - g, px(it.x) + w, py(it.y) - g);
+      doc.line(px(it.x) - w, py(it.y) + g, px(it.x) + w, py(it.y) + g);
+    } else { // ballon
+      doc.setFillColor(...offRgb); doc.circle(px(it.x), py(it.y), Math.max(1, 6.5 * scale), "F");
+    }
+  });
+}
 function DrawThumb({ frame, pal, style }) {
   return <svg viewBox={drawVB(frame)} style={{ width: "100%", height: "auto", display: "block", ...style }} dangerouslySetInnerHTML={{ __html: drawFrameSvg(frame, pal || DRAW_PAL_EDIT) }} />;
 }
@@ -21163,15 +21236,26 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
       for (let fi = 0; fi < frames.length; fi++) {
         try {
           const fr = frames[fi];
-          const img = await repSvgToPng(drawFrameSvg(fr, DRAW_PAL_PRINT), drawVB(fr), 200);
-          if (!img) { hpRenderErr = `null vb=${drawVB(fr)} items=${(fr.items || []).length} lines=${(fr.lines || []).length}`; continue; }
           const cx0 = boxX + (fi % fcols) * cellW, cy0 = boxY + Math.floor(fi / fcols) * cellH;
           const cs = Math.min(cellW, cellH) - cellGap;
-          let iw2 = cs, ih2 = cs * img.ratio;
-          if (ih2 > cs) { ih2 = cs; iw2 = cs / img.ratio; }
-          doc.addImage(img.png, "PNG", cx0 + (cellW - iw2) / 2, cy0 + (cellH - ih2) / 2, iw2, ih2);
+          const img = await repSvgToPng(drawFrameSvg(fr, DRAW_PAL_PRINT), drawVB(fr), 200);
+          if (img) {
+            let iw2 = cs, ih2 = cs * img.ratio;
+            if (ih2 > cs) { ih2 = cs; iw2 = cs / img.ratio; }
+            doc.addImage(img.png, "PNG", cx0 + (cellW - iw2) / 2, cy0 + (cellH - ih2) / 2, iw2, ih2);
+          } else {
+            // Demandé ("donne-moi une possibilité pour le schéma") : le rendu image (SVG→PNG)
+            // échoue silencieusement pour certains schémas sans qu'on ait pu identifier pourquoi,
+            // malgré plusieurs correctifs — repli en dessin VECTORIEL natif jsPDF (voir
+            // drawFramePdfVector), qui ne dépend d'aucun chargement d'image et ne peut donc pas
+            // échouer de la même façon.
+            drawFramePdfVector(doc, fr, DRAW_PAL_PRINT, cx0 + (cellW - cs) / 2, cy0 + (cellH - cs) / 2, cs, cs);
+          }
           drawnAny = true;
-        } catch (e) { hpRenderErr = String((e && e.message) || e); /* diagramme illisible, case suivante */ }
+        } catch (e) {
+          hpRenderErr = String((e && e.message) || e);
+          try { const fr = frames[fi]; const cx0 = boxX + (fi % fcols) * cellW, cy0 = boxY + Math.floor(fi / fcols) * cellH, cs = Math.min(cellW, cellH) - cellGap; drawFramePdfVector(doc, fr, DRAW_PAL_PRINT, cx0 + (cellW - cs) / 2, cy0 + (cellH - cs) / 2, cs, cs); drawnAny = true; } catch { /* vraiment rien à afficher pour cette case */ }
+        }
       }
     }
     if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 6, color: REP.MUTE, align: "center", maxW: boxS - 6 }); }
