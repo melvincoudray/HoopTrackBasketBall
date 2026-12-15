@@ -20851,7 +20851,15 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // Vrai(s) diagramme(s) Draw — playbook du play le plus utilisé (même résolution nom→dessin que
   // "Most frequent and most efficient plays" dans exportScoutingReportPdf : lien manuel prioritaire
   // sur la correspondance par nom). S'il y en a plusieurs (jusqu'à 4), on les montre tous.
-  const topPlayDiagram = topPlay ? resolveScoutingPlayDiagram(topPlay.label, await loadPlaybookPlays(teamName), await loadScoutingPlayLinks(teamName), (await storeGet("scouting_observation_play_names:" + teamName)) || {}) : null;
+  const hpAllPlays = await loadPlaybookPlays(teamName);
+  const hpLinks = await loadScoutingPlayLinks(teamName);
+  const hpPlayNames = (await storeGet("scouting_observation_play_names:" + teamName)) || {};
+  const topPlayDiagram = topPlay ? resolveScoutingPlayDiagram(topPlay.label, hpAllPlays, hpLinks, hpPlayNames) : null;
+  // DIAGNOSTIC TEMPORAIRE (demandé : toujours "No diagram linked" malgré un auto-match correct à
+  // l'écran) — affiche les valeurs réelles utilisées par la résolution, pour localiser l'écart
+  // exact entre l'écran et le PDF sans deviner une 4e fois à l'aveugle. À retirer une fois la
+  // vraie cause confirmée.
+  const hpDebug = topPlay ? `DEBUG team="${teamName}" tag="${topPlay.label}" call="${hpPlayNames[topPlay.label] || "(none)"}" drawnPlays=${hpAllPlays.length} nameHit=${hpAllPlays.filter(p => normTag(p.name) === normTag(topPlay.label) || (hpPlayNames[topPlay.label] && normTag(p.name) === normTag(hpPlayNames[topPlay.label]))).length} linked=${hpLinks[topPlay.label] ? "yes" : "no"}` : "";
 
   const spacingLabels = SPACING_LIST(cats);
   const topSpacings = topCategoryBucket(theirOff, spacingLabels, 3);
@@ -21123,6 +21131,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 5.5, color: REP.MUTE, align: "center", maxW: boxS - 4 }); }
     text(topPlay.label, offX + 56, y + 30, { size: 11, bold: true, maxW: colW - 64 });
     if (frames.length > 1) text(`${frames.length} diagrams`, offX + 56, y + 42, { size: 6.5, color: REP.MUTE });
+    if (!drawnAny && hpDebug) text(hpDebug, offX + 56, y + 48, { size: 4.8, color: REP.RED, maxW: colW - 64 });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
@@ -21169,7 +21178,10 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     const x = M + i * (pcardW + 8);
     cardBox(x, y, pcardW, pcardH);
     const cx = x + pcardW / 2;
-    if (p.card && p.card.photo) { try { doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - photoD / 2, y + 10, photoD, photoD); } catch { logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2); } }
+    // Demandé : fond blanc derrière la photo, pas noir — une photo PNG avec zones transparentes
+    // (coins, fond détouré) se voyait remplie de noir par défaut ; un rectangle blanc dessous
+    // comble la transparence avant de poser l'image.
+    if (p.card && p.card.photo) { try { rect(cx - photoD / 2, y + 10, photoD, photoD, REP.WHITE); doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - photoD / 2, y + 10, photoD, photoD); } catch { logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2); } }
     else logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2);
     const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
     text(p.fp.name, cx, y + 80, { size: 13, bold: true, align: "center", maxW: pcardW - 10 });
