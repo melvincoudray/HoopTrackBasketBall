@@ -20734,6 +20734,10 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
 
   const fbRank = leagueRank(D.all, "fbPts", teamName);
   const topPlay = [...D.playStats].sort((a, b) => b.n - a.n)[0] || null;
+  // Vrai(s) diagramme(s) Draw — playbook du play le plus utilisé (même résolution nom→dessin que
+  // "Most frequent and most efficient plays" dans exportScoutingReportPdf : lien manuel prioritaire
+  // sur la correspondance par nom). S'il y en a plusieurs (jusqu'à 4), on les montre tous.
+  const topPlayDiagram = topPlay ? resolveScoutingPlayDiagram(topPlay.label, await loadPlaybookPlays(teamName), await loadScoutingPlayLinks(teamName)) : null;
 
   const spacingLabels = SPACING_LIST(cats);
   const topSpacings = topCategoryBucket(theirOff, spacingLabels, 3);
@@ -20742,18 +20746,43 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const defTypeLabels = categoryTags("Defense type", cats);
   const defTypeRows = categoryBreakdown(theirDef, defTypeLabels).sort((a, b) => b.count - a.count);
   const secondDefType = defTypeRows[1] || null;
+  const thirdDefType = defTypeRows[2] || null; // demandé : aussi la 3e défense ("zone type") la plus utilisée
 
   const top3ScreenDef = (D.screenDefOverall || []).slice(0, 3);
   const spacingAgainst = categoryBreakdown(theirDef, spacingLabels).filter(g => g.count >= 5).sort((a, b) => b.pppp - a.pppp).slice(0, 2);
 
-  const postupPlays = theirDef.filter(p => tagIsSet(p.tags, "Postup"));
-  const postupDef = categoryBreakdown(postupPlays, SCREEN_DEFENSE_LIST(cats)).sort((a, b) => b.count - a.count)[0] || null;
+  // Catégorie personnalisée du coach (Settings → Column categories — Scouting Observation) :
+  // "Post Defense" avec les tags "Post 1v1"/"Post Trap" (remplace l'ancienne approximation via
+  // "Screen defense" sur les actions taguées "Postup").
+  const postDefLabels = categoryTags("Post Defense", cats);
+  const postupDef = postDefLabels.length ? categoryBreakdown(theirDef, postDefLabels).sort((a, b) => b.count - a.count)[0] || null : null;
 
-  const top3 = (D.FF || []).slice(0, 3).map(item => {
+  // BUG RÉEL CORRIGÉ : les actions par joueur étaient filtrées par simple correspondance de nom
+  // (matchesScoutingPlayer), sans tenir compte des décisions "confirmedTags" de Scouting Observation
+  // (ObservationPlayerStrip) — un même numéro de maillot pouvant exister des deux côtés, un tag
+  // explicitement décoché par le coach comme n'appartenant PAS à cette équipe pouvait quand même
+  // être compté ici. On applique maintenant exactement la même règle.
+  const tagMap = (await storeGet("scouting_observation_player_tags:" + teamName)) || {};
+  const allPlayerTags = new Set();
+  for (const p of theirOff) if (p.player) allPlayerTags.add(p.player);
+  for (const p of theirDef) if (p.player) allPlayerTags.add(p.player);
+  const confirmedTags = new Set([...allPlayerTags].filter(t => {
+    const autoMatched = (players || []).some(p => matchesScoutingPlayer(t, p));
+    return tagMap[t] === true || (tagMap[t] !== false && autoMatched);
+  }));
+  // BUG RÉEL CORRIGÉ (signalé par l'utilisateur, shot charts vides pour les 3 joueurs alors qu'ils
+  // existent bien sur "Scouting Report Stats") : le shot chart affiché là-bas vient de LiveStats
+  // (D.LS.shotZones — rempli dès que le coach a suivi un match de CETTE équipe en LiveStats, pas
+  // seulement les nôtres), PAS d'un recalcul depuis Scouting Observation comme je le faisais ici.
+  // On réutilise donc le même rendu que RsPlayerCards (lsShotChartSvg) plutôt qu'un nouveau calcul.
+  const szFor = name => { if (!D.LS || !D.LS.shotZones) return null; const k = Object.keys(D.LS.shotZones).find(n => repNameMatch(n, name)); return k ? D.LS.shotZones[k] : null; };
+  const top3 = await Promise.all((D.FF || []).slice(0, 3).map(async item => {
     const card = (players || []).find(p => ffbbSamePerson(p, item.fp));
-    const playerOff = card ? theirOff.filter(p => p.player && matchesScoutingPlayer(p.player, card)) : [];
-    return { fp: item.fp, st: item.st, card, zoneStats: computeShotZoneStats(playerOff, cats), topTypes: topCategoryBucket(playerOff, PLAYTYPES_LIST(cats), 2) };
-  });
+    const playerOff = card ? theirOff.filter(p => p.player && confirmedTags.has(p.player) && matchesScoutingPlayer(p.player, card)) : [];
+    const lsZones = szFor(item.fp.name);
+    const shotImg = lsZones ? await repSvgToPng(lsShotChartSvg(lsZones, "#5C6470").inner, "0 0 300 260", 260).catch(() => null) : null;
+    return { fp: item.fp, st: item.st, card, shotImg, topTypes: topCategoryBucket(playerOff, PLAYTYPES_LIST(cats), 2) };
+  }));
 
   const firstLeg = firstLegGameFor(D.games, ourName, teamName);
   const teamLogoClean = await logoClean(D.t.logo).catch(() => D.t.logo);
@@ -20794,6 +20823,16 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // Bandeau de titre de section façon maquette (fond marine, texte blanc) — remplace le simple
   // texte orange, trop pauvre visuellement comparé à la maquette validée par le coach.
   const NAVY = [34, 48, 77];
+  // Les encadrés ("Fast break points", etc.) n'avaient qu'un simple TRAIT de couleur REP.BG (gris
+  // très clair) — quasi invisible sur fond blanc. "card" ajoute un léger remplissage + une bordure
+  // plus visible (gris moyen, pas noir) pour qu'on distingue clairement chaque bloc.
+  const BORDER = [207, 213, 224];
+  const cardBox = (x, yy, w, h, r = 4) => { rect(x, yy, w, h, REP.BG, r); frame(x, yy, w, h, BORDER, r); };
+  const roundUp5 = n => Math.ceil(n / 5) * 5; // demandé : % de fréquence arrondis au multiple de 5 supérieur
+  // Postes FFBB stockés en numéro ("1".."5", parfois combinés "2-3") — l'utilisateur veut le libellé
+  // anglais usuel (PG/SG/SF/PF/C) plutôt que le chiffre brut.
+  const POS_LABEL = { 1: "PG", 2: "SG", 3: "SF", 4: "PF", 5: "C" };
+  const posLabel = pos => String(pos || "").split("-").map(n => POS_LABEL[n.trim()] || n.trim()).filter(Boolean).join("/");
   const sectionBand = (x, yy, w, label, sub) => {
     rect(x, yy, w, 14, NAVY, 3);
     text(label.toUpperCase(), x + 7, yy + 10, { size: 8, bold: true, color: REP.WHITE });
@@ -20829,7 +20868,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const ctxY = M + 58, ctxH = 72;
   const ctxGap = 8, ctxW = (W - 2 * M - 2 * ctxGap) / 3;
   const ctx1 = M, ctx2 = M + ctxW + ctxGap, ctx3 = M + 2 * (ctxW + ctxGap);
-  [ctx1, ctx2, ctx3].forEach(x => frame(x, ctxY, ctxW, ctxH, REP.BG));
+  [ctx1, ctx2, ctx3].forEach(x => cardBox(x, ctxY, ctxW, ctxH));
   // -- forme --
   text("RECENT FORM — LAST 5", ctx1 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
   const last5 = (D.recentGames || []).slice(-5);
@@ -20881,7 +20920,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const tileW = (W - 2 * M - 16) / 3;
   [["Possessions", D.t.stats.poss, ourStats && ourStats.poss], ["ORTG", D.t.stats.ortg, ourStats && ourStats.ortg], ["DRTG", D.t.stats.drtg, ourStats && ourStats.drtg]].forEach(([label, v, us], i) => {
     const x = M + i * (tileW + 8);
-    frame(x, y, tileW, 34, REP.BG);
+    cardBox(x, y, tileW, 34);
     text(label.toUpperCase(), x + 8, y + 12, { size: 6.5, bold: true, color: REP.MUTE });
     text(v != null ? v.toFixed(1) : "–", x + 8, y + 27, { size: 13, bold: true });
     text(`us: ${us != null ? us.toFixed(1) : "–"}`, x + tileW - 8, y + 27, { size: 7.5, color: REP.MUTE, align: "right" });
@@ -20889,7 +20928,8 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   y += 42;
   const swW = (W - 2 * M - 8) / 2;
   const swCol = (x, title, list, color) => {
-    frame(x, y, swW, 46, color === REP.GRN ? REP.LGRN : REP.LRED);
+    rect(x, y, swW, 46, color === REP.GRN ? REP.LGRN : REP.LRED, 4);
+    frame(x, y, swW, 46, color, 4);
     text(title, x + 8, y + 12, { size: 7, bold: true, color });
     list.forEach((r, i) => {
       const ry = y + 24 + i * 11;
@@ -20911,43 +20951,58 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   y += 14 + 6;
   const rowH = 58, rowGap = 6;
   // -- ligne 1 : fast break / 2e défense --
-  frame(offX, y, colW, rowH, REP.BG); frame(defX, y, colW, rowH, REP.BG);
+  cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Fast break points — division rank", offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (fbRank) rankPill(offX + 8, y + 32, `#${fbRank.rank}`, `of ${fbRank.total} teams`); else text("Not enough LiveStats data.", offX + 8, y + 32, { size: 7.5, color: REP.MUTE });
-  text("2nd most used defense", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE });
-  if (secondDefType) rankPill(defX + 8, y + 32, secondDefType.label, `${secondDefType.freq.toFixed(0)}% of possessions`, REP.GREY); else text("Not enough data.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
+  text("2nd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  if (secondDefType) rankPill(defX + 8, y + 33, secondDefType.label, `${roundUp5(secondDefType.freq)}% of possessions`, REP.GREY); else text("Not enough data.", defX + 8, y + 33, { size: 7.5, color: REP.MUTE });
+  if (thirdDefType) text(`+ 3rd: ${thirdDefType.label} (${roundUp5(thirdDefType.freq)}%)`, defX + 8, y + 51, { size: 6.5, color: REP.MUTE, maxW: colW - 16 });
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
-  frame(offX, y, colW, rowH, REP.BG); frame(defX, y, colW, rowH, REP.BG);
-  text(topPlay ? `Most used play — ${topPlay.freq.toFixed(0)}% of poss. · ${topPlay.ppp.toFixed(2)} pts/poss` : "Most used play", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
+  text(topPlay ? `Most used play — ${roundUp5(topPlay.freq)}% of poss. (freq.) · ${topPlay.ppp.toFixed(2)} pts/poss` : "Most used play", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (topPlay) {
-    // Schéma générique (pas le vrai diagramme du Draw — voir note en tête de fonction).
-    const dx = offX + 10, dy = y + 20, dw = 46, dh = 32;
-    dc(REP.MUTE); doc.setLineWidth(0.5);
-    doc.line(dx, dy + dh, dx + dw, dy + dh); // base
-    doc.circle(dx + dw / 2, dy, 1.5, "S"); doc.circle(dx + 4, dy + dh - 4, 1.5, "S"); doc.circle(dx + dw - 4, dy + dh - 4, 1.5, "S");
-    fc(REP.OR); doc.circle(dx + dw / 2, dy + dh - 6, 1.5, "F");
-    dc(REP.OR); doc.rect(dx + dw / 2 - 3, dy + dh / 2 - 3, 6, 6, "S");
-    text(topPlay.label, offX + 64, y + 30, { size: 11, bold: true });
-    text("Diagram: see Draw — playbook", offX + 64, y + 42, { size: 6.5, color: REP.MUTE });
+    const boxX = offX + 8, boxY = y + 18, boxS = 40; // carré, jamais déformé (comme ailleurs dans l'app)
+    const frames = topPlayDiagram ? topPlayDiagram.frames.slice(0, 4) : [];
+    let drawnAny = false;
+    if (frames.length) {
+      const fcols = frames.length >= 2 ? 2 : 1, frows = frames.length >= 3 ? 2 : 1;
+      const cellW = boxS / fcols, cellH = boxS / frows, cellGap = 1.5;
+      for (let fi = 0; fi < frames.length; fi++) {
+        try {
+          const fr = frames[fi];
+          const img = await repSvgToPng(drawFrameSvg(fr, DRAW_PAL_PRINT), drawVB(fr), 200);
+          if (!img) continue;
+          const cx0 = boxX + (fi % fcols) * cellW, cy0 = boxY + Math.floor(fi / fcols) * cellH;
+          const cs = Math.min(cellW, cellH) - cellGap;
+          let iw2 = cs, ih2 = cs * img.ratio;
+          if (ih2 > cs) { ih2 = cs; iw2 = cs / img.ratio; }
+          doc.addImage(img.png, "PNG", cx0 + (cellW - iw2) / 2, cy0 + (cellH - ih2) / 2, iw2, ih2);
+          drawnAny = true;
+        } catch { /* diagramme illisible, case suivante */ }
+      }
+    }
+    if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 5.5, color: REP.MUTE, align: "center", maxW: boxS - 4 }); }
+    text(topPlay.label, offX + 56, y + 30, { size: 11, bold: true, maxW: colW - 64 });
+    if (frames.length > 1) text(`${frames.length} diagrams`, offX + 56, y + 42, { size: 6.5, color: REP.MUTE });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
-  text("Most used screen coverages", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
+  text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
-    const ry = y + 24 + i * 11;
+    const ry = y + 25 + i * 10.5;
     text(r.name, defX + 8, ry, { size: 7.3, maxW: colW - 90 });
-    text(`${r.freq.toFixed(0)}%`, defX + colW - 50, ry, { size: 7, color: REP.MUTE, align: "right" });
-    text(r.pppp.toFixed(2), defX + colW - 8, ry, { size: 7.3, bold: true, align: "right" });
+    text(`${roundUp5(r.freq)}%`, defX + colW - 50, ry, { size: 7, color: REP.MUTE, align: "right" });
+    text(r.pppp.toFixed(2) + " ppp", defX + colW - 8, ry, { size: 7, bold: true, align: "right" });
   }); else text("Not enough data.", defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   y += rowH + rowGap;
   // -- ligne 3 : spacings les + utilisés + le + efficace / spacings les + efficaces contre eux --
-  frame(offX, y, colW, rowH, REP.BG); frame(defX, y, colW, rowH, REP.BG);
-  text("Most used screen spacings", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
+  cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
+  text("Most used screen spacings (frequency)", offX + 8, y + 12, { size: 6.8, bold: true, color: REP.MUTE });
   topSpacings.forEach((s, i) => {
-    const ry = y + 22 + i * 10;
-    text(s.name, offX + 8, ry, { size: 7, maxW: colW - 60 });
-    text(`${s.freq.toFixed(0)}%`, offX + colW - 8, ry, { size: 7, bold: true, align: "right" });
+    const ry = y + 21 + i * 9; // resserré (3 lignes tenaient à peine avant le bandeau "Most efficient" ci-dessous, qui le chevauchait)
+    text(s.name, offX + 8, ry, { size: 6.8, maxW: colW - 60 });
+    text(`${roundUp5(s.freq)}%`, offX + colW - 8, ry, { size: 6.8, bold: true, align: "right" });
   });
-  if (spacingEff) { rect(offX + 6, y + rowH - 16, colW - 12, 11, REP.LGRN, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 8, { size: 6.8, bold: true, color: REP.GRN }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 8, { size: 6.8, bold: true, color: REP.GRN, align: "right" }); }
+  if (spacingEff) { rect(offX + 6, y + rowH - 14, colW - 12, 11, REP.LGRN, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN, align: "right" }); }
   text("Most efficient spacings against them", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   text("(high volume · 3 games scouted)", defX + 8, y + 20, { size: 6, color: REP.MUTE });
   if (spacingAgainst.length) spacingAgainst.forEach((s, i) => {
@@ -20958,9 +21013,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   }); else text("Not enough volume yet.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
   y += rowH + rowGap;
   // -- ligne 4 : (vide côté offensif, pour l'alignement) / défense Post Up majoritaire --
-  frame(defX, y, colW, 30, REP.BG);
+  cardBox(defX, y, colW, 30);
   text("Most common post-up defense", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
-  if (postupDef) rankPill(defX + 8, y + 24, postupDef.label, `${postupDef.freq.toFixed(0)}% of post-ups`, REP.RED); else text("Not enough data.", defX + 8, y + 24, { size: 7.5, color: REP.MUTE });
+  if (postupDef) rankPill(defX + 8, y + 24, postupDef.label, `${roundUp5(postupDef.freq)}% of post-ups`, REP.RED); else text(postDefLabels.length ? "Not enough data." : "No \"Post Defense\" category tag set yet (Settings).", defX + 8, y + 24, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
   y += 30 + 10;
 
   // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
@@ -20968,38 +21023,25 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const pcardW = (W - 2 * M - 16) / 3, pcardH = 150;
   top3.forEach((p, i) => {
     const x = M + i * (pcardW + 8);
-    frame(x, y, pcardW, pcardH, REP.BG);
+    cardBox(x, y, pcardW, pcardH);
     const cx = x + pcardW / 2;
     if (p.card && p.card.photo) { try { doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - 18, y + 8, 36, 36); } catch { logo(null, p.fp.name, cx, y + 26, 18); } }
     else logo(null, p.fp.name, cx, y + 26, 18);
-    const metaBits = [p.card?.position, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
+    const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
     text(p.fp.name, cx, y + 54, { size: 8.5, bold: true, align: "center", maxW: pcardW - 10 });
     text(`${(p.st.pts || 0).toFixed(1)} pts/game`, cx, y + 64, { size: 7, color: REP.MUTE, align: "center" });
     if (metaBits) text(metaBits, cx, y + 73, { size: 6.5, bold: true, color: REP.OR, align: "center" });
-    // mini shot chart (4 zones) — mêmes seuils que le site (DEFAULT_SHOT_CHART_THRESHOLDS)
-    const zs = p.zoneStats;
-    const zoneColor = (zone, is3) => {
-      const st2 = zs[zone]; if (!st2 || st2.attempted === 0) return REP.MUTE;
-      const th = is3 ? DEFAULT_SHOT_CHART_THRESHOLDS.threePt : DEFAULT_SHOT_CHART_THRESHOLDS.paint;
-      return st2.pct >= th.green ? REP.GRN : st2.pct >= th.orange ? REP.OR : REP.RED;
-    };
-    const drawZone = (zoneName, zx, zy, is3) => {
-      const st2 = zs[zoneName];
-      fc(zoneColor(zoneName, is3)); doc.circle(zx, zy, 9, "F");
-      if (st2 && st2.attempted > 0) text(st2.pct.toFixed(0) + "%", zx, zy + 2.5, { size: 6.2, bold: true, color: REP.WHITE, align: "center" });
-    };
-    const hasShotData = Object.values(zs).some(z => z.attempted > 0);
-    if (hasShotData) {
-      drawZone("Paint", cx, y + 118, false);
-      drawZone("Corner 3", x + 16, y + 100, true);
-      drawZone("Front 3", cx, y + 92, true);
-      drawZone("Midrange", x + pcardW - 16, y + 100, false);
+    // Mini shot chart LiveStats (même source que "Scouting Report Stats" — voir note plus haut).
+    if (p.shotImg) {
+      const scW = Math.min(pcardW - 16, 58), scH = scW * (260 / 300); // tient entre la méta joueur et les chips playtype (card de 150pt de haut)
+      try { doc.addImage(p.shotImg.png, "PNG", cx - scW / 2, y + 80, scW, scH); }
+      catch { text("Shot chart unavailable.", cx, y + 100, { size: 6.5, color: REP.MUTE, align: "center" }); }
     } else {
-      text("No shot chart data tagged for", cx, y + 100, { size: 6.5, color: REP.MUTE, align: "center" });
-      text("this player yet (Scouting Observation).", cx, y + 109, { size: 6.5, color: REP.MUTE, align: "center" });
+      text("No LiveStats shot data", cx, y + 100, { size: 6.5, color: REP.MUTE, align: "center" });
+      text("for this player yet.", cx, y + 109, { size: 6.5, color: REP.MUTE, align: "center" });
     }
     const ptW = (pcardW - 16) / 2;
-    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${t.freq.toFixed(0)}%`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
+    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
     else text("No playtype data tagged yet.", cx, y + pcardH - 9, { size: 6.5, color: REP.MUTE, align: "center" });
   });
   y += pcardH + 10;
@@ -22721,23 +22763,45 @@ function useObservationPlayNames(teamName) {
 function ObservationPlayNamesPanel({ teamName, categories, isCoach }) {
   const { names, setName } = useObservationPlayNames(teamName);
   const tags = PLAYS_LIST(categories);
+  // Demandé par l'utilisateur : un champ texte toujours affiché par play prenait trop de place dès
+  // qu'il y a beaucoup de tags "Plays" — remplacé par un petit bouton ("Set call"/"Edit call") qui
+  // ouvre une fenêtre pour saisir le call, au lieu d'un <input> toujours visible à côté de chaque play.
+  const [editingTag, setEditingTag] = useState(null);
+  const [draft, setDraft] = useState("");
   if (!isCoach || !tags.length) return null;
   return (
     <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, padding: 14, marginBottom: 20 }}>
       <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 4 }}>Name this team's plays</div>
       <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 10 }}>
-        Optional: the name THIS team actually calls each play — used to match it automatically to a play drawn in the Playbook, so slides can pull its Frequency/PPPP without retyping the tag.
+        Optional: the call THIS team actually uses for each play — used to match it automatically to a play drawn in the Playbook, so slides can pull its Frequency/PPPP without retyping the tag.
       </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
         {tags.map(tag => (
-          <div key={tag} style={{ display: "flex", gap: 10, alignItems: "center" }}>
-            <div style={{ width: 90, fontSize: 12.5, color: "#8B93A1", flexShrink: 0 }}>{tag}</div>
-            <input key={tag + ":" + (names[tag] || "")} defaultValue={names[tag] || ""}
-              onBlur={e => { if ((names[tag] || "") !== e.target.value) setName(tag, e.target.value); }}
-              placeholder="e.g. Horns Flare" style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", flex: 1 }} />
-          </div>
+          <button key={tag} onClick={() => { setEditingTag(tag); setDraft(names[tag] || ""); }} style={{
+            display: "flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.04)", border: `1px solid ${LINE}`,
+            borderRadius: 7, padding: "6px 10px", cursor: "pointer", fontFamily: "inherit", color: PAPER,
+          }}>
+            <span style={{ fontSize: 12.5, color: "#8B93A1" }}>{tag}</span>
+            {names[tag]
+              ? <span style={{ fontSize: 12.5, fontWeight: 700 }}>{names[tag]}</span>
+              : <span style={{ fontSize: 11.5, color: "#5C6470", fontStyle: "italic" }}>Set call…</span>}
+          </button>
         ))}
       </div>
+      {editingTag && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 150, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setEditingTag(null)}>
+          <div style={{ background: INK, border: `1px solid ${LINE}`, borderRadius: 12, padding: 20, width: 360, maxWidth: "100%" }} onClick={e => e.stopPropagation()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: PAPER, marginBottom: 10 }}>Call for "{editingTag}"</div>
+            <input autoFocus value={draft} onChange={e => setDraft(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter") { setName(editingTag, draft); setEditingTag(null); } if (e.key === "Escape") setEditingTag(null); }}
+              placeholder="e.g. Horns Flare" style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: "100%" }} />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+              <button onClick={() => setEditingTag(null)} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer", fontSize: 13, fontFamily: "inherit" }}>Cancel</button>
+              <button onClick={() => { setName(editingTag, draft); setEditingTag(null); }} style={{ background: AMBER, border: "none", color: "#1A1D24", fontWeight: 700, borderRadius: 7, padding: "7px 14px", cursor: "pointer", fontSize: 13, fontFamily: "inherit" }}>Save</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
