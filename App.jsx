@@ -19581,6 +19581,30 @@ function repSvgToPng(inner, vb, w = 360) {
   });
 }
 
+// Demandé ("pourquoi le schéma est archi simplifié, impossible de mettre le même rendu qu'un
+// export de Playbook ?") : l'export Playbook (et les fiches "Scouting individuel") ne génèrent
+// JAMAIS leurs images via repSvgToPng (SVG→data URI→Image→canvas, qui échoue silencieusement pour
+// certains schémas, cause jamais vraiment identifiée) — ils capturent le VRAI <svg> déjà affiché à
+// l'écran avec html2canvas (voir captureScoutingCards), bien plus fiable car html2canvas lit le
+// DOM directement, sans jamais charger d'image. On applique ici exactement la même méthode : le
+// SVG est inséré dans un conteneur hors écran, puis capturé — plein détail (terrain complet, arc à
+// 3pts...), comme dans le Playbook, au lieu du dessin vectoriel simplifié utilisé en dernier repli.
+async function repSvgToPngViaDom(inner, vb, w = 360) {
+  try {
+    const { default: html2canvas } = await import("html2canvas");
+    const [, , vw, vh] = vb.split(" ").map(Number);
+    const h = Math.max(1, Math.round(w * (vh || 1) / (vw || 1)) || 1);
+    const host = document.createElement("div");
+    host.style.cssText = `position:fixed;left:-9999px;top:0;width:${w}px;height:${h}px;background:#fff;overflow:hidden;`;
+    host.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" width="${w}" height="${h}" style="display:block">${inner}</svg>`;
+    document.body.appendChild(host);
+    try {
+      const canvas = await html2canvas(host, { backgroundColor: "#ffffff", scale: 2, useCORS: true, logging: false, width: w, height: h });
+      return { png: canvas.toDataURL("image/png"), ratio: vh / vw };
+    } finally { host.remove(); }
+  } catch { return null; }
+}
+
 // Charge les matchs LiveStats d'une équipe (relais Netlify) ; chaque match est mis en cache (store "livestats:<id>").
 // Demandé par l'utilisateur : filtrer LiveStats (Hot/cold, Impact, Lineups, Rotations, Fatigue…)
 // par les matchs sélectionnés, comme le reste du "Scouting Report Stats" de sa propre équipe.
@@ -20846,13 +20870,17 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
           for (let fi = 0; fi < frames.length; fi++) {
             try {
               const fr = frames[fi];
-              const img = await repSvgToPng(drawFrameSvg(fr, DRAW_PAL_PRINT), drawVB(fr), 240);
-              if (!img) continue;
               const cx0 = boxX + (fi % cols) * cellW, cy0 = boxY + Math.floor(fi / cols) * cellH;
               const cs = Math.min(cellW, cellH) - cellGap;
-              let iw2 = cs, ih2 = cs * img.ratio;
-              if (ih2 > cs) { ih2 = cs; iw2 = cs / img.ratio; }
-              doc.addImage(img.png, "PNG", cx0 + (cellW - iw2) / 2, cy0 + (cellH - ih2) / 2, iw2, ih2);
+              const inner = drawFrameSvg(fr, DRAW_PAL_PRINT), vb = drawVB(fr);
+              const img = (await repSvgToPngViaDom(inner, vb, 240)) || (await repSvgToPng(inner, vb, 240));
+              if (img) {
+                let iw2 = cs, ih2 = cs * img.ratio;
+                if (ih2 > cs) { ih2 = cs; iw2 = cs / img.ratio; }
+                doc.addImage(img.png, "PNG", cx0 + (cellW - iw2) / 2, cy0 + (cellH - ih2) / 2, iw2, ih2);
+              } else {
+                drawFramePdfVector(doc, fr, DRAW_PAL_PRINT, cx0 + (cellW - cs) / 2, cy0 + (cellH - cs) / 2, cs, cs);
+              }
               drawn = true;
             } catch { /* dessin illisible, étape suivante */ }
           }
@@ -20967,12 +20995,6 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const hpLinks = await loadScoutingPlayLinks(teamName);
   const hpPlayNames = (await storeGet("scouting_observation_play_names:" + teamName)) || {};
   const topPlayDiagram = topPlay ? resolveScoutingPlayDiagram(topPlay.label, hpAllPlays, hpLinks, hpPlayNames) : null;
-  // DIAGNOSTIC TEMPORAIRE (demandé : toujours "No diagram linked" malgré un auto-match correct à
-  // l'écran) — affiche les valeurs réelles utilisées par la résolution, pour localiser l'écart
-  // exact entre l'écran et le PDF sans deviner une 4e fois à l'aveugle. À retirer une fois la
-  // vraie cause confirmée.
-  let hpRenderErr = "";
-  const hpDebug = topPlay ? `DEBUG team="${teamName}" tag="${topPlay.label}" call="${hpPlayNames[topPlay.label] || "(none)"}" drawnPlays=${hpAllPlays.length} nameHit=${hpAllPlays.filter(p => normTag(p.name) === normTag(topPlay.label) || (hpPlayNames[topPlay.label] && normTag(p.name) === normTag(hpPlayNames[topPlay.label]))).length} linked=${hpLinks[topPlay.label] ? "yes" : "no"} resolved=${topPlayDiagram ? "yes(" + (topPlayDiagram.frames || []).length + "f)" : "no"}` : "";
 
   const spacingLabels = SPACING_LIST(cats);
   const topSpacings = topCategoryBucket(theirOff, spacingLabels, 3);
@@ -21238,22 +21260,24 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
           const fr = frames[fi];
           const cx0 = boxX + (fi % fcols) * cellW, cy0 = boxY + Math.floor(fi / fcols) * cellH;
           const cs = Math.min(cellW, cellH) - cellGap;
-          const img = await repSvgToPng(drawFrameSvg(fr, DRAW_PAL_PRINT), drawVB(fr), 200);
+          // Demandé ("pourquoi si simplifié, impossible d'avoir le même rendu qu'un export de
+          // Playbook ?") : repSvgToPng (SVG→data URI→Image→canvas) échoue silencieusement pour
+          // certains schémas. L'export Playbook, lui, ne passe JAMAIS par là : il capture le VRAI
+          // <svg> via html2canvas (comme les fiches "Scouting individuel"), bien plus fiable. On
+          // essaie donc d'abord cette méthode (plein détail, terrain complet) ; si elle échoue
+          // aussi, repli sur l'ancienne méthode, puis en tout dernier recours le dessin vectoriel
+          // simplifié (drawFramePdfVector), qui lui ne peut jamais échouer.
+          const inner = drawFrameSvg(fr, DRAW_PAL_PRINT), vb = drawVB(fr);
+          const img = (await repSvgToPngViaDom(inner, vb, 200)) || (await repSvgToPng(inner, vb, 200));
           if (img) {
             let iw2 = cs, ih2 = cs * img.ratio;
             if (ih2 > cs) { ih2 = cs; iw2 = cs / img.ratio; }
             doc.addImage(img.png, "PNG", cx0 + (cellW - iw2) / 2, cy0 + (cellH - ih2) / 2, iw2, ih2);
           } else {
-            // Demandé ("donne-moi une possibilité pour le schéma") : le rendu image (SVG→PNG)
-            // échoue silencieusement pour certains schémas sans qu'on ait pu identifier pourquoi,
-            // malgré plusieurs correctifs — repli en dessin VECTORIEL natif jsPDF (voir
-            // drawFramePdfVector), qui ne dépend d'aucun chargement d'image et ne peut donc pas
-            // échouer de la même façon.
             drawFramePdfVector(doc, fr, DRAW_PAL_PRINT, cx0 + (cellW - cs) / 2, cy0 + (cellH - cs) / 2, cs, cs);
           }
           drawnAny = true;
-        } catch (e) {
-          hpRenderErr = String((e && e.message) || e);
+        } catch {
           try { const fr = frames[fi]; const cx0 = boxX + (fi % fcols) * cellW, cy0 = boxY + Math.floor(fi / fcols) * cellH, cs = Math.min(cellW, cellH) - cellGap; drawFramePdfVector(doc, fr, DRAW_PAL_PRINT, cx0 + (cellW - cs) / 2, cy0 + (cellH - cs) / 2, cs, cs); drawnAny = true; } catch { /* vraiment rien à afficher pour cette case */ }
         }
       }
@@ -21261,7 +21285,6 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 6, color: REP.MUTE, align: "center", maxW: boxS - 6 }); }
     text(topPlay.label, offX + 80, y + 44, { size: 12, bold: true, maxW: colW - 88 });
     if (frames.length > 1) text(`${frames.length} diagrams`, offX + 80, y + 58, { size: 6.5, color: REP.MUTE });
-    if (!drawnAny && hpDebug) text(`${hpDebug} renderErr="${hpRenderErr || "none"}"`, offX + 80, y + 70, { size: 4.8, color: REP.RED, maxW: colW - 88 });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
