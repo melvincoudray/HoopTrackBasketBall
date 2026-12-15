@@ -4476,6 +4476,18 @@ function SlideEditor({ slide, data, imgs, onChange, onClose, onDataRefresh }) {
     })();
     return () => { off = true; };
   }, [(slide.ctx || {}).opponent]);
+  // Demandé par l'utilisateur : chaque équipe adverse nomme ses plays à sa façon (voir
+  // ObservationPlayNamesPanel, onglet Observation) — chargé ici pour que playbookPatch
+  // (ci-dessous) puisse relier automatiquement un play dessiné à la bonne stat d'observation
+  // (PPPP/Frequency) via ce nom, sans que le coach ait à ressaisir le tag.
+  const [obsPlayNames, setObsPlayNames] = useState({});
+  useEffect(() => {
+    let off = false;
+    const obsTeamName = (slide.ctx || {}).obsTeam || (slide.ctx || {}).opponent || "";
+    if (!obsTeamName) { setObsPlayNames({}); return; }
+    storeGet("scouting_observation_play_names:" + obsTeamName).then(v => { if (!off) setObsPlayNames(v || {}); });
+    return () => { off = true; };
+  }, [(slide.ctx || {}).obsTeam, (slide.ctx || {}).opponent]);
   const slotGeom = slide.kind === "play" ? JSON.stringify((slide.elements || []).filter(e => e.slot).map(e => [e.x, e.y, e.w, e.h])) : "";
   useEffect(() => {
     if (slide.kind !== "play" || !playLayoutsReady.current) return;
@@ -4543,7 +4555,15 @@ function SlideEditor({ slide, data, imgs, onChange, onClose, onDataRefresh }) {
   function playbookPatch(e) {
     if (!e) return { ctx: { ...c, playbook: undefined, playName: undefined }, elements: els };
     const n = Math.max(1, Math.min(6, e.frames.length));
-    return { ctx: { ...c, playbook: { key: e.key, name: e.name, frames: e.frames }, diagrams: n, play: c.play || e.name, playName: e.name }, elements: applyDiagramLayout(els, n, playLayouts).map(x => (x.slot ? { ...x, imageId: null } : x)) };
+    // Demandé par l'utilisateur : avant, le tag utilisé pour les stats d'observation (PPPP/
+    // Frequency) était directement le NOM du play dessiné (ex. "Horns Flare") — qui ne
+    // correspondait quasiment jamais au tag générique réellement codé ("In", "Thumb"…), donc ne
+    // remontait aucune stat. On cherche maintenant si ce nom correspond (par normTag) au nom que
+    // CETTE équipe observée donne à l'un de ses tags (voir obsPlayNames plus haut) — si oui, on
+    // utilise directement ce tag ; sinon on retombe sur l'ancien comportement (le nom du play).
+    const matchByName = Object.entries(obsPlayNames).find(([, nm]) => nm && normTag(nm) === normTag(e.name));
+    const autoTag = matchByName ? matchByName[0] : e.name;
+    return { ctx: { ...c, playbook: { key: e.key, name: e.name, frames: e.frames }, diagrams: n, play: c.play || autoTag, playName: e.name }, elements: applyDiagramLayout(els, n, playLayouts).map(x => (x.slot ? { ...x, imageId: null } : x)) };
   }
   const pickDrawPlay = (key) => onChange(playbookPatch(drawPlays.find(x => x.key === key) || null));
   async function pickPlay(tag) {
@@ -9625,7 +9645,7 @@ function TeamAdminCard({ team, expanded, onToggle, confirmDelete, onAskDelete, o
                 </label>
               ))}
               <div style={{ height: 1, background: LINE, margin: "4px 0" }} />
-              {[["stats", "Match Stats sub-tab"], ["objectives", "Objectives sub-tab"], ["training", "Training sub-tab"], ["mental", "Mental evaluation sub-tab"], ["wellness", "Wellness sub-tab"], ["role", "Role sub-tab"], ["meetings", "Meetings sub-tab"]].map(([key, label]) => (
+              {[["stats", "Match Stats sub-tab"], ["objectives", "Objectives sub-tab"], ["focusAreas", "Focus areas sub-tab"], ["training", "Training sub-tab"], ["mental", "Mental evaluation sub-tab"], ["wellness", "Wellness sub-tab"], ["role", "Role sub-tab"], ["meetings", "Meetings sub-tab"]].map(([key, label]) => (
                 <label key={key} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
                   <input type="checkbox" checked={visibility.playerDetail[key]} onChange={() => togglePlayerDetail(key)} /> {label}
                 </label>
@@ -12915,8 +12935,8 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
     setEditingPosition(false);
   }
 
-  const SUBTAB_ORDER = ["stats", "objectifs", "training", "mental", "wellness", "role", "meetings"];
-  const SUBTAB_KEY = { stats: "stats", objectifs: "objectives", training: "training", mental: "mental", wellness: "wellness", role: "role", meetings: "meetings" };
+  const SUBTAB_ORDER = ["stats", "objectifs", "focus", "training", "mental", "wellness", "role", "meetings"];
+  const SUBTAB_KEY = { stats: "stats", objectifs: "objectives", focus: "focusAreas", training: "training", mental: "mental", wellness: "wellness", role: "role", meetings: "meetings" };
   const defaultSubtab = isCoach ? "stats" : (SUBTAB_ORDER.find(id => pd[SUBTAB_KEY[id]]) || "stats");
   const [subtab, setSubtab] = useState(initialSubtab || defaultSubtab);
   const [exportReport, setExportReport] = useState(null);
@@ -13006,7 +13026,7 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
       </div>
 
       <div className="screen-only" style={{ display: "flex", gap: 8, marginBottom: 20, borderBottom: `1px solid ${LINE}`, paddingBottom: 10, flexWrap: "wrap" }}>
-        {[["stats", "Match Stats", "stats"], ["objectifs", "Objectives", "objectives"], ["training", "Training", "training"], ["mental", "Mental evaluation", "mental"], ["wellness", "Wellness", "wellness"], ["role", "Role", "role"], ["meetings", "Meetings", "meetings"]]
+        {[["stats", "Match Stats", "stats"], ["objectifs", "Objectives", "objectives"], ["focus", "Focus areas", "focusAreas"], ["training", "Training", "training"], ["mental", "Mental evaluation", "mental"], ["wellness", "Wellness", "wellness"], ["role", "Role", "role"], ["meetings", "Meetings", "meetings"]]
           .filter(([, , key]) => isCoach || pd[key])
           .map(([id, label]) => (
           <button key={id} onClick={() => setSubtab(id)} style={{
@@ -13118,6 +13138,7 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
         )}
 
         {subtab === "objectifs" && (isCoach || pd.objectives) && <ObjectivesPanel playerName={playerName} isCoach={isCoach} box={box} off={off} def={def} matchFilter={matchFilter} />}
+        {subtab === "focus" && (isCoach || pd.focusAreas) && <FocusAreasPanel playerName={playerName} isCoach={isCoach} />}
         {subtab === "training" && (isCoach || pd.training) && <TrainingLog playerName={playerName} isCoach={isCoach} />}
         {subtab === "mental" && (isCoach || pd.mental) && <MentalLog playerName={playerName} isCoach={isCoach} />}
         {subtab === "wellness" && (isCoach || pd.wellness) && <WellnessTab playerName={playerName} isCoach={isCoach} canSeeCharts={isCoach || v.wellnessCharts} teamId={teamId} teamName={teamName} />}
@@ -13989,7 +14010,7 @@ function ObjectivesPanel({ playerName, isCoach, box, off, def, matchFilter }) {
   );
 }
 
-const DEFAULT_TRAINING_THEMES = ["Pts + Indiv", "Pts - Indiv", "Coll Off", "Coll Def"];
+const DEFAULT_TRAINING_THEMES = ["Indiv", "Coll Off", "Coll Def"];
 
 // Types de match (ex. "Friendly Game", "Season Game", "Play-Off Game") — propres à chaque
 // équipe, extensibles par le coach depuis l'onglet Import (coding file / box scores).
@@ -14007,7 +14028,7 @@ function useMatchTypes() {
   }
   return { types, addType };
 }
-const TRAINING_THEME_COLORS = { "Pts + Indiv": AMBER, "Pts - Indiv": "#C97BE0", "Coll Off": TEAL, "Coll Def": "#7C9CF2" };
+const TRAINING_THEME_COLORS = { "Indiv": AMBER, "Coll Off": TEAL, "Coll Def": "#7C9CF2" };
 const TRAINING_THEME_FALLBACK_COLORS = ["#E4231C", "#4A90D9", "#B15FE0", "#8B93A1", "#EC4899", "#2FBF9C"];
 // Couleurs personnalisées par le coach (propres à chaque équipe) — chargées une fois au
 // démarrage (comme TAG_CATEGORIES), pour que trainingThemeColor() reste une simple fonction
@@ -14035,7 +14056,26 @@ function trainingThemeColor(name, allThemes) {
 }
 function useTrainingThemes() {
   const [themes, setThemes] = useState(DEFAULT_TRAINING_THEMES);
-  useEffect(() => { storeGet("training_themes").then(t => setThemes(t && t.length ? t : DEFAULT_TRAINING_THEMES)); }, []);
+  useEffect(() => {
+    storeGet("training_themes").then(async t => {
+      let list = t && t.length ? t : DEFAULT_TRAINING_THEMES;
+      // Demandé par l'utilisateur : le fort/faible individuel est désormais calculé tout seul
+      // depuis les Focus areas (voir FocusAreasPanel/useFocusAreas) — plus besoin de choisir
+      // "Pts + Indiv" ou "Pts - Indiv" à la saisie, une seule catégorie "Indiv" suffit. Migration
+      // silencieuse de la liste de catégories déjà enregistrée (les séances déjà saisies sous
+      // l'ancien nom sont migrées à part, voir TrainingLog.load()).
+      if (list.includes("Pts + Indiv") || list.includes("Pts - Indiv")) {
+        const next = [];
+        for (const name of list) {
+          if (name === "Pts + Indiv" || name === "Pts - Indiv") { if (!next.includes("Indiv")) next.push("Indiv"); }
+          else next.push(name);
+        }
+        list = next;
+        await storeSet("training_themes", list);
+      }
+      setThemes(list);
+    });
+  }, []);
   async function addTheme(name) {
     const trimmed = name.trim();
     if (!trimmed || themes.includes(trimmed)) return;
@@ -14048,7 +14088,21 @@ function useTrainingThemes() {
 
 function useTrainingPlan(playerName) {
   const [plan, setPlan] = useState(null);
-  useEffect(() => { storeGet("training_plan:" + playerName).then(p => setPlan(p || { "Pts + Indiv": 25, "Pts - Indiv": 25, "Coll Off": 25, "Coll Def": 25 })); }, [playerName]);
+  useEffect(() => {
+    storeGet("training_plan:" + playerName).then(async p => {
+      if (!p) { setPlan({ "Indiv": 50, "Coll Off": 25, "Coll Def": 25 }); return; }
+      // Migration silencieuse (voir useTrainingThemes ci-dessus) : fusionne les 2 anciennes
+      // parts "Pts + Indiv"/"Pts - Indiv" du plan cible en une seule "Indiv".
+      if ("Pts + Indiv" in p || "Pts - Indiv" in p) {
+        const { "Pts + Indiv": a, "Pts - Indiv": b, ...rest } = p;
+        const merged = { ...rest, "Indiv": (Number(a) || 0) + (Number(b) || 0) };
+        await storeSet("training_plan:" + playerName, merged);
+        setPlan(merged);
+        return;
+      }
+      setPlan(p);
+    });
+  }, [playerName]);
   async function save(p) { await storeSet("training_plan:" + playerName, p); setPlan(p); }
   return { plan, save };
 }
@@ -14081,15 +14135,205 @@ function TrainingPlanEditor({ plan, onSave, isCoach }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Focus areas — demandé par l'utilisateur : un nouvel onglet sur la fiche joueur listant les
+// axes de travail à aborder avec lui, chacun classé "Weak point" ou "Strong point" (pas de 3e
+// statut "en progression", retiré par l'utilisateur). Ces axes servent ensuite de TAGS sur les
+// séances individuelles (TrainingLog, plus bas) : le joueur n'a besoin que de ses propres axes,
+// stockés par joueur, comme les objectifs/meetings/role.
+// ---------------------------------------------------------------------------
+const FOCUS_AREA_CATEGORIES = ["Offense", "Defense", "Physical", "Mental"];
+const FOCUS_AREA_CATEGORY_COLORS = { Offense: AMBER, Defense: RED, Physical: TEAL, Mental: "#8B93A1" };
+function useFocusAreas(playerName) {
+  const [areas, setAreas] = useState([]);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => { load(); }, [playerName]);
+  async function load() {
+    setLoading(true);
+    setAreas(((await storeGet("focus_areas:" + playerName)) || []));
+    setLoading(false);
+  }
+  async function add({ label, category, notes }) {
+    const entry = { id: uid(), label: label.trim(), category, notes: (notes || "").trim(), status: "weak", addedDate: todayLocal(), movedDate: null };
+    const next = [entry, ...areas];
+    await storeSet("focus_areas:" + playerName, next);
+    setAreas(next);
+  }
+  async function toggleStatus(id) {
+    const next = areas.map(a => a.id === id ? { ...a, status: a.status === "weak" ? "strong" : "weak", movedDate: todayLocal() } : a);
+    await storeSet("focus_areas:" + playerName, next);
+    setAreas(next);
+  }
+  async function remove(id) {
+    const next = areas.filter(a => a.id !== id);
+    await storeSet("focus_areas:" + playerName, next);
+    setAreas(next);
+  }
+  return { areas, loading, add, toggleStatus, remove };
+}
+
+function FocusAreasPanel({ playerName, isCoach }) {
+  const { areas, loading, add, toggleStatus, remove } = useFocusAreas(playerName);
+  const [label, setLabel] = useState("");
+  const [category, setCategory] = useState(FOCUS_AREA_CATEGORIES[0]);
+  const [notes, setNotes] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+
+  async function handleAdd() {
+    if (!label.trim()) return;
+    setBusy(true);
+    await add({ label, category, notes });
+    setLabel(""); setNotes("");
+    setBusy(false);
+  }
+
+  if (loading) return <EmptyState text="Loading…" />;
+  const weak = areas.filter(a => a.status === "weak");
+  const strong = areas.filter(a => a.status === "strong");
+
+  const col = (title, list, dir) => (
+    <div style={{ flex: "1 1 300px", minWidth: 0, background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+        <div style={{ fontSize: 12, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.04em", color: dir === "weak" ? RED : TEAL }}>{title}</div>
+        <div style={{ fontSize: 11, color: "#5C6470", background: PANEL2, borderRadius: 10, padding: "2px 8px" }}>{list.length}</div>
+      </div>
+      {list.length === 0 && <div style={{ fontSize: 12, color: "#5C6470" }}>Nothing here yet.</div>}
+      {list.map(a => (
+        <div key={a.id} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 10, padding: 12, marginBottom: 10 }}>
+          <div style={{ display: "inline-block", fontSize: 9.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.03em", padding: "2px 7px", borderRadius: 5, marginBottom: 6, background: FOCUS_AREA_CATEGORY_COLORS[a.category] + "26", color: FOCUS_AREA_CATEGORY_COLORS[a.category] }}>{a.category}</div>
+          <div style={{ fontSize: 13.5, fontWeight: 700, lineHeight: 1.3 }}>{a.label}</div>
+          {a.notes && <div style={{ fontSize: 11.5, color: "#8B93A1", lineHeight: 1.5, marginTop: 6, whiteSpace: "pre-wrap" }}>{a.notes}</div>}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8, fontSize: 10.5, color: "#5C6470" }}>
+            <span>Added {a.addedDate}{a.movedDate ? ` · moved ${a.movedDate}` : ""}</span>
+            {isCoach && (
+              <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                <button onClick={() => toggleStatus(a.id)} title={dir === "weak" ? "Mark as strong point" : "Mark as weak point"} style={{ width: 22, height: 22, borderRadius: 6, background: PANEL, border: `1px solid ${LINE}`, color: "#8B93A1", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0 }}>
+                  {dir === "weak" ? <ChevronRight size={13} /> : <ChevronLeft size={13} />}
+                </button>
+                {confirmDeleteId === a.id ? (
+                  <>
+                    <button onClick={() => { remove(a.id); setConfirmDeleteId(null); }} style={{ background: RED, border: "none", borderRadius: 6, color: "#fff", fontSize: 10, padding: "3px 7px", cursor: "pointer" }}>Yes</button>
+                    <button onClick={() => setConfirmDeleteId(null)} style={{ background: "none", border: `1px solid ${LINE}`, borderRadius: 6, color: "#8B93A1", fontSize: 10, padding: "3px 7px", cursor: "pointer" }}>Cancel</button>
+                  </>
+                ) : (
+                  <button onClick={() => setConfirmDeleteId(a.id)} style={{ background: "none", border: "none", color: "#5C6470", cursor: "pointer", display: "flex", padding: 0 }}><Trash2 size={12} /></button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+
+  return (
+    <div>
+      {isCoach && (
+        <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 18, marginBottom: 20 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>New focus area</div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+            <div style={{ flex: "2 1 220px" }}>
+              <label style={labelStyle}>Focus point</label>
+              <input value={label} onChange={e => setLabel(e.target.value)} placeholder="e.g. Finition main gauche au poste" style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit" }} />
+            </div>
+            <div style={{ width: 170 }}>
+              <label style={labelStyle}>Category</label>
+              <select value={category} onChange={e => setCategory(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", color: FOCUS_AREA_CATEGORY_COLORS[category], fontWeight: 700 }}>
+                {FOCUS_AREA_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </div>
+          </div>
+          <div style={{ marginBottom: 12 }}>
+            <label style={labelStyle}>Notes (optional — how to work on it, cues, drills)</label>
+            <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={2} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", resize: "vertical" }} />
+          </div>
+          <button disabled={busy || !label.trim()} onClick={handleAdd} style={{ ...btnPrimary, width: "auto", padding: "9px 18px" }}>{busy ? "…" : "+ Add focus area"}</button>
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+        {col("Weak point", weak, "weak")}
+        {col("Strong point", strong, "strong")}
+      </div>
+    </div>
+  );
+}
+
+// Picker de tags "Focus areas" pour une séance individuelle (TrainingLog plus bas, et
+// CollectiveTraining plus loin pour le "Team training") — demandé par l'utilisateur : accrocher
+// un ou plusieurs axes de travail à une séance, avec le % du temps de la séance passé sur
+// chacun (pas forcément une répartition égale). value = [{id, pct}]. Avec un seul tag, le %
+// est fixé à 100 automatiquement (rien à saisir) ; à partir de 2, chaque % se saisit librement,
+// avec un total qui doit faire 100% (affiché en rouge sinon, jamais bloquant à l'enregistrement
+// — juste un repère visuel).
+function FocusAreaTagPicker({ playerName, value, onChange, totalMinutes }) {
+  const { areas } = useFocusAreas(playerName);
+  const selected = (value || []).map(v => ({ ...v, area: areas.find(a => a.id === v.id) })).filter(v => v.area);
+  const available = areas.filter(a => !selected.some(s => s.id === a.id));
+  const sum = selected.reduce((s, v) => s + (Number(v.pct) || 0), 0);
+
+  function addTag(id) {
+    const next = [...(value || []).filter(v => v.id !== id), { id, pct: 0 }];
+    const even = Math.round(100 / next.length);
+    onChange(next.map((v, i) => ({ id: v.id, pct: next.length === 1 ? 100 : (i === next.length - 1 ? 100 - even * (next.length - 1) : even) })));
+  }
+  function removeTag(id) {
+    const next = (value || []).filter(v => v.id !== id);
+    onChange(next.length === 1 ? [{ id: next[0].id, pct: 100 }] : next);
+  }
+  function setPct(id, pct) {
+    onChange((value || []).map(v => v.id === id ? { ...v, pct } : v));
+  }
+
+  if (!areas.length) return <div style={{ fontSize: 11.5, color: "#5C6470" }}>No focus area defined yet for this player (see the "Focus areas" tab).</div>;
+  return (
+    <div>
+      {selected.map(v => (
+        <div key={v.id} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 7 }}>
+          <span style={{ fontSize: 11.5, fontWeight: 600, padding: "5px 11px", borderRadius: 999, border: `1px solid ${FOCUS_AREA_CATEGORY_COLORS[v.area.category]}`, background: FOCUS_AREA_CATEGORY_COLORS[v.area.category] + "26", color: FOCUS_AREA_CATEGORY_COLORS[v.area.category] }}>{v.area.label}</span>
+          {selected.length === 1 ? (
+            <span style={{ fontSize: 11, color: "#5C6470" }}>100% (only tag)</span>
+          ) : (
+            <>
+              <input type="number" min={0} max={100} value={v.pct} onChange={e => setPct(v.id, Number(e.target.value))}
+                style={{ width: 52, textAlign: "right", padding: "6px 8px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontWeight: 700, fontFamily: "inherit" }} />
+              <span style={{ fontSize: 12, color: "#8B93A1" }}>%</span>
+            </>
+          )}
+          {totalMinutes ? <span style={{ fontSize: 11, color: "#5C6470", flex: 1 }}>= {(totalMinutes * (Number(v.pct) || 0) / 100).toFixed(1)} min</span> : <span style={{ flex: 1 }} />}
+          <button onClick={() => removeTag(v.id)} style={{ background: "none", border: "none", color: "#5C6470", cursor: "pointer", display: "flex", padding: 0 }}><X size={13} /></button>
+        </div>
+      ))}
+      {selected.length > 1 && (
+        <div style={{ fontSize: 11.5, fontWeight: 700, color: sum === 100 ? TEAL : RED, marginBottom: 8 }}>Total: {sum}% of the session {sum === 100 ? "✓" : ""}</div>
+      )}
+      {available.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          <div style={{ fontSize: 10.5, color: "#5C6470", marginBottom: 6 }}>{selected.length ? "+ Add another focus area" : "Focus areas addressed in this session"}</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+            {available.map(a => (
+              <span key={a.id} onClick={() => addTag(a.id)} style={{ fontSize: 11.5, fontWeight: 600, padding: "5px 11px", borderRadius: 999, cursor: "pointer", border: `1px solid ${LINE}`, background: PANEL2, color: "#8B93A1" }}>
+                {a.label}{a.status === "strong" ? <span style={{ opacity: 0.6, fontSize: 9.5, marginLeft: 4 }}>· strong</span> : ""}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TrainingLog({ playerName, isCoach }) {
   const [entries, setEntries] = useState([]);
   const { themes, addTheme } = useTrainingThemes();
   const [editingId, setEditingId] = useState(null);
   const [newThemeName, setNewThemeName] = useState("");
-  const [form, setForm] = useState({ date: todayLocal(), thematique: themes[0], theme: "", objectif: "", commentaire: "", eval: 3, duree: 15 });
+  const [form, setForm] = useState({ date: todayLocal(), thematique: themes[0], theme: "", objectif: "", commentaire: "", eval: 3, duree: 15, tags: [] });
   const [busy, setBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const { plan, save: savePlan } = useTrainingPlan(playerName);
+  const { areas: focusAreas } = useFocusAreas(playerName);
+  const faById = useMemo(() => Object.fromEntries(focusAreas.map(a => [a.id, a])), [focusAreas]);
   const formRef = useRef();
   // Demandé par l'utilisateur : pouvoir masquer temporairement une ou plusieurs catégories du
   // graphique "Actual breakdown" (ex. cacher Coll Off/Coll Def pour mieux voir la répartition des
@@ -14097,20 +14341,32 @@ function TrainingLog({ playerName, isCoach }) {
   // jamais enregistré, remis à zéro à chaque rechargement.
   const [hiddenThemes, setHiddenThemes] = useState([]);
   function toggleThemeHidden(t) { setHiddenThemes(h => h.includes(t) ? h.filter(x => x !== t) : [...h, t]); }
+  const [indivView, setIndivView] = useState("theme");
 
   useEffect(() => { load(); }, [playerName]);
   // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : les séances s'affichaient dans l'ordre
   // d'insertion dans l'app, pas dans l'ordre chronologique des dates saisies) — trié
   // explicitement par date décroissante (la plus récente en premier) à chaque chargement.
-  async function load() { setEntries(((await storeGet("training:" + playerName)) || []).slice().sort((a, b) => b.date.localeCompare(a.date))); }
+  async function load() {
+    const raw = ((await storeGet("training:" + playerName)) || []);
+    // Migration silencieuse (voir useTrainingThemes/useTrainingPlan plus haut) : les séances déjà
+    // enregistrées sous "Pts + Indiv"/"Pts - Indiv" deviennent "Indiv", catégorie désormais unique.
+    let changed = false;
+    const migrated = raw.map(e => {
+      if (e.thematique === "Pts + Indiv" || e.thematique === "Pts - Indiv") { changed = true; return { ...e, thematique: "Indiv" }; }
+      return e;
+    });
+    if (changed) await storeSet("training:" + playerName, migrated);
+    setEntries(migrated.slice().sort((a, b) => b.date.localeCompare(a.date)));
+  }
 
   function resetForm() {
     setEditingId(null);
-    setForm({ date: todayLocal(), thematique: themes[0], theme: "", objectif: "", commentaire: "", eval: 3, duree: 15 });
+    setForm({ date: todayLocal(), thematique: themes[0], theme: "", objectif: "", commentaire: "", eval: 3, duree: 15, tags: [] });
   }
   function startEdit(e) {
     setEditingId(e.id);
-    setForm({ date: e.date, thematique: e.thematique, theme: e.theme || "", objectif: e.objectif || "", commentaire: e.commentaire || "", eval: e.eval ?? null, duree: e.duree ?? 15 });
+    setForm({ date: e.date, thematique: e.thematique, theme: e.theme || "", objectif: e.objectif || "", commentaire: e.commentaire || "", eval: e.eval ?? null, duree: e.duree ?? 15, tags: e.tags || [] });
     if (formRef.current) formRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -14168,6 +14424,30 @@ function TrainingLog({ playerName, isCoach }) {
     name: t, value: dureeByTheme(t), color: trainingThemeColor(t, themes),
   })).filter(d => d.value > 0);
   const realPct = themes.map(t => ({ theme: t, real: totalDuree ? (100 * dureeByTheme(t)) / totalDuree : 0, target: plan ? Number(plan[t]) || 0 : 0 }));
+  // Demandé par l'utilisateur : une 2e roue, dédiée au travail individuel (tags Focus areas posés
+  // sur les séances), avec un bouton pour basculer entre "par thématique" et "point faible / point
+  // fort" — ce 2e mode est calculé depuis le statut ACTUEL de chaque tag (useFocusAreas), pas celui
+  // au moment de la séance : si un point faible devient fort entre-temps, tout le temps déjà loggué
+  // sous ce tag bascule aussi, rétroactivement.
+  const indivMinutesByTag = useMemo(() => {
+    const m = {};
+    for (const e of entries) for (const t of (e.tags || [])) {
+      m[t.id] = (m[t.id] || 0) + (Number(e.duree) || 0) * (Number(t.pct) || 0) / 100;
+    }
+    return m;
+  }, [entries]);
+  const indivByThemeData = Object.entries(indivMinutesByTag).map(([id, value]) => {
+    const a = faById[id];
+    return a ? { name: a.label, value, color: FOCUS_AREA_CATEGORY_COLORS[a.category] } : null;
+  }).filter(Boolean).filter(d => d.value > 0);
+  const indivByStatusData = (() => {
+    let weak = 0, strong = 0;
+    for (const [id, min] of Object.entries(indivMinutesByTag)) {
+      const a = faById[id];
+      if (a) { if (a.status === "weak") weak += min; else strong += min; }
+    }
+    return [{ name: "Weak point", value: weak, color: RED }, { name: "Strong point", value: strong, color: TEAL }].filter(d => d.value > 0);
+  })();
   // Demandé par l'utilisateur : "Sessions completed" doit lui aussi refléter temporairement le
   // filtre (catégories masquées via les puces plus bas) — uniquement l'affichage de ce chiffre,
   // jamais "total" lui-même (qui continue de décider si ces sections s'affichent du tout, pour ne
@@ -14210,7 +14490,7 @@ function TrainingLog({ playerName, isCoach }) {
         </div>
       )}
 
-      <TrainingPlanEditor plan={plan || { "Pts + Indiv": 25, "Pts - Indiv": 25, "Coll Off": 25, "Coll Def": 25 }} onSave={savePlan} isCoach={isCoach} />
+      <TrainingPlanEditor plan={plan || { "Indiv": 50, "Coll Off": 25, "Coll Def": 25 }} onSave={savePlan} isCoach={isCoach} />
 
       {total > 0 && (
         <div style={{ marginBottom: 20 }}>
@@ -14231,6 +14511,15 @@ function TrainingLog({ playerName, isCoach }) {
           )}
           <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
           <DonutCard title="Actual breakdown (by duration)" data={realDistribution.filter(d => !hiddenThemes.includes(d.name))} note="No session with a category and duration." unit="min" />
+          {(indivByThemeData.length > 0 || indivByStatusData.length > 0) && (
+            <div style={{ flex: "1 1 260px", minWidth: 260 }}>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 4, marginBottom: 8 }}>
+                <button onClick={() => setIndivView("theme")} style={{ fontSize: 10.5, fontWeight: 700, padding: "3px 9px", borderRadius: 999, cursor: "pointer", border: `1px solid ${indivView === "theme" ? AMBER : LINE}`, background: indivView === "theme" ? AMBER + "22" : "transparent", color: indivView === "theme" ? AMBER : "#5C6470" }}>By theme</button>
+                <button onClick={() => setIndivView("status")} style={{ fontSize: 10.5, fontWeight: 700, padding: "3px 9px", borderRadius: 999, cursor: "pointer", border: `1px solid ${indivView === "status" ? AMBER : LINE}`, background: indivView === "status" ? AMBER + "22" : "transparent", color: indivView === "status" ? AMBER : "#5C6470" }}>Weak / strong</button>
+              </div>
+              <DonutCard title="Individual work breakdown" data={indivView === "theme" ? indivByThemeData : indivByStatusData} note="No tagged individual session yet." unit="min" />
+            </div>
+          )}
           <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 18, flex: "1 1 320px" }}>
             <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>Target vs actual plan</div>
             {realPct.map(r => (
@@ -14283,6 +14572,10 @@ function TrainingLog({ playerName, isCoach }) {
           </div>
           <div style={{ marginBottom: 10 }}><label style={labelStyle}>Objective</label><input value={form.objectif} onChange={e => setForm(f => ({ ...f, objectif: e.target.value }))} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit" }} /></div>
           <div style={{ marginBottom: 12 }}><label style={labelStyle}>Comments</label><textarea value={form.commentaire} onChange={e => setForm(f => ({ ...f, commentaire: e.target.value }))} rows={2} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", resize: "vertical" }} /></div>
+          <div style={{ marginBottom: 12 }}>
+            <label style={labelStyle}>Focus areas worked on</label>
+            <FocusAreaTagPicker playerName={playerName} value={form.tags} onChange={tags => setForm(f => ({ ...f, tags }))} totalMinutes={form.duree} />
+          </div>
           <button disabled={busy} onClick={save} style={{ ...btnPrimary, width: "auto", padding: "9px 18px", display: "flex", alignItems: "center", gap: 6 }}>{editingId ? "Save changes" : (<><Plus size={14} /> Add the session</>)}</button>
         </div>
       )}
@@ -14311,6 +14604,20 @@ function TrainingLog({ playerName, isCoach }) {
               <div style={{ fontWeight: 600, marginTop: 4 }}>{e.theme}</div>
               {e.objectif && <div style={{ fontSize: 13, color: "#8B93A1", marginTop: 2 }}>Objective: {e.objectif}</div>}
               {e.commentaire && <div style={{ fontSize: 13, color: "#8B93A1", marginTop: 4 }}>{e.commentaire}</div>}
+              {e.tags && e.tags.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+                  {e.tags.map(t => {
+                    const a = faById[t.id];
+                    if (!a) return null;
+                    const min = e.duree ? (e.duree * (Number(t.pct) || 0) / 100).toFixed(0) : null;
+                    return (
+                      <span key={t.id} style={{ fontSize: 10.5, fontWeight: 600, padding: "3px 9px", borderRadius: 999, border: `1px solid ${FOCUS_AREA_CATEGORY_COLORS[a.category]}`, background: FOCUS_AREA_CATEGORY_COLORS[a.category] + "1f", color: FOCUS_AREA_CATEGORY_COLORS[a.category] }}>
+                        {a.label} · {t.pct}%{min ? ` (${min} min)` : ""}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               {isCoach && (
                 <div style={{ position: "absolute", top: 12, right: 12, display: "flex", gap: 10 }}>
                   <button onClick={() => startEdit(e)} title="Edit" style={{ background: "none", border: "none", color: "#5C6470", cursor: "pointer", display: "flex" }}><ClipboardList size={14} /></button>
@@ -14352,7 +14659,7 @@ const MENTAL_CRITERIA = [
 
 const DEFAULT_VISIBILITY = {
   tabs: { players: true, team: true, scouting: true, planning: true, draw: false, montage: true },
-  playerDetail: { stats: true, objectives: true, training: true, mental: true, wellness: true, role: true, meetings: true },
+  playerDetail: { stats: true, objectives: true, focusAreas: true, training: true, mental: true, wellness: true, role: true, meetings: true },
   team: { standings: true, teamPlay: true, advanced: true, resources: true, reboundContest: true, screenContest: true, shootingGrid: true },
   // Demandé par l'utilisateur : Comparison / Scouting Report / Observation, chacune
   // décochable séparément (auparavant, "Observation" était cachée aux joueurs de façon figée
@@ -16781,17 +17088,35 @@ function embedUrl(url) {
 // France, playoffs...), chacun conservé séparément — au lieu d'un seul lien qui écrasait le
 // précédent. Migration automatique : les anciennes données ({videoUrl, notes}) sont converties
 // en une liste à un seul élément dès le premier chargement, sans rien perdre.
+// BUG RÉEL CORRIGÉ (demandé par l'utilisateur : "rends les Notes Permanentes liées à la vidéo
+// correspondante") : "collective.notes" était UNE SEULE note partagée par toute l'équipe scoutée,
+// alors qu'il peut y avoir plusieurs vidéos (aller/retour/Coupe de France…) — impossible de savoir
+// à quel match une note se rapportait. Chaque vidéo a maintenant son propre champ "notes". Pour ne
+// rien perdre de l'ancienne note globale, elle est reprise ICI (à la lecture, sans réécrire le
+// stockage tant que le coach n'a rien modifié) comme note de la PREMIÈRE vidéo de la liste — tant
+// qu'aucune vidéo n'a encore sa propre note, pour ne pas écraser une note déjà saisie par-dessus.
 function getCollectiveVideos(collective) {
-  if (Array.isArray(collective.videos)) return collective.videos;
-  if (collective.videoUrl) return [{ id: "legacy", label: "Video", url: collective.videoUrl }];
-  return [];
+  let list;
+  if (Array.isArray(collective.videos)) list = collective.videos;
+  else if (collective.videoUrl) list = [{ id: "legacy", label: "Video", url: collective.videoUrl }];
+  else list = [];
+  if (collective.notes && list.length && !list.some(v => v.notes)) {
+    list = list.map((v, i) => (i === 0 ? { ...v, notes: collective.notes } : v));
+  }
+  return list;
 }
 
 // Affiche un seul lien vidéo (parmi potentiellement plusieurs) : son libellé, son lecteur
 // intégré si possible, un lien "ouvrir directement", et — pour le coach — un bouton de
 // suppression avec confirmation (jamais de suppression directe au premier clic).
-function ScoutingVideoBlock({ video, isCoach, confirming, onAskRemove, onCancelRemove, onConfirmRemove }) {
+function ScoutingVideoBlock({ video, isCoach, confirming, onAskRemove, onCancelRemove, onConfirmRemove, onSaveNotes }) {
   const [embedFailed, setEmbedFailed] = useState(false);
+  // Demandé par l'utilisateur : la note "Game plan / team notes" est maintenant propre à CETTE
+  // vidéo (voir getCollectiveVideos) au lieu d'être partagée par toute l'équipe scoutée.
+  const [notes, setNotes] = useState(video.notes || "");
+  const [notesBusy, setNotesBusy] = useState(false);
+  useEffect(() => { setNotes(video.notes || ""); }, [video.notes]);
+  async function saveNotes() { setNotesBusy(true); await onSaveNotes(notes); setNotesBusy(false); }
   const embed = embedUrl(video.url);
   return (
     <div style={{ marginBottom: 20 }}>
@@ -16821,6 +17146,20 @@ function ScoutingVideoBlock({ video, isCoach, confirming, onAskRemove, onCancelR
           Preview not available in this environment — use "Open the video" above.
         </div>
       )}
+      {isCoach ? (
+        <div style={{ marginTop: 10, padding: 14, background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12 }}>
+          <label style={labelStyle}>Game plan / notes for this video</label>
+          <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={4}
+            style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", resize: "vertical", marginBottom: 8 }} />
+          <button disabled={notesBusy} onClick={saveNotes} style={{ ...btnPrimary, width: "auto", padding: "8px 16px", fontSize: 12.5 }}>{notesBusy ? "…" : "Save notes"}</button>
+        </div>
+      ) : (
+        video.notes && (
+          <div style={{ marginTop: 10, background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 14, whiteSpace: "pre-wrap", fontSize: 13.5, lineHeight: 1.6, color: "#D8DCE2" }}>
+            {video.notes}
+          </div>
+        )
+      )}
     </div>
   );
 }
@@ -16829,12 +17168,10 @@ function ScoutingCollective({ collective, onSave, isCoach }) {
   const videos = getCollectiveVideos(collective);
   const [newLabel, setNewLabel] = useState("");
   const [newUrl, setNewUrl] = useState("");
-  const [notes, setNotes] = useState(collective.notes || "");
   const [busy, setBusy] = useState(false);
   const [confirmRemoveId, setConfirmRemoveId] = useState(null);
   const [localVideo, setLocalVideo] = useState(null); // {url, name} — session uniquement, jamais sauvegardé
   const fileRef = useRef();
-  useEffect(() => { setNotes(collective.notes || ""); }, [collective.notes]);
   useEffect(() => () => { if (localVideo) URL.revokeObjectURL(localVideo.url); }, [localVideo]); // libère la mémoire au démontage
 
   function handleLocalFile(e) {
@@ -16850,21 +17187,22 @@ function ScoutingCollective({ collective, onSave, isCoach }) {
     // Demandé par l'utilisateur : la vidéo la plus récemment ajoutée doit apparaître en premier
     // (ordre inverse d'ajout) — ex. Coupe de France ajoutée en premier dans la saison, puis
     // Aller, puis Retour à la fin -> affichage : Retour, Aller, Coupe de France.
-    const next = [{ id: uid(), label: newLabel.trim() || "Video", url: newUrl.trim() }, ...videos];
-    await onSave({ videos: next, notes });
+    const next = [{ id: uid(), label: newLabel.trim() || "Video", url: newUrl.trim(), notes: "" }, ...videos];
+    await onSave({ videos: next });
     setNewLabel(""); setNewUrl("");
     setBusy(false);
   }
 
   async function removeVideo(id) {
-    await onSave({ videos: videos.filter(v => v.id !== id), notes });
+    await onSave({ videos: videos.filter(v => v.id !== id) });
     setConfirmRemoveId(null);
   }
 
-  async function saveNotes() {
-    setBusy(true);
-    await onSave({ videos, notes });
-    setBusy(false);
+  // Demandé par l'utilisateur : chaque vidéo garde maintenant sa propre note (voir
+  // getCollectiveVideos et ScoutingVideoBlock) au lieu d'une seule note partagée par toute
+  // l'équipe scoutée.
+  async function saveVideoNotes(id, text) {
+    await onSave({ videos: videos.map(v => (v.id === id ? { ...v, notes: text } : v)) });
   }
 
   return (
@@ -16896,11 +17234,6 @@ function ScoutingCollective({ collective, onSave, isCoach }) {
             </div>
           </div>
 
-          <div>
-            <label style={labelStyle}>Game plan / team notes</label>
-            <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={5} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", resize: "vertical", marginBottom: 10 }} />
-            <button disabled={busy} onClick={saveNotes} style={{ ...btnPrimary, width: "auto", padding: "10px 20px" }}>{busy ? "…" : "Save notes"}</button>
-          </div>
         </div>
       )}
 
@@ -16918,14 +17251,9 @@ function ScoutingCollective({ collective, onSave, isCoach }) {
             confirming={confirmRemoveId === v.id}
             onAskRemove={() => setConfirmRemoveId(v.id)}
             onCancelRemove={() => setConfirmRemoveId(null)}
-            onConfirmRemove={() => removeVideo(v.id)} />
+            onConfirmRemove={() => removeVideo(v.id)}
+            onSaveNotes={text => saveVideoNotes(v.id, text)} />
         ))
-      )}
-
-      {collective.notes && (
-        <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 18, whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6, color: "#D8DCE2" }}>
-          {collective.notes}
-        </div>
       )}
     </div>
   );
@@ -18635,7 +18963,15 @@ const SCOUT_SW_KEYS = ["pts", "ptse", "pctv", "pct2", "pct3", "pctlf", "efg", "t
   "ortg", "drtg", "nrtg", "dPct2", "dPct3", "dEfg", "dPctbp", "dFtafga", "oPctro", "oRo", "oRt", "oBp", "poss",
   "t2", "t3", "pct3poss", "fbPts", "fbPtsPct", "scPts", "scPtsPct", "toPts", "toPtsPct", "benchPts", "benchPtsPct", "paintPts", "paintPtsPct",
   "pctpad", "pct3tst", "blk100", "stl100", "oLft", "oR2", "oT2", "oR3", "oT3", "oPd", "oIn", "oCt", "oFte", "fo"];
-function ScoutingStatsPanel({ teamName, teams }) {
+// Demandé par l'utilisateur : pour les "Scouting Report Stats" de SA PROPRE équipe (onglet Team ›
+// Advanced), afficher, à côté du rang, la moyenne du championnat pour chaque stat — moyenne de
+// cette stat sur toutes les équipes du pool fourni (mêmes équipes que le classement D/P).
+function leagueAvgOfStats(teams, key) {
+  const vals = Object.values(teams || {}).map(t => t.stats && t.stats[key]).filter(v => v !== undefined && v !== null && !isNaN(v));
+  if (!vals.length) return null;
+  return vals.reduce((s, v) => s + v, 0) / vals.length;
+}
+function ScoutingStatsPanel({ teamName, teams, showAvg = false }) {
   const t = teams[teamName];
   // Rang de poule (en plus du rang "parmi les équipes chargées dans Scouting" déjà calculé) :
   // le vrai classement NM1, filtré aux seules équipes réellement dans la poule de l'adversaire.
@@ -18653,11 +18989,13 @@ function ScoutingStatsPanel({ teamName, teams }) {
     const r = leagueRank(teams, key, teamName);
     if (!r) return null;
     const rp = pouleTeams ? leagueRank(pouleTeams, key, teamName) : null;
-    return { key, label: schema.label, pct: schema.pct, group: schema.group, v, rank: r.rank, total: r.total, rankP: rp };
+    const avg = showAvg ? leagueAvgOfStats(teams, key) : null;
+    return { key, label: schema.label, pct: schema.pct, group: schema.group, v, rank: r.rank, total: r.total, rankP: rp, avg };
   }).filter(Boolean);
   const strengths = rows.filter(r => r.rank <= strongMax).sort((a, b) => a.rank - b.rank);
   const weaknesses = rows.filter(r => r.rank >= weakMin).sort((a, b) => b.rank - a.rank);
-  const fmt = (r) => (r.pct ? r.v.toFixed(1) + "%" : Number.isInteger(r.v) ? String(r.v) : r.v.toFixed(1));
+  const fmtV = (pct, v) => (pct ? v.toFixed(1) + "%" : Number.isInteger(v) ? String(v) : v.toFixed(1));
+  const fmt = (r) => fmtV(r.pct, r.v);
   const col = (title, list, color, empty) => (
     <div style={{ flex: "1 1 320px", minWidth: 0, background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
       <div style={{ fontSize: 15, fontWeight: 800, color, marginBottom: 10 }}>{title} <span style={{ color: "#5C6470", fontWeight: 500, fontSize: 12 }}>· {list.length}</span></div>
@@ -18669,6 +19007,7 @@ function ScoutingStatsPanel({ teamName, teams }) {
             <div style={{ fontSize: 10.5, color: "#5C6470" }}>{r.group}</div>
           </div>
           <div style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700, fontSize: 16, color }}>{fmt(r)}</div>
+          {showAvg && <div style={{ fontSize: 10.5, color: "#5C6470", width: 66, textAlign: "right" }}>{r.avg != null ? "lg " + fmtV(r.pct, r.avg) : ""}</div>}
           <div style={{ fontSize: 11.5, color: "#8B93A1", width: 54, textAlign: "right" }}>#{r.rank}/{r.total}</div>
           <div style={{ fontSize: 10.5, color: "#5C6470", width: 60, textAlign: "right" }}>{r.rankP ? `poule #${r.rankP.rank}/${r.rankP.total}` : ""}</div>
         </div>
@@ -19025,11 +19364,35 @@ function repSvgToPng(inner, vb, w = 360) {
 }
 
 // Charge les matchs LiveStats d'une équipe (relais Netlify) ; chaque match est mis en cache (store "livestats:<id>").
-async function lsLoadAggregate(teamName) {
+// Demandé par l'utilisateur : filtrer LiveStats (Hot/cold, Impact, Lineups, Rotations, Fatigue…)
+// par les matchs sélectionnés, comme le reste du "Scouting Report Stats" de sa propre équipe.
+// LiveStats ne donne que jour/mois (pas d'année, ex. "30/11") pour chaque match — on compare donc
+// au jour/mois de chaque clé de matchFilter (format ISO "AAAA-MM-JJ||Adversaire"), et l'adversaire
+// de façon souple (normTag, comme partout ailleurs) car le nom de club restitué par LiveStats peut
+// différer légèrement de celui stocké ici.
+function lsGameMatchesFilter(g, teamName, matchFilter) {
+  if (!matchFilter) return true;
+  if (!g.dm) return false;
+  const otherSide = (normTag(g.home).includes(normTag(teamName)) || normTag(teamName).includes(normTag(g.home))) ? g.away : g.home;
+  const otherNorm = normTag(otherSide);
+  for (const key of matchFilter) {
+    const sep = key.indexOf("||");
+    if (sep < 0) continue;
+    const date = key.slice(0, sep), opp = key.slice(sep + 2);
+    const ddmm = date.length >= 10 ? date.slice(8, 10) + "/" + date.slice(5, 7) : null;
+    if (ddmm && ddmm === g.dm) {
+      const oppNorm = normTag(opp);
+      if (oppNorm.includes(otherNorm) || otherNorm.includes(oppNorm)) return true;
+    }
+  }
+  return false;
+}
+async function lsLoadAggregate(teamName, matchFilter) {
   const r = await fetch("/.netlify/functions/livestats?team=" + encodeURIComponent(teamName));
   if (!r.ok) throw new Error("LiveStats function unavailable (" + r.status + ") — add netlify/functions/livestats.js on GitHub.");
-  const list = (await r.json()).games || [];
-  if (!list.length) throw new Error("No LiveStats game found for " + teamName + ".");
+  const allGames = (await r.json()).games || [];
+  const list = matchFilter ? allGames.filter(g => lsGameMatchesFilter(g, teamName, matchFilter)) : allGames;
+  if (!list.length) throw new Error(matchFilter ? "No LiveStats game matches the selected matches." : "No LiveStats game found for " + teamName + ".");
   const results = [];
   const queue = list.map((g, i) => ({ ...g, i }));
   await Promise.all([0, 1, 2, 3].map(async () => {
@@ -19173,7 +19536,11 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
       if (s.stl100 === undefined && s.int != null) s.stl100 = 100 * s.int / s.poss;
     }
   });
-  const t = teams[teamName];
+  // Demandé par l'utilisateur ("Scouting Report Stats" pour SA PROPRE équipe) : quand teamName
+  // est notre propre club, il n'est pas forcément dans "teams" (qui liste surtout les équipes
+  // adverses scoutées) — ses stats sont alors dans "all" (injectées juste au-dessus via ourStats/
+  // ourName). Repli sur "all" seulement si absent de "teams" ; comportement inchangé sinon.
+  const t = teams[teamName] || all[teamName];
   if (!t) throw new Error("Team not found.");
   const total = Object.keys(all).length;
   const rankOf = (key, name) => leagueRank(all, key, name);
@@ -19204,7 +19571,17 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
     // et une somme qui fait toujours 100%.
     const calc = plays => categoryFreqMap(plays, PT.labels);
     const obs = await loadAllObservedTeams();
-    Object.entries(obs).forEach(([n, tm]) => { const pl = observationIncludedPlays(tm); if (normTag(n) === normTag(teamName)) PT.myPlays = pl; PT.teams[n] = { off: calc(pl.filter(isOffense)), def: calc(pl.filter(isDefense)) }; });
+    // Défense d'écran/spacing par équipe observée (demandé par l'utilisateur : moyenne du
+    // championnat pour "Scouting Report Stats" de notre propre équipe, voir repOwnTeamPlaytypeData
+    // ci-dessous) — même pool que PT.teams, calculé une seule fois ici pour éviter de relire
+    // toutes les équipes observées une seconde fois plus loin.
+    const covLabelsForPool = SCREEN_DEFENSE_LIST(cats);
+    Object.entries(obs).forEach(([n, tm]) => {
+      const pl = observationIncludedPlays(tm);
+      if (normTag(n) === normTag(teamName)) PT.myPlays = pl;
+      const defPl = pl.filter(isDefense);
+      PT.teams[n] = { off: calc(pl.filter(isOffense)), def: calc(defPl), screenDef: categoryBreakdown(defPl, covLabelsForPool) };
+    });
     // BUG RÉEL CORRIGÉ (demandé par l'utilisateur) : "nos" stats (playtypes, défense d'écran…)
     // prenaient TOUS nos matchs codés, sans tenir compte des matchs sélectionnés ailleurs dans
     // le site (sélecteur de matchs / saison) — matchFilter est null quand "tous les matchs" est
@@ -19236,8 +19613,13 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
   };
 
   // LiveStats : temps forts/faibles, impact terrain/banc, 5 majeurs, rotations, dernier match, fatigue.
+  // matchFilter ne doit filtrer LiveStats QUE pour notre propre équipe ("Scouting Report Stats"
+  // dans Team › Advanced) : ses clés (date||adversaire) décrivent NOS matchs, donc les appliquer
+  // tel quel au calendrier LiveStats d'une équipe ADVERSE scoutée ne correspondrait à rien et
+  // viderait sa page à tort — comportement inchangé pour un adversaire (toujours tout l'historique).
+  const isOwnTeamReport = normTag(teamName) === normTag(ourName);
   let LS = null, lsErr = "";
-  try { LS = await lsLoadAggregate(teamName); } catch (e) { lsErr = String((e && e.message) || e); }
+  try { LS = await lsLoadAggregate(teamName, isOwnTeamReport ? matchFilter : undefined); } catch (e) { lsErr = String((e && e.message) || e); }
 
   // Tirs contestés / non contestés (Scouting Observation : tag Open).
   const myShots = (PT.myPlays || []).filter(p => isOffense(p) && isShotAttempt(p.tags));
@@ -19322,6 +19704,71 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
   } catch { /* catégories indisponibles : la section l'indique */ }
 
   return { t, all, total, rankOf, games, st, pouleName, pouleErr, pouleRankOf, LEAGUE_POULE, recentGames, PT, ptMine, ptList, ptSW, LS, lsErr, myShots, isOpen, isMade, is3, grp, CS, FF, LEAGUE, playLabels, playStats, screenDefOverall, screenDefBySpacing, screenCompare };
+}
+
+// Demandé par l'utilisateur : "Scouting Report Stats" pour SA PROPRE équipe (Team › Advanced),
+// mais avec les Playtypes/défense d'écran/spacing/plays recalculés depuis NOS propres matchs
+// codés (Team Play — "allPlays", déjà filtré par les matchs sélectionnés, exactement comme le
+// reste de l'onglet Team), avec nos VRAIES catégories de tags (currentTagCategories — celles
+// utilisées pour coder nos matchs), PAS celles de Scouting Observation
+// (currentObservationTagCategories, utilisées par D.PT.teams ci-dessous — qui ne sert QUE de pool
+// pour la moyenne du championnat). La "moyenne du championnat" (demandée par l'utilisateur,
+// uniquement sur ces 3 stats) utilise le même pool que D.PT.teams (les équipes adverses déjà
+// observées) — seule source disponible pour une moyenne de playtypes, rapprochée par nom de tag
+// (normTag) au cas où les deux configurations de catégories ne seraient pas identiques.
+function repOwnTeamPlaytypeData(allPlays, D) {
+  const cats = currentTagCategories();
+  const own = allPlays || [];
+  const offPlays = own.filter(isOffense), defPlays = own.filter(isDefense);
+  const ptLabels = PLAYTYPES_LIST(cats);
+  const calc = plays => categoryFreqMap(plays, ptLabels);
+  const mine = { off: calc(offPlays), def: calc(defPlays) };
+  const leagueAvgPT = (side, label) => {
+    const ln = normTag(label);
+    const vals = Object.values(D.PT.teams || {}).map(t => {
+      const hitKey = Object.keys(t[side] || {}).find(k => normTag(k) === ln);
+      return hitKey ? t[side][hitKey] : null;
+    }).filter(Boolean);
+    if (!vals.length) return null;
+    return { freq: vals.reduce((s, v) => s + v.freq, 0) / vals.length, ppp: vals.reduce((s, v) => s + v.ppp, 0) / vals.length, n: vals.length };
+  };
+  const ownList = side => ptLabels.map(l => {
+    const m = mine[side][l];
+    if (!m) return null;
+    return { label: l, freq: m.freq, ppp: m.ppp, n: m.n, league: leagueAvgPT(side, l) };
+  }).filter(Boolean).sort((a, b) => b.freq - a.freq);
+
+  const covLabels = SCREEN_DEFENSE_LIST(cats);
+  const rawDef = categoryBreakdown(defPlays, covLabels);
+  const screenLeagueAvg = (label) => {
+    const ln = normTag(label);
+    const vals = Object.values(D.PT.teams || {}).map(t => {
+      const hit = (t.screenDef || []).find(g => normTag(g.label) === ln);
+      return hit && hit.count ? hit : null;
+    }).filter(Boolean);
+    if (!vals.length) return null;
+    return { freq: vals.reduce((s, v) => s + v.freq, 0) / vals.length, ppp: vals.reduce((s, v) => s + v.pppp, 0) / vals.length, n: vals.length };
+  };
+  const screenDefOverall = [...rawDef].sort((a, b) => b.count - a.count)
+    .map(g => ({ name: g.label, n: g.count, freq: g.freq, pppp: g.pppp, open: g.open, tov: g.tov, league: screenLeagueAvg(g.label) }));
+  const screenDefBySpacing = computeSpacingScreenDefenseBreakdown(defPlays, cats);
+
+  const playLabels = PLAYS_LIST(cats);
+  const playStats = playLabels.map(l => ({ label: l, ...(rankStat(offPlays, l) || {}) })).filter(x => x.n);
+
+  const myShots = offPlays.filter(p => isShotAttempt(p.tags));
+  const isOpen = p => tagIsSet(p.tags, "Open") || tagIsSet(p.tags, "Ouvert");
+  const isMade = p => Object.keys(p.tags).some(k => /^\d\s*PT\+$/i.test(k) && p.tags[k]);
+  const is3 = p => Object.keys(p.tags).some(k => /^3\s*PT[+-]$/i.test(k) && p.tags[k]);
+  const grp = arr => {
+    const o = arr.filter(isOpen), c = arr.filter(p => !isOpen(p));
+    const f = x => x.length ? 100 * x.filter(isMade).length / x.length : null;
+    const pps = x => x.length ? x.reduce((s, p) => s + (isMade(p) ? (is3(p) ? 3 : 2) : 0), 0) / x.length : null;
+    return { n: arr.length, no: o.length, nc: c.length, fgo: f(o), fgc: f(c), ppso: pps(o), ppsc: pps(c) };
+  };
+  const CS = { all: grp(myShots), two: grp(myShots.filter(p => !is3(p))), three: grp(myShots.filter(is3)) };
+
+  return { ptLabels, ownList, screenDefOverall, screenDefBySpacing, playStats, myShots, CS, grp };
 }
 
 async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, onProgress, scoutShots = [], matchFilter }) {
@@ -20243,6 +20690,292 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
 }
 
 // ---------------------------------------------------------------------------
+// Export PDF "Player handout" (Scouting Report › Collective) : une SEULE page A4, pensée pour être
+// imprimée et donnée aux joueurs avant le match — demandé par l'utilisateur, validé sur une
+// maquette (artifact) avant d'être codé. Réutilise repGatherReportData (mêmes données que
+// "Scouting Report Stats") plutôt que de refaire ses propres calculs. Contrairement à
+// exportScoutingReportPdf (dossier complet, plusieurs pages), celui-ci reste volontairement très
+// condensé : une seule info par ligne, pas de tableau détaillé.
+// NOTE (signalée au coach) : il n'existe pas aujourd'hui de catégorie de tags dédiée à la défense
+// du poste bas ("Post Up defense") — en attendant, la couverture d'écran ("Screen defense") la
+// plus fréquente sur les actions taguées "Postup" sert d'approximation.
+// NOTE : le "schéma" du play le plus utilisé est un dessin générique (pas le vrai diagramme du
+// Draw/Playbook) — relier automatiquement un play à son diagramme dans un PDF demanderait de
+// reconstruire tout le moteur de dessin du Draw, hors scope ici.
+async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, players, matchFilter, onProgress }) {
+  const { jsPDF } = await import("jspdf");
+  const D = await repGatherReportData({ teamName, teams, ourStats, ourName, matchFilter, onProgress });
+  const cats = currentObservationTagCategories();
+  const theirPlays = D.PT.myPlays || [];
+  const theirOff = theirPlays.filter(isOffense);
+  const theirDef = theirPlays.filter(isDefense);
+
+  // Forces/faiblesses : même règle que ScoutingStatsPanel (rang 1-5 = force, derniers rangs = faiblesse).
+  const totalTeams = Object.values(D.all).length;
+  const strongMax = 5, weakMin = Math.max(strongMax + 1, Math.min(20, totalTeams - 5));
+  const swRows = SCOUT_SW_KEYS.map(key => {
+    const schema = SCOUT_STAT_SCHEMA.find(s => s.key === key);
+    const v = D.t.stats[key];
+    if (!schema || v === undefined || v === null || isNaN(v)) return null;
+    const r = leagueRank(D.all, key, teamName);
+    if (!r) return null;
+    return { label: schema.label, pct: schema.pct, v, rank: r.rank, total: r.total };
+  }).filter(Boolean);
+  const strengths = swRows.filter(r => r.rank <= strongMax).sort((a, b) => a.rank - b.rank).slice(0, 2);
+  const weaknesses = swRows.filter(r => r.rank >= weakMin).sort((a, b) => b.rank - a.rank).slice(0, 2);
+
+  const fbRank = leagueRank(D.all, "fbPts", teamName);
+  const topPlay = [...D.playStats].sort((a, b) => b.n - a.n)[0] || null;
+
+  const spacingLabels = SPACING_LIST(cats);
+  const topSpacings = topCategoryBucket(theirOff, spacingLabels, 3);
+  const spacingEff = categoryBreakdown(theirOff, spacingLabels).filter(g => g.count >= 3).sort((a, b) => b.pppp - a.pppp)[0] || null;
+
+  const defTypeLabels = categoryTags("Defense type", cats);
+  const defTypeRows = categoryBreakdown(theirDef, defTypeLabels).sort((a, b) => b.count - a.count);
+  const secondDefType = defTypeRows[1] || null;
+
+  const top3ScreenDef = (D.screenDefOverall || []).slice(0, 3);
+  const spacingAgainst = categoryBreakdown(theirDef, spacingLabels).filter(g => g.count >= 5).sort((a, b) => b.pppp - a.pppp).slice(0, 2);
+
+  const postupPlays = theirDef.filter(p => tagIsSet(p.tags, "Postup"));
+  const postupDef = categoryBreakdown(postupPlays, SCREEN_DEFENSE_LIST(cats)).sort((a, b) => b.count - a.count)[0] || null;
+
+  const top3 = (D.FF || []).slice(0, 3).map(item => {
+    const card = (players || []).find(p => ffbbSamePerson(p, item.fp));
+    const playerOff = card ? theirOff.filter(p => p.player && matchesScoutingPlayer(p.player, card)) : [];
+    return { fp: item.fp, st: item.st, card, zoneStats: computeShotZoneStats(playerOff, cats), topTypes: topCategoryBucket(playerOff, PLAYTYPES_LIST(cats), 2) };
+  });
+
+  const firstLeg = firstLegGameFor(D.games, ourName, teamName);
+  const teamLogoClean = await logoClean(D.t.logo).catch(() => D.t.logo);
+  const ourLogoClean = ourLogo ? await logoClean(ourLogo).catch(() => ourLogo) : ourLogo;
+
+  const doc = new jsPDF({ unit: "pt", format: "a4", compress: true });
+  const W = 595.28, H = 841.89, M = 26;
+  const fc = c => doc.setFillColor(c[0], c[1], c[2]);
+  const tc = c => doc.setTextColor(c[0], c[1], c[2]);
+  const dc = c => doc.setDrawColor(c[0], c[1], c[2]);
+  const rect = (x, y, w, h, c, r = 0) => { fc(c); r ? doc.roundedRect(x, y, w, h, r, r, "F") : doc.rect(x, y, w, h, "F"); };
+  const frame = (x, y, w, h, c, r = 4) => { dc(c); doc.setLineWidth(0.6); doc.roundedRect(x, y, w, h, r, r, "S"); };
+  const text = (s, x, y, { size = 8, bold = false, color = REP.INK, align = "left", maxW } = {}) => {
+    doc.setFont("helvetica", bold ? "bold" : "normal"); doc.setFontSize(size); tc(color);
+    doc.text(String(s), x, y, { align, ...(maxW ? { maxWidth: maxW } : {}) });
+  };
+  const logo = (img, name, cx, cy, r) => {
+    if (img) {
+      try {
+        const fmt = /^data:image\/jpe?g/i.test(img) ? "JPEG" : /^data:image\/webp/i.test(img) ? "WEBP" : "PNG";
+        let iw = 2 * r, ih = 2 * r;
+        try { const p = doc.getImageProperties(img); const ratio = p.height / p.width; if (ratio > 1) iw = 2 * r / ratio; else ih = 2 * r * ratio; } catch { /* proportions indisponibles */ }
+        doc.addImage(img, fmt, cx - iw / 2, cy - ih / 2, iw, ih);
+        return;
+      } catch { /* monogramme */ }
+    }
+    fc(REP.OR); doc.circle(cx, cy, r, "F");
+    text(String(name || "").split(/\s+/).map(w => w[0]).join("").slice(0, 2).toUpperCase(), cx, cy + r * 0.32, { size: r * 0.9, bold: true, color: REP.WHITE, align: "center" });
+  };
+  const rankPill = (x, y, label, sub, color = REP.OR) => {
+    rect(x, y - 11, 46, 15, color, 3);
+    text(String(label), x + 23, y, { size: 9, bold: true, color: REP.WHITE, align: "center" });
+    if (sub) text(sub, x + 52, y, { size: 8.5, bold: true });
+  };
+
+  // ============ 1. En-tête ============
+  rect(0, 0, W, H, REP.WHITE);
+  logo(ourLogoClean, ourName, M + 16, M + 20, 16);
+  text("VS", M + 42, M + 24, { size: 8, bold: true, color: REP.MUTE, align: "center" });
+  logo(teamLogoClean, teamName, M + 70, M + 20, 20);
+  text("SCOUTING HANDOUT — PLAYER COPY", M + 100, M + 10, { size: 7.5, bold: true, color: REP.OR });
+  text(teamName, M + 100, M + 26, { size: 16, bold: true });
+  if (D.pouleName) text(`NM1 · ${D.pouleName.toUpperCase()}`, W - M, M + 10, { size: 8, color: REP.MUTE, align: "right" });
+  rect(M, M + 46, W - 2 * M, 2, REP.INK);
+
+  // ============ 2. Contexte : forme, classement, match aller ============
+  const ctxY = M + 58, ctxH = 72;
+  const ctxGap = 8, ctxW = (W - 2 * M - 2 * ctxGap) / 3;
+  const ctx1 = M, ctx2 = M + ctxW + ctxGap, ctx3 = M + 2 * (ctxW + ctxGap);
+  [ctx1, ctx2, ctx3].forEach(x => frame(x, ctxY, ctxW, ctxH, REP.BG));
+  // -- forme --
+  text("RECENT FORM — LAST 5", ctx1 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
+  const last5 = (D.recentGames || []).slice(-5);
+  if (!last5.length) text("No recent games synced.", ctx1 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
+  else {
+    const cw = (ctxW - 16) / last5.length;
+    last5.forEach((g, i) => {
+      const cx = ctx1 + 8 + cw * i + cw / 2, win = g.pf > g.pa;
+      logo(g.oppLogo, g.opp, cx, ctxY + 32, Math.min(cw * 0.3, 10));
+      rect(cx - 9, ctxY + 46, 18, 13, win ? REP.GRN : REP.RED, 3);
+      text(win ? "W" : "L", cx, ctxY + 55.5, { size: 8, bold: true, color: REP.WHITE, align: "center" });
+    });
+  }
+  // -- classement (fenêtre de 5 autour de l'adversaire + notre ligne si hors fenêtre, comme les slides) --
+  text(D.pouleName ? `STANDINGS — ${D.pouleName.toUpperCase()}` : "STANDINGS", ctx2 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
+  const st = D.st || [];
+  if (!st.length) text("No standing synced.", ctx2 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
+  else {
+    const oppIdx = st.findIndex(r => normTag(r.name) === normTag(teamName));
+    let windowRows;
+    if (oppIdx === -1) windowRows = st.slice(0, 5);
+    else { let start = Math.max(0, oppIdx - 2); const end = Math.min(st.length, start + 5); start = Math.max(0, end - 5); windowRows = st.slice(start, end); }
+    const myIdx = st.findIndex(r => normTag(r.name) === normTag(ourName));
+    const myInWindow = myIdx !== -1 && windowRows.some(r => normTag(r.name) === normTag(ourName));
+    const rows = myIdx !== -1 && !myInWindow ? [...windowRows, st[myIdx]] : windowRows;
+    const rh = Math.min(11, (ctxH - 20) / rows.length);
+    rows.forEach((r, i) => {
+      const isOpp = normTag(r.name) === normTag(teamName), isUs = normTag(r.name) === normTag(ourName);
+      const y = ctxY + 20 + i * rh;
+      if (isOpp || isUs) rect(ctx2 + 4, y - rh * 0.72, ctxW - 8, rh, isUs ? REP.LGRN : REP.LOR, 2);
+      text(r.pos ?? "–", ctx2 + 8, y, { size: 7, color: REP.MUTE });
+      text(r.name, ctx2 + 22, y, { size: 7.3, bold: isOpp || isUs, maxW: ctxW - 60 });
+      text(`${r.w}-${r.l}`, ctx2 + ctxW - 10, y, { size: 7.3, bold: true, align: "right" });
+    });
+  }
+  // -- match aller --
+  text("FIRST LEG", ctx3 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
+  if (!firstLeg) text("No first leg found yet.", ctx3 + 8, ctxY + 34, { size: 8, color: REP.MUTE, maxW: ctxW - 16 });
+  else {
+    const win = firstLeg.pf > firstLeg.pa;
+    text(firstLeg.date || "", ctx3 + ctxW / 2, ctxY + 26, { size: 7, color: REP.MUTE, align: "center" });
+    text(`${firstLeg.pf} – ${firstLeg.pa}`, ctx3 + ctxW / 2, ctxY + 46, { size: 15, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
+    text(win ? "Win" : "Loss", ctx3 + ctxW / 2, ctxY + 60, { size: 7.5, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
+  }
+
+  // ============ 3. Stats d'équipe : Possessions/ORTG/DRTG + forces/faiblesses ============
+  let y = ctxY + ctxH + 10;
+  text("TEAM STATS", M, y, { size: 8.5, bold: true, color: REP.OR });
+  text(`vs ${ourName}`, M + 70, y, { size: 7.5, color: REP.MUTE });
+  y += 10;
+  const tileW = (W - 2 * M - 16) / 3;
+  [["Possessions", D.t.stats.poss, ourStats && ourStats.poss], ["ORTG", D.t.stats.ortg, ourStats && ourStats.ortg], ["DRTG", D.t.stats.drtg, ourStats && ourStats.drtg]].forEach(([label, v, us], i) => {
+    const x = M + i * (tileW + 8);
+    frame(x, y, tileW, 34, REP.BG);
+    text(label.toUpperCase(), x + 8, y + 12, { size: 6.5, bold: true, color: REP.MUTE });
+    text(v != null ? v.toFixed(1) : "–", x + 8, y + 27, { size: 13, bold: true });
+    text(`us: ${us != null ? us.toFixed(1) : "–"}`, x + tileW - 8, y + 27, { size: 7.5, color: REP.MUTE, align: "right" });
+  });
+  y += 42;
+  const swW = (W - 2 * M - 8) / 2;
+  const swCol = (x, title, list, color) => {
+    frame(x, y, swW, 46, color === REP.GRN ? REP.LGRN : REP.LRED);
+    text(title, x + 8, y + 12, { size: 7, bold: true, color });
+    list.forEach((r, i) => {
+      const ry = y + 24 + i * 11;
+      rect(x + 8, ry - 7.5, 20, 10, color, 2);
+      text(`#${r.rank}`, x + 18, ry, { size: 6.5, bold: true, color: REP.WHITE, align: "center" });
+      text(r.label, x + 32, ry, { size: 7.3, maxW: swW - 90 });
+      text(r.pct ? r.v.toFixed(1) + "%" : Number.isInteger(r.v) ? String(r.v) : r.v.toFixed(2), x + swW - 8, ry, { size: 7.3, bold: true, align: "right" });
+    });
+    if (!list.length) text("None in range.", x + 8, y + 26, { size: 7.5, color: REP.MUTE });
+  };
+  swCol(M, "STRENGTHS (division rank)", strengths, REP.GRN);
+  swCol(M + swW + 8, "WEAKNESSES (division rank)", weaknesses, REP.RED);
+  y += 54;
+
+  // ============ 4. Playstyle offensif / défensif — alignés ligne par ligne ============
+  const colGap = 10, colW = (W - 2 * M - colGap) / 2;
+  const offX = M, defX = M + colW + colGap;
+  text("OFFENSIVE PLAYSTYLE", offX, y, { size: 8.5, bold: true, color: REP.OR });
+  text("DEFENSIVE PLAYSTYLE", defX, y, { size: 8.5, bold: true, color: REP.OR });
+  y += 10;
+  const rowH = 58, rowGap = 6;
+  // -- ligne 1 : fast break / 2e défense --
+  frame(offX, y, colW, rowH, REP.BG); frame(defX, y, colW, rowH, REP.BG);
+  text("Fast break points — division rank", offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  if (fbRank) rankPill(offX + 8, y + 32, `#${fbRank.rank}`, `of ${fbRank.total} teams`); else text("Not enough LiveStats data.", offX + 8, y + 32, { size: 7.5, color: REP.MUTE });
+  text("2nd most used defense", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE });
+  if (secondDefType) rankPill(defX + 8, y + 32, secondDefType.label, `${secondDefType.freq.toFixed(0)}% of possessions`, REP.GREY); else text("Not enough data.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
+  y += rowH + rowGap;
+  // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
+  frame(offX, y, colW, rowH, REP.BG); frame(defX, y, colW, rowH, REP.BG);
+  text(topPlay ? `Most used play — ${topPlay.freq.toFixed(0)}% of poss. · ${topPlay.ppp.toFixed(2)} pts/poss` : "Most used play", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  if (topPlay) {
+    // Schéma générique (pas le vrai diagramme du Draw — voir note en tête de fonction).
+    const dx = offX + 10, dy = y + 20, dw = 46, dh = 32;
+    dc(REP.MUTE); doc.setLineWidth(0.5);
+    doc.line(dx, dy + dh, dx + dw, dy + dh); // base
+    doc.circle(dx + dw / 2, dy, 1.5, "S"); doc.circle(dx + 4, dy + dh - 4, 1.5, "S"); doc.circle(dx + dw - 4, dy + dh - 4, 1.5, "S");
+    fc(REP.OR); doc.circle(dx + dw / 2, dy + dh - 6, 1.5, "F");
+    dc(REP.OR); doc.rect(dx + dw / 2 - 3, dy + dh / 2 - 3, 6, 6, "S");
+    text(topPlay.label, offX + 64, y + 30, { size: 11, bold: true });
+    text("Diagram: see Draw — playbook", offX + 64, y + 42, { size: 6.5, color: REP.MUTE });
+  } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
+  text("Most used screen coverages", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
+  if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
+    const ry = y + 24 + i * 11;
+    text(r.name, defX + 8, ry, { size: 7.3, maxW: colW - 90 });
+    text(`${r.freq.toFixed(0)}%`, defX + colW - 50, ry, { size: 7, color: REP.MUTE, align: "right" });
+    text(r.pppp.toFixed(2), defX + colW - 8, ry, { size: 7.3, bold: true, align: "right" });
+  }); else text("Not enough data.", defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
+  y += rowH + rowGap;
+  // -- ligne 3 : spacings les + utilisés + le + efficace / spacings les + efficaces contre eux --
+  frame(offX, y, colW, rowH, REP.BG); frame(defX, y, colW, rowH, REP.BG);
+  text("Most used screen spacings", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
+  topSpacings.forEach((s, i) => {
+    const ry = y + 22 + i * 10;
+    text(s.name, offX + 8, ry, { size: 7, maxW: colW - 60 });
+    text(`${s.freq.toFixed(0)}%`, offX + colW - 8, ry, { size: 7, bold: true, align: "right" });
+  });
+  if (spacingEff) { rect(offX + 6, y + rowH - 16, colW - 12, 11, REP.LGRN, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 8, { size: 6.8, bold: true, color: REP.GRN }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 8, { size: 6.8, bold: true, color: REP.GRN, align: "right" }); }
+  text("Most efficient spacings against them", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  text("(high volume · 3 games scouted)", defX + 8, y + 20, { size: 6, color: REP.MUTE });
+  if (spacingAgainst.length) spacingAgainst.forEach((s, i) => {
+    const ry = y + 32 + i * 11;
+    text(s.label, defX + 8, ry, { size: 7.3, maxW: colW - 90 });
+    text(`${s.count} poss.`, defX + colW - 50, ry, { size: 6.8, color: REP.MUTE, align: "right" });
+    text(s.pppp.toFixed(2), defX + colW - 8, ry, { size: 7.3, bold: true, color: REP.GRN, align: "right" });
+  }); else text("Not enough volume yet.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
+  y += rowH + rowGap;
+  // -- ligne 4 : (vide côté offensif, pour l'alignement) / défense Post Up majoritaire --
+  frame(defX, y, colW, 30, REP.BG);
+  text("Most common post-up defense", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
+  if (postupDef) rankPill(defX + 8, y + 24, postupDef.label, `${postupDef.freq.toFixed(0)}% of post-ups`, REP.RED); else text("Not enough data.", defX + 8, y + 24, { size: 7.5, color: REP.MUTE });
+  y += 30 + 10;
+
+  // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
+  text("KEY PLAYERS", M, y, { size: 8.5, bold: true, color: REP.OR });
+  text("top 3 scorers", M + 58, y, { size: 7.5, color: REP.MUTE });
+  y += 10;
+  const pcardW = (W - 2 * M - 16) / 3, pcardH = 150;
+  top3.forEach((p, i) => {
+    const x = M + i * (pcardW + 8);
+    frame(x, y, pcardW, pcardH, REP.BG);
+    const cx = x + pcardW / 2;
+    if (p.card && p.card.photo) { try { doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - 18, y + 8, 36, 36); } catch { logo(null, p.fp.name, cx, y + 26, 18); } }
+    else logo(null, p.fp.name, cx, y + 26, 18);
+    const metaBits = [p.card?.position, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
+    text(p.fp.name, cx, y + 54, { size: 8.5, bold: true, align: "center", maxW: pcardW - 10 });
+    text(`${(p.st.pts || 0).toFixed(1)} pts/game`, cx, y + 64, { size: 7, color: REP.MUTE, align: "center" });
+    if (metaBits) text(metaBits, cx, y + 73, { size: 6.5, bold: true, color: REP.OR, align: "center" });
+    // mini shot chart (4 zones) — mêmes seuils que le site (DEFAULT_SHOT_CHART_THRESHOLDS)
+    const zs = p.zoneStats;
+    const zoneColor = (zone, is3) => {
+      const st2 = zs[zone]; if (!st2 || st2.attempted === 0) return REP.MUTE;
+      const th = is3 ? DEFAULT_SHOT_CHART_THRESHOLDS.threePt : DEFAULT_SHOT_CHART_THRESHOLDS.paint;
+      return st2.pct >= th.green ? REP.GRN : st2.pct >= th.orange ? REP.OR : REP.RED;
+    };
+    const drawZone = (zoneName, zx, zy, is3) => {
+      const st2 = zs[zoneName];
+      fc(zoneColor(zoneName, is3)); doc.circle(zx, zy, 9, "F");
+      if (st2 && st2.attempted > 0) text(st2.pct.toFixed(0) + "%", zx, zy + 2.5, { size: 6.2, bold: true, color: REP.WHITE, align: "center" });
+    };
+    drawZone("Paint", cx, y + 118, false);
+    drawZone("Corner 3", x + 16, y + 100, true);
+    drawZone("Front 3", cx, y + 92, true);
+    drawZone("Midrange", x + pcardW - 16, y + 100, false);
+    const ptW = (pcardW - 16) / 2;
+    p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${t.freq.toFixed(0)}%`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
+  });
+  y += pcardH + 10;
+
+  rect(M, H - 28, W - 2 * M, 1, REP.BG);
+  text("HoopTrack — Scouting Report", M, H - 16, { size: 6.5, color: REP.MUTE });
+  text(`${teamName} · generated on ${todayLocal()}`, W - M, H - 16, { size: 6.5, color: REP.MUTE, align: "right" });
+
+  doc.save(`player_handout_${teamName.replace(/\s+/g, "_")}_${todayLocal()}.pdf`);
+}
+
+// ---------------------------------------------------------------------------
 // Affichage à l'écran de l'onglet Scouting Report › Stats : les MÊMES données que l'export PDF
 // (repGatherReportData), affichées directement dans l'app, pas seulement dans le fichier exporté.
 // ---------------------------------------------------------------------------
@@ -20328,9 +21061,31 @@ function RsPlaytypeTable({ list, title, color }) {
   );
 }
 
+// Playtypes pour SA PROPRE équipe (Team › Advanced) : depuis Team Play (pas de rang "parmi les
+// équipes observées", qui n'a pas de sens pour nous) — freq/PPP + moyenne du championnat
+// (demandée par l'utilisateur), calculée sur le pool des équipes adverses déjà scoutées.
+function RsOwnPlaytypeTable({ list, title, color }) {
+  if (!list.length) return <RsEmpty text="No action coded for this team (Team Play) for the selected matches yet." />;
+  const maxF = Math.max(1, ...list.map(x => x.freq));
+  return (
+    <div style={{ marginBottom: 14 }}>
+      <div style={{ fontSize: 11, fontWeight: 700, color, marginBottom: 6 }}>{title}</div>
+      {list.map(it => (
+        <div key={it.label} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", borderTop: `1px solid ${LINE}` }}>
+          <div style={{ width: 120, fontSize: 11.5, color: PAPER, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{it.label}</div>
+          <div style={{ flex: 1, height: 8, background: LINE, borderRadius: 4, overflow: "hidden" }}><div style={{ width: `${100 * it.freq / maxF}%`, height: "100%", background: AMBER }} /></div>
+          <div style={{ width: 36, fontSize: 10.5, color: "#8B93A1", textAlign: "right" }}>{it.freq.toFixed(0)}%</div>
+          <div style={{ width: 48, fontSize: 11.5, fontWeight: 700, color: PAPER, textAlign: "right" }}>{it.ppp.toFixed(2)}</div>
+          <div style={{ width: 86, fontSize: 10, color: "#5C6470", textAlign: "right" }}>{it.league ? `lg ${it.league.freq.toFixed(0)}% / ${it.league.ppp.toFixed(2)}` : ""}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // Défense d'écrans (Scouting Observation) : répartition générale + par spacing d'écran,
 // demandé par l'utilisateur juste après "Hot and cold stretches".
-function RsScreenDefRows({ title, rows }) {
+function RsScreenDefRows({ title, rows, showLeague = false }) {
   const maxF = Math.max(1, ...rows.map(r => r.freq));
   return (
     <div style={{ marginBottom: 14 }}>
@@ -20339,6 +21094,7 @@ function RsScreenDefRows({ title, rows }) {
         <div style={{ width: 120 }}>Coverage</div><div style={{ flex: 1 }} />
         <div style={{ width: 40, textAlign: "right" }}>Freq</div>
         <div style={{ width: 48, textAlign: "right" }}>PPP</div>
+        {showLeague && <div style={{ width: 70, textAlign: "right" }}>Lg avg</div>}
         <div style={{ width: 62, textAlign: "right" }}>Contest</div>
         <div style={{ width: 50, textAlign: "right" }}>TOV%</div>
       </div>
@@ -20353,6 +21109,7 @@ function RsScreenDefRows({ title, rows }) {
             <div style={{ flex: 1, height: 8, background: LINE, borderRadius: 4, overflow: "hidden" }}><div style={{ width: `${100 * r.freq / maxF}%`, height: "100%", background: AMBER }} /></div>
             <div style={{ width: 40, fontSize: 10.5, color: "#8B93A1", textAlign: "right" }}>{r.freq.toFixed(0)}%</div>
             <div style={{ width: 48, fontSize: 11.5, fontWeight: 700, color: PAPER, textAlign: "right" }}>{r.pppp.toFixed(2)}</div>
+            {showLeague && <div style={{ width: 70, fontSize: 10.5, color: "#5C6470", textAlign: "right" }}>{r.league ? `${r.league.freq.toFixed(0)}% / ${r.league.ppp.toFixed(2)}` : "–"}</div>}
             <div style={{ width: 62, fontSize: 11, color: PAPER, textAlign: "right" }}>{contest === null ? "–" : contest.toFixed(0) + "%"}</div>
             <div style={{ width: 50, fontSize: 11, color: "#8B93A1", textAlign: "right" }}>{r.tov === null || r.tov === undefined ? "–" : r.tov.toFixed(0) + "%"}</div>
           </div>
@@ -20361,11 +21118,11 @@ function RsScreenDefRows({ title, rows }) {
     </div>
   );
 }
-function RsScreenDefense({ overall, bySpacing }) {
-  if (!overall.length && !bySpacing.length) return <RsEmpty text="No screen defense tag coded for this team in Scouting Observation yet." />;
+function RsScreenDefense({ overall, bySpacing, showLeague = false, emptyText }) {
+  if (!overall.length && !bySpacing.length) return <RsEmpty text={emptyText || "No screen defense tag coded for this team in Scouting Observation yet."} />;
   return (
     <div>
-      {overall.length > 0 && <RsScreenDefRows title="OVERALL" rows={overall} />}
+      {overall.length > 0 && <RsScreenDefRows title="OVERALL" rows={overall} showLeague={showLeague} />}
       {bySpacing.filter(s => s.breakdown.length).map(s => (
         <RsScreenDefRows key={s.spacing} title={`SPACING — ${s.spacing.toUpperCase()} (${s.total} actions)`} rows={s.breakdown} />
       ))}
@@ -20377,7 +21134,7 @@ function RsScreenDefense({ overall, bySpacing }) {
 // montre l'export PDF (section "General stats", REP_GROUPS) — toutes les stats par groupe, avec le
 // même rang (D = parmi les équipes chargées dans Scouting, P = rang de poule réel NM1), pas seulement
 // les forces/faiblesses (ScoutingStatsPanel) ou le comparatif avec notre équipe (RsComparison).
-function RsGeneralStats({ t, teamName, rankOf, pouleRankOf, total, pouleName }) {
+function RsGeneralStats({ t, teamName, rankOf, pouleRankOf, total, pouleName, avgOf }) {
   // Sécurité (évite de faire planter TOUT l'écran si une équipe n'a pas encore de stats, ou si une
   // clé de REP_GROUPS n'est pas (ou plus) dans SCOUT_STAT_SCHEMA) : on filtre aussi sur sc défini.
   if (!t || !t.stats) return <RsEmpty text="No stats synchronised for this team yet." />;
@@ -20393,6 +21150,7 @@ function RsGeneralStats({ t, teamName, rankOf, pouleRankOf, total, pouleName }) 
         D = {teamName}'s rank among {total} teams loaded in Scouting · P = their rank in {pouleName || "their poule"} · green = top 5, red = bottom 5
       </div>
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, paddingRight: 4, marginBottom: 4 }}>
+        {avgOf && <div style={{ width: 56, fontSize: 9.5, fontWeight: 700, color: "#5C6470", textAlign: "center" }}>Lg avg</div>}
         {rankOf && <div style={{ width: 40, fontSize: 9.5, fontWeight: 700, color: "#5C6470", textAlign: "center" }}>D</div>}
         {pouleRankOf && <div style={{ width: 40, fontSize: 9.5, fontWeight: 700, color: "#5C6470", textAlign: "center" }}>P</div>}
       </div>
@@ -20402,10 +21160,12 @@ function RsGeneralStats({ t, teamName, rankOf, pouleRankOf, total, pouleName }) 
           {keys.map(k => {
             const sc = SCOUT_STAT_SCHEMA.find(s => s.key === k);
             const rD = rankOf ? rankOf(k, teamName) : null, rP = pouleRankOf ? pouleRankOf(k, teamName) : null;
+            const avg = avgOf ? avgOf(k) : null;
             return (
               <div key={k} style={{ display: "flex", alignItems: "center", padding: "4px 8px", borderRadius: 5, background: "rgba(255,255,255,0.03)", marginBottom: 2 }}>
                 <div style={{ flex: 1, fontSize: 11.5, color: PAPER }}>{sc.label}</div>
                 <div style={{ width: 64, textAlign: "right", fontSize: 11.5, fontWeight: 700, color: PAPER }}>{repFmt(k, t.stats[k])}</div>
+                {avgOf && <div style={{ width: 56, textAlign: "right", fontSize: 10.5, color: "#8B93A1" }}>{avg != null ? repFmt(k, avg) : "–"}</div>}
                 {rankOf && <div style={{ width: 40, textAlign: "center", fontSize: 10, fontWeight: 700, color: rankCol(rD) }}>{rD ? `#${rD.rank}` : "–"}</div>}
                 {pouleRankOf && <div style={{ width: 40, textAlign: "center", fontSize: 10, fontWeight: 700, color: rankCol(rP) }}>{rP ? `#${rP.rank}` : "–"}</div>}
               </div>
@@ -21069,10 +21829,104 @@ function ScoutingReportOnScreen({ teamName, teams, ourStats, ourName = "Our team
   );
 }
 
+// Demandé par l'utilisateur : les mêmes "Scouting Report Stats", mais pour SA PROPRE équipe,
+// affichées dans Team › Advanced (sous Team shot chart) — sans fiches Scouting Individual, sans
+// les 3 blocs de comparaison (vs un adversaire, ça n'a pas de sens pour notre propre équipe) et
+// sans "Keys to the game" (inutile ici, demandé par l'utilisateur). Playtypes/défense d'écran/
+// spacing/plays viennent de Team Play (nos matchs codés, "allPlays" — déjà filtré par les matchs
+// sélectionnés en haut de l'onglet Team), avec une moyenne du championnat affichée à côté (pool =
+// équipes adverses déjà scoutées) ; General stats/Forces-faiblesses gardent aussi cette moyenne,
+// en plus du rang Division + Poule. Tout le reste (LiveStats, FFBB) suit la même sélection de
+// matchs que le reste de l'onglet. NOTE : la moyenne "championnat" n'est donc en réalité qu'une
+// moyenne parmi les équipes déjà scoutées (pas littéralement toutes les équipes de la poule) —
+// seule donnée disponible dans l'app pour les Playtypes/écrans/spacing, qui ne sont pas publiés par la FFBB.
+function OwnTeamScoutingStats({ team, allPlays, matchFilter, isCoach }) {
+  const teamName = team?.name || "";
+  const scouting = useScoutingTeams();
+  const advanced = useTeamAdvancedStats(matchFilter);
+  const box = useAllBoxScores(matchFilter);
+  const ourStats = useMemo(() => ourTeamAsScoutStats(advanced, box), [advanced, box]);
+  const [D, setD] = useState(null);
+  const [err, setErr] = useState("");
+  const [progress, setProgress] = useState("");
+  const ctx = useRef({ teams: scouting.teams, ourStats, matchFilter });
+  ctx.current = { teams: scouting.teams, ourStats, matchFilter };
+  useEffect(() => {
+    let alive = true;
+    if (!teamName || scouting.loading) return;
+    setD(null); setErr(""); setProgress("");
+    repGatherReportData({ teamName, teams: ctx.current.teams, ourStats: ctx.current.ourStats, ourName: teamName, matchFilter: ctx.current.matchFilter, onProgress: (d, n) => alive && setProgress(`Loading league players ${d}/${n}…`) })
+      .then(d => { if (alive) { setD(d); setProgress(""); } })
+      .catch(e => { if (alive) { setErr(String((e && e.message) || e)); setProgress(""); } });
+    return () => { alive = false; };
+  }, [teamName, scouting.loading, matchFilter]);
+
+  if (!teamName) return null;
+  if (err) return <RsCard><RsEmpty text={"Could not load: " + err} /></RsCard>;
+  if (!D) return <RsCard><RsEmpty text={progress || "Loading…"} /></RsCard>;
+
+  const own = repOwnTeamPlaytypeData(allPlays, D);
+  const lg = D.LS && D.LS.last;
+  return (
+    <div>
+      <RsCard title="Match context" sub="Standing and form computed from the FFBB box scores synchronised in HoopTrack"><RsStandings st={D.st} teamName={teamName} ourName={teamName} pouleName={D.pouleName} recentGames={D.recentGames} /></RsCard>
+      <RsCard title="General stats" sub={`D = rank among ${D.total} teams loaded in Scouting · P = rank in ${D.pouleName || "our poule"} · Lg avg = championship average · green = top 5, red = bottom 5`}>
+        <RsGeneralStats t={D.t} teamName={teamName} rankOf={D.rankOf} pouleRankOf={D.pouleRankOf} total={D.total} pouleName={D.pouleName} avgOf={k => leagueAvgOfStats(D.all, k)} />
+      </RsCard>
+      <RsCard title="Strengths and weaknesses" sub="Rank 1-5 = strength · bottom 5 = weakness (among teams loaded in Scouting) · Lg avg = championship average">
+        <ScoutingStatsPanel teamName={teamName} teams={D.all} showAvg />
+      </RsCard>
+      <RsCard title="Offensive and defensive playtypes" sub="From Team Play (selected matches) · Lg avg = average among scouted opponent teams">
+        <RsOwnPlaytypeTable list={own.ownList("off")} title="OFFENSIVE PLAYTYPES — what we run most" color={AMBER} />
+        <RsOwnPlaytypeTable list={own.ownList("def")} title="DEFENSIVE PLAYTYPES — what we defend most" color={AMBER} />
+      </RsCard>
+      <RsCard title="Hot and cold stretches" sub={D.LS ? `Average margin per 2-minute block · ${D.LS.games} LiveStats games (selected matches)` : "LiveStats data"}>
+        {D.LS ? <RsHotCold LS={D.LS} /> : <RsEmpty text={"LiveStats unavailable: " + D.lsErr} />}
+      </RsCard>
+      <RsCard title="Screen defense distribution" sub="Screen coverage used on defense · frequency, efficiency (PPP), contest rate, TOV% · From Team Play (selected matches) · Lg avg = average among scouted opponent teams (overall only)">
+        <RsScreenDefense overall={own.screenDefOverall} bySpacing={own.screenDefBySpacing} showLeague emptyText="No screen defense tag coded for this team (Team Play) for the selected matches yet." />
+      </RsCard>
+      <RsCard title="Player impact: on court vs bench" sub="Per 100 possessions · left = on court, right = bench">
+        {D.LS ? <RsImpact LS={D.LS} /> : <RsEmpty text={"LiveStats unavailable: " + D.lsErr} />}
+      </RsCard>
+      <RsCard title="Lineups" sub="5-man lineups from LiveStats · at least 5 minutes played together">
+        {D.LS ? <RsLineups LS={D.LS} /> : <RsEmpty text={"LiveStats unavailable: " + D.lsErr} />}
+      </RsCard>
+      <RsCard title="Rotations" sub="Probability of being on court · darker = more likely">
+        {D.LS ? <RsRotations LS={D.LS} /> : <RsEmpty text={"LiveStats unavailable: " + D.lsErr} />}
+      </RsCard>
+      <RsCard title="Last game">
+        {lg ? <RsLastGame lg={lg} /> : <RsEmpty text={"LiveStats unavailable: " + D.lsErr} />}
+      </RsCard>
+      <RsCard title="Fatigue, player by player" sub="By continuous minutes on court (30-second blocks, reset at half-time)">
+        {D.LS ? <RsFatigue LS={D.LS} FF={D.FF} repNameMatch={repNameMatch} /> : <RsEmpty text={"LiveStats unavailable: " + D.lsErr} />}
+      </RsCard>
+      <RsCard title="Contested and uncontested shooting" sub="From Team Play (selected matches): shots tagged Open versus other shots">
+        {own.myShots.length
+          ? <>
+              <RsContested CS={own.CS} myShots={own.myShots} />
+              <RsContestedByPlaytype PT={{ labels: own.ptLabels }} myShots={own.myShots} grp={own.grp} tagIsSet={tagIsSet} />
+            </>
+          : <RsEmpty text="No coded shot tagged Open/Ouvert for this team (Team Play) for the selected matches yet." />}
+      </RsCard>
+      <RsCard title="Individual stats and points created" sub="FFBB season averages">
+        <RsIndividualStats FF={D.FF} />
+        <div style={{ height: 14 }} />
+        <RsPointsCreated FF={D.FF} LS={D.LS} repNameMatch={repNameMatch} />
+      </RsCard>
+      <RsCard title="Player cards — scoring" sub="FFBB season averages · #rank among NM1 players (green = top 10%)">
+        <RsPlayerCards FF={D.FF} LEAGUE={D.LEAGUE} LEAGUE_POULE={D.LEAGUE_POULE} pouleName={D.pouleName} PT={D.PT} ptList={D.ptList} teamName={teamName} repLeagueRank={repLeagueRank} normTag={normTag} LS={D.LS} />
+      </RsCard>
+      <RsCard title="Most frequent and most efficient plays" sub="From Team Play (selected matches)"><RsPlays playStats={own.playStats} teamName={teamName} isCoach={isCoach} /></RsCard>
+    </div>
+  );
+}
+
 function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, initialTeam, ourStats, ourTeamName, ourTeamLogo, matchFilter }) {
   const [selectedTeam, setSelectedTeam] = useState(initialTeam || "");
   const [exportReport, setExportReport] = useState(null);
   const [exportMsg, setExportMsg] = useState("");
+  const [handoutMsg, setHandoutMsg] = useState(""); // état du bouton "Export player handout — PDF" (Collective)
   const report = useScoutingReport(selectedTeam || null);
   const [subtab, setSubtab] = useState("collectif"); // ouvre directement sur "Collective" (demandé par l'utilisateur)
   const [editing, setEditing] = useState(null); // null | "new" | player object
@@ -21260,7 +22114,26 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
 
       {report.loading ? <EmptyState text="Loading…" /> : (
         <>
-          {subtab === "collectif" && <ScoutingCollective collective={report.collective} onSave={report.saveCollective} isCoach={isCoach} />}
+          {subtab === "collectif" && (
+            <div>
+              {isCoach && (
+                <div className="screen-only" style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 14 }}>
+                  <button disabled={handoutMsg.startsWith("Generating PDF")} onClick={async () => {
+                    setHandoutMsg("Generating PDF…");
+                    try {
+                      await exportPlayerHandoutPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, players: report.players, matchFilter, onProgress: (d, n) => setHandoutMsg(`Generating PDF… league players ${d}/${n}`) });
+                      setHandoutMsg("");
+                    }
+                    catch (e) { setHandoutMsg("PDF failed (" + (e && e.message || e) + ")"); }
+                  }} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 8, color: PAPER, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>
+                    <Download size={14} /> Export player handout — PDF
+                  </button>
+                  {handoutMsg && <span style={{ fontSize: 12, color: handoutMsg.startsWith("PDF failed") ? RED : "#8B93A1" }}>{handoutMsg}</span>}
+                </div>
+              )}
+              <ScoutingCollective collective={report.collective} onSave={report.saveCollective} isCoach={isCoach} />
+            </div>
+          )}
           {subtab === "individuel" && (
             <div>
               <div className="screen-only" style={{ display: "flex", gap: 10, marginBottom: 20, flexWrap: "wrap", justifyContent: "space-between", alignItems: "center" }}>
@@ -21773,6 +22646,57 @@ function useObservationPlayerTagMap(teamName) {
     await storeSet("scouting_observation_player_tags:" + teamName, next);
   }
   return { map, setTag };
+}
+
+// Demandé par l'utilisateur : chaque équipe adverse nomme ses plays à sa façon (le tag générique
+// "In" configuré dans Settings peut être le "Zipper" d'une équipe et l'"Elbow" d'une autre) —
+// pouvoir taper, pour CETTE équipe observée, le nom qu'elle utilise réellement pour chaque tag de
+// play. Stocké par équipe (même principe que useObservationPlayerTagMap juste au-dessus), tag ->
+// nom. Sert ensuite à relier automatiquement ce play à celui dessiné dans le Playbook (voir
+// playbookPatch dans SlideEditor) pour que les slides retrouvent les bonnes stats (PPPP/
+// Frequency) sans ressaisie du tag.
+function useObservationPlayNames(teamName) {
+  const [names, setNames] = useState({});
+  useEffect(() => {
+    let cancelled = false;
+    if (!teamName) { setNames({}); return; }
+    storeGet("scouting_observation_play_names:" + teamName).then(v => { if (!cancelled) setNames(v || {}); });
+    return () => { cancelled = true; };
+  }, [teamName]);
+  async function setName(tag, name) {
+    const next = { ...names, [tag]: name };
+    setNames(next);
+    await storeSet("scouting_observation_play_names:" + teamName, next);
+  }
+  return { names, setName };
+}
+
+// Panneau "Name this team's plays" : un champ texte par tag de la catégorie "Plays" configurée
+// (Settings), affiché dans l'onglet Observation au-dessus des stats de l'équipe. Champs non
+// contrôlés (defaultValue, voir key ci-dessous) : la sauvegarde se fait à la perte de focus
+// (onBlur), pas à chaque frappe — comme la plupart des champs texte de l'application.
+function ObservationPlayNamesPanel({ teamName, categories, isCoach }) {
+  const { names, setName } = useObservationPlayNames(teamName);
+  const tags = PLAYS_LIST(categories);
+  if (!isCoach || !tags.length) return null;
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, padding: 14, marginBottom: 20 }}>
+      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 4 }}>Name this team's plays</div>
+      <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 10 }}>
+        Optional: the name THIS team actually calls each play — used to match it automatically to a play drawn in the Playbook, so slides can pull its Frequency/PPPP without retyping the tag.
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {tags.map(tag => (
+          <div key={tag} style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <div style={{ width: 90, fontSize: 12.5, color: "#8B93A1", flexShrink: 0 }}>{tag}</div>
+            <input key={tag + ":" + (names[tag] || "")} defaultValue={names[tag] || ""}
+              onBlur={e => { if ((names[tag] || "") !== e.target.value) setName(tag, e.target.value); }}
+              placeholder="e.g. Horns Flare" style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", flex: 1 }} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 // Rapprochement d'un joueur déjà créé avec un joueur de l'effectif FFBB, tolérant aux écarts
@@ -22298,6 +23222,7 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
           ))}
         </div>
       )}
+      <ObservationPlayNamesPanel teamName={teamName} categories={categories} isCoach={isCoach} />
       {imports.length > 0 && includedImportCount === 0 ? (
         <EmptyState text="All files are unticked — tick at least one above to see the stats." />
       ) : (
@@ -24375,7 +25300,7 @@ function TagCategoriesSettings({ roster, title = "Column categories (coding file
 
 async function migrateToFullNameIdentity(roster) {
   let migrated = 0;
-  const perPlayerKeys = ["training", "objectives", "mental", "wellness", "photo", "role", "meetings"];
+  const perPlayerKeys = ["training", "objectives", "focus_areas", "mental", "wellness", "photo", "role", "meetings"];
   for (const p of roster) {
     if (!p.first || !p.name || p.first === p.name) continue;
     for (const prefix of perPlayerKeys) {
@@ -24433,7 +25358,7 @@ async function migrateToFullNameIdentity(roster) {
 // rattache au nouveau, pour qu'aucune donnée déjà rentrée ne devienne orpheline.
 async function migratePlayerRename(oldName, newName) {
   if (!oldName || !newName || oldName === newName) return;
-  const perPlayerKeys = ["training", "objectives", "mental", "wellness", "photo", "role", "meetings"];
+  const perPlayerKeys = ["training", "objectives", "focus_areas", "mental", "wellness", "photo", "role", "meetings"];
   for (const prefix of perPlayerKeys) {
     const oldData = await storeGet(prefix + ":" + oldName);
     if (oldData !== null && oldData !== undefined) {
@@ -25027,6 +25952,9 @@ function CollectiveTraining({ roster }) {
   const [commentaire, setCommentaire] = useState("");
   const [notes, setNotes] = useState({}); // playerId -> note 1-5
   const [comments, setComments] = useState({}); // playerId -> commentaire individuel
+  // Demandé par l'utilisateur : quand la catégorie partagée est "Indiv", chaque joueur coché a
+  // son propre picker de tags Focus areas (ses axes à lui, pas partagés avec les autres joueurs).
+  const [tagsByPlayer, setTagsByPlayer] = useState({}); // playerId -> [{id, pct}]
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -25035,6 +25963,7 @@ function CollectiveTraining({ roster }) {
     setSelected(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]);
     setNotes(n => (id in n ? n : { ...n, [id]: null }));
     setComments(c => (id in c ? c : { ...c, [id]: "" }));
+    setTagsByPlayer(t => (id in t ? t : { ...t, [id]: [] }));
   }
   function selectAll() {
     setSelected(roster.map(p => p.id));
@@ -25055,12 +25984,12 @@ function CollectiveTraining({ roster }) {
         const existing = (await storeGet("training:" + player.name)) || [];
         const individualComment = (comments[id] || "").trim();
         const fullComment = [commentaire, individualComment].filter(Boolean).join(commentaire && individualComment ? "\n\n" : "");
-        const entry = { id: uid(), date, thematique, theme, objectif, duree, commentaire: fullComment, eval: notes[id] ?? null };
+        const entry = { id: uid(), date, thematique, theme, objectif, duree, commentaire: fullComment, eval: notes[id] ?? null, tags: thematique === "Indiv" ? (tagsByPlayer[id] || []) : [] };
         await storeSet("training:" + player.name, [entry, ...existing]);
       }
       setStatus(`Session added to ${selected.length} player${selected.length !== 1 ? "s" : ""} — saved under: ${selected.map(id => { const p = roster.find(pl => pl.id === id); return p ? `"${p.name}"` : "?"; }).join(", ")}.`);
       logActivity("training", `${theme} · ${date} (team, ${selected.length} player${selected.length !== 1 ? "s" : ""})`);
-      setTheme(""); setObjective(""); setCommentaire(""); setComments({});
+      setTheme(""); setObjective(""); setCommentaire(""); setComments({}); setTagsByPlayer({});
     } catch (err) {
       setError("Save failed: " + (err.message || "erreur inconnue"));
     }
@@ -25122,6 +26051,12 @@ function CollectiveTraining({ roster }) {
                   rows={2}
                   style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", resize: "vertical", marginTop: 8, fontSize: 12.5 }}
                 />
+              )}
+              {selected.includes(p.id) && thematique === "Indiv" && (
+                <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${LINE}` }}>
+                  <div style={{ fontSize: 10.5, color: "#5C6470", marginBottom: 6 }}>Focus areas for {p.first}</div>
+                  <FocusAreaTagPicker playerName={p.name} value={tagsByPlayer[p.id] || []} onChange={tags => setTagsByPlayer(t => ({ ...t, [p.id]: tags }))} totalMinutes={duree} />
+                </div>
               )}
             </div>
           ))}
@@ -26497,6 +27432,10 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
               category="offense"
             />
           )}
+          <div style={{ marginTop: 28 }}>
+            <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 10 }}>Scouting Report Stats — our team</div>
+            <OwnTeamScoutingStats team={team} allPlays={allPlays} matchFilter={matchFilter} isCoach={isCoach} />
+          </div>
         </>
       )}
       {subtab === "resources" && (isCoach || v.resources) && <TeamResourcesTab isCoach={isCoach} team={team} />}
