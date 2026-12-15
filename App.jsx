@@ -17080,9 +17080,14 @@ async function loadPlaybookPlays(teamName) {
   // dans l'ordre de stockage, qui n'a aucun rapport avec l'équipe qu'on est en train de consulter.
   const own = books.filter(b => b.club === teamName);
   const others = books.filter(b => b.club !== teamName);
+  // "own" : indique si le dessin appartient au club de l'équipe scoutée elle-même (Staff de cette
+  // équipe, ou playbook de son propre club) — utilisé par resolveScoutingPlayDiagram pour éviter
+  // de faire remonter par erreur le dessin d'un AUTRE club portant le même nom de play (générique,
+  // ex. "Horns"), ce qui faisait sélectionner le mauvais schéma.
   return [
-    ...staff.filter(p => (p.frames || []).length).map(p => ({ id: "staff:" + p.id, label: "Staff · " + p.name, name: p.name, frames: p.frames })),
-    ...[...own, ...others].flatMap(b => (b.plays || []).filter(p => (p.frames || []).length).map(p => ({ id: "book:" + b.id + ":" + p.id, label: b.name + " · " + p.name, name: p.name, frames: p.frames }))),
+    ...staff.filter(p => (p.frames || []).length).map(p => ({ id: "staff:" + p.id, label: "Staff · " + p.name, name: p.name, frames: p.frames, own: true })),
+    ...own.flatMap(b => (b.plays || []).filter(p => (p.frames || []).length).map(p => ({ id: "book:" + b.id + ":" + p.id, label: b.name + " · " + p.name, name: p.name, frames: p.frames, own: true }))),
+    ...others.flatMap(b => (b.plays || []).filter(p => (p.frames || []).length).map(p => ({ id: "book:" + b.id + ":" + p.id, label: b.name + " · " + p.name, name: p.name, frames: p.frames, own: false }))),
   ];
 }
 async function loadScoutingPlayLinks(teamName) { return (await storeGet("scouting_play_links:" + teamName)) || {}; }
@@ -17125,7 +17130,14 @@ function resolveScoutingPlayDiagram(label, allPlays, links, playNames) {
   const altName = playNames && playNames[label];
   const matches = allPlays.filter(p => normTag(p.name) === normTag(label) || (altName && normTag(p.name) === normTag(altName)));
   if (!matches.length) return null;
-  return matches.reduce((best, p) => ((p.frames || []).length > (best.frames || []).length ? p : best));
+  // BUG RÉEL CORRIGÉ (signalé : "il a sélectionné un mauvais [dessin]") : la correspondance
+  // cherchait parmi TOUS les playbooks de TOUS les clubs, donc un play au nom générique (ex.
+  // "Horns") dessiné pour un AUTRE club pouvait être choisi à la place du bon simplement parce
+  // qu'il avait plus d'étapes. On privilégie maintenant les dessins du club de l'équipe scoutée
+  // elle-même (Staff ou son propre Playbook) ; les autres clubs ne servent que de repli.
+  const ownMatches = matches.filter(p => p.own);
+  const pool = ownMatches.length ? ownMatches : matches;
+  return pool.reduce((best, p) => ((p.frames || []).length > (best.frames || []).length ? p : best));
 }
 
 function embedUrl(url) {
@@ -20865,14 +20877,18 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     fc(REP.OR); doc.circle(cx, cy, r, "F");
     text(String(name || "").split(/\s+/).map(w => w[0]).join("").slice(0, 2).toUpperCase(), cx, cy + r * 0.32, { size: r * 0.9, bold: true, color: REP.WHITE, align: "center" });
   };
-  const rankPill = (x, y, label, sub, color = REP.OR) => {
-    rect(x, y - 11, 46, 15, color, 3);
-    text(String(label), x + 23, y, { size: 9, bold: true, color: REP.WHITE, align: "center" });
-    if (sub) text(sub, x + 52, y, { size: 8.5, bold: true });
-  };
   // Largeur réelle d'un texte (évite les chevauchements — un décalage fixe se révèle trop court
   // dès que le texte avant est un peu plus long que prévu, ex. "KEY PLAYERS" + sous-titre collés).
   const textW = (s, size = 8, bold = false) => { doc.setFont("helvetica", bold ? "bold" : "normal"); doc.setFontSize(size); return doc.getTextWidth(String(s)); };
+  // BUG RÉEL CORRIGÉ : le cadre coloré de la pastille avait une largeur fixe (46pt) qui ne
+  // suffisait pas pour un libellé un peu long (ex. "Match-up Zone") — il débordait du cadre.
+  // Le cadre s'adapte maintenant à la largeur réelle du texte à afficher.
+  const rankPill = (x, y, label, sub, color = REP.OR, subMaxW = 150) => {
+    const pillW = Math.max(30, textW(String(label), 9, true) + 14);
+    rect(x, y - 11, pillW, 15, color, 3);
+    text(String(label), x + pillW / 2, y, { size: 9, bold: true, color: REP.WHITE, align: "center" });
+    if (sub) text(sub, x + pillW + 6, y, { size: 8.5, bold: true, maxW: subMaxW });
+  };
   // Bandeau de titre de section façon maquette (fond marine, texte blanc) — remplace le simple
   // texte orange, trop pauvre visuellement comparé à la maquette validée par le coach.
   const NAVY = [34, 48, 77];
@@ -21013,8 +21029,8 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
   // petit texte sous l'autre.
-  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, `${roundUp5(secondDefType.freq)}% of possessions`, REP.GREY); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
-  if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, `${roundUp5(thirdDefType.freq)}% of possessions`, REP.GREY);
+  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, `${roundUp5(secondDefType.freq)}% of possessions`, REP.GREY, colW - 110); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
+  if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, `${roundUp5(thirdDefType.freq)}% of possessions`, REP.GREY, colW - 110);
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
@@ -21073,8 +21089,8 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // -- ligne 4 : (vide côté offensif, pour l'alignement) / défense Post Up majoritaire --
   cardBox(defX, y, colW, 30);
   text("Most common post-up defense", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
-  if (postupDef) rankPill(defX + 8, y + 24, postupDef.label, `${roundUp5(postupDef.freq)}% of post-ups`, REP.RED); else text(postDefLabels.length ? "Not enough data." : "No \"Post Defense\" category tag set yet (Settings).", defX + 8, y + 24, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
-  y += 30 + 10;
+  if (postupDef) rankPill(defX + 8, y + 24, postupDef.label, `${roundUp5(postupDef.freq)}% of post-ups`, REP.RED, colW - 110); else text(postDefLabels.length ? "Not enough data." : "No \"Post Defense\" category tag set yet (Settings).", defX + 8, y + 24, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
+  y += 30 + 6;
 
   // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
   y = sectionBand(M, y, W - 2 * M, "Key players", "top 3 scorers") + 8;
@@ -21102,16 +21118,15 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
     else text("No playtype data tagged yet.", cx, y + pcardH - 9, { size: 6.5, color: REP.MUTE, align: "center" });
   });
-  y += pcardH + 10;
+  y += pcardH + 4;
 
-  // Demandé : on ne voit pas assez que c'est la fiche de Lorient (le filigrane est discret par
-  // nature) — un logo net, assez grand et centré, sous les fiches joueurs, dans l'espace restant
-  // avant le pied de page.
+  // Demandé : le logo en queue de page doit être NETTEMENT plus gros (70pt jugé trop discret) —
+  // agrandi autant que l'espace restant avant le pied de page le permet.
   if (teamLogoClean) {
     try {
       const fmt2 = /^data:image\/jpe?g/i.test(teamLogoClean) ? "JPEG" : /^data:image\/webp/i.test(teamLogoClean) ? "WEBP" : "PNG";
-      const gapTop = y, gapBottom = H - 34;
-      const logoD = Math.max(30, Math.min(70, gapBottom - gapTop - 6));
+      const gapTop = y, gapBottom = H - 30;
+      const logoD = Math.max(40, Math.min(95, gapBottom - gapTop - 3));
       let iw3 = logoD, ih3 = logoD;
       try { const p = doc.getImageProperties(teamLogoClean); const ratio = p.height / p.width; if (ratio > 1) iw3 = logoD / ratio; else ih3 = logoD * ratio; } catch { /* proportions indisponibles */ }
       doc.addImage(teamLogoClean, fmt2, W / 2 - iw3 / 2, gapTop + (gapBottom - gapTop - ih3) / 2, iw3, ih3);
