@@ -19212,7 +19212,9 @@ function ScoutingStatsPanel({ teamName, teams, showAvg = false }) {
 // ---------------------------------------------------------------------------
 // MUTE assombri (demandé : "il faut que TOUS LES ÉLÉMENTS soient lus, plus marqués" à
 // l'impression papier — le gris clair d'origine imprimait trop pâle sur une imprimante imparfaite).
-const REP = { OR: [232, 115, 26], GREY: [91, 107, 133], GRN: [31, 157, 107], RED: [217, 69, 59], INK: [27, 36, 51], MUTE: [95, 104, 122], BG: [243, 244, 248], LGRN: [221, 242, 232], LRED: [251, 225, 222], LOR: [251, 227, 207], WHITE: [255, 255, 255], BLUE: [41, 98, 173] };
+// Demandé : des blocs de couleur distincts pour chaque section (Screen Coverages, Most Used/
+// Efficient Spacings…), sans jamais répéter une même couleur sur la fiche.
+const REP = { OR: [232, 115, 26], GREY: [91, 107, 133], GRN: [31, 157, 107], RED: [217, 69, 59], INK: [27, 36, 51], MUTE: [95, 104, 122], BG: [243, 244, 248], LGRN: [221, 242, 232], LRED: [251, 225, 222], LOR: [251, 227, 207], WHITE: [255, 255, 255], BLUE: [41, 98, 173], VIOLET: [142, 68, 173], TEAL: [13, 148, 136], AMBER: [180, 120, 10], INDIGO: [79, 70, 229], LIND: [227, 224, 253] };
 const REP_GROUPS = [
   ["PLAYMAKING", ["pts", "pd", "padbp", "pctpad", "poss", "ortg"]],
   ["SHOOTING", ["pct2", "t2", "pct3", "t3", "pctlf", "efg", "ts", "pct3tst", "pct3poss", "ftafga"]],
@@ -19533,28 +19535,6 @@ function lsAggregate(results) {
   return { tempo: bins, impact, lineups: lineupList, games: N, rot: rotList, fatigue: fatList, last: lastGame, shotZones };
 }
 // SVG (dessin d'un play du Playbook) -> PNG pour l'insérer dans le PDF.
-// Demandé (encore) : fond noir derrière les photos joueurs malgré un rectangle blanc dessous — en
-// fait jsPDF ne compose pas toujours correctement la transparence des PNG et peint directement les
-// pixels bruts (souvent noirs) des zones détourées, par-dessus n'importe quel fond. La seule
-// parade fiable est d'aplatir nous-mêmes la photo sur un fond blanc AVANT de la donner à jsPDF
-// (via un canvas), pour qu'il ne reçoive plus qu'une image 100% opaque, sans aucune transparence.
-function repFlattenPhotoOnWhite(src, size = 240) {
-  return new Promise(resolve => {
-    if (!src) { resolve(null); return; }
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const c = document.createElement("canvas"); c.width = size; c.height = size;
-        const x = c.getContext("2d");
-        x.fillStyle = "#ffffff"; x.fillRect(0, 0, size, size);
-        x.drawImage(img, 0, 0, size, size);
-        resolve(c.toDataURL("image/jpeg", 0.92));
-      } catch { resolve(null); }
-    };
-    img.onerror = () => resolve(null);
-    img.src = src;
-  });
-}
 function repSvgToPng(inner, vb, w = 360) {
   return new Promise(resolve => {
     const [, , vw, vh] = vb.split(" ").map(Number);
@@ -21287,29 +21267,41 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (frames.length > 1) text(`${frames.length} diagrams`, offX + 80, y + 58, { size: 6.5, color: REP.MUTE });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  // Demandé : un bloc de couleur (violet, pas encore utilisé ailleurs) pour faire ressortir la
+  // valeur clé (ppp) de chacune des 3 lignes.
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
     const ry = y + 25 + i * 10.5;
     text(r.name, defX + 8, ry, { size: 7.3, maxW: colW - 90 });
     text(`${roundUp5(r.freq)}%`, defX + colW - 50, ry, { size: 7, color: REP.MUTE, align: "right" });
-    text(r.pppp.toFixed(2) + " ppp", defX + colW - 8, ry, { size: 7, bold: true, align: "right" });
+    const chipLbl = r.pppp.toFixed(2) + " ppp", chipW = Math.max(26, textW(chipLbl, 6.5, true) + 8);
+    rect(defX + colW - 8 - chipW, ry - 6.5, chipW, 8.5, REP.VIOLET, 2);
+    text(chipLbl, defX + colW - 8 - chipW / 2, ry - 0.3, { size: 6.5, bold: true, color: REP.WHITE, align: "center" });
   }); else text("Not enough data.", defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   y += rowH2 + rowGap;
   // -- ligne 3 : spacings les + utilisés + le + efficace / spacings les + efficaces contre eux --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Most used screen spacings (frequency)", offX + 8, y + 12, { size: 6.8, bold: true, color: REP.MUTE });
+  // Demandé : un bloc de couleur (ambre, pas encore utilisé ailleurs) sur le % de fréquence.
   topSpacings.forEach((s, i) => {
     const ry = y + 21 + i * 9; // resserré (3 lignes tenaient à peine avant le bandeau "Most efficient" ci-dessous, qui le chevauchait)
     text(s.name, offX + 8, ry, { size: 6.8, maxW: colW - 60 });
-    text(`${roundUp5(s.freq)}%`, offX + colW - 8, ry, { size: 6.8, bold: true, align: "right" });
+    const chipLbl = `${roundUp5(s.freq)}%`, chipW = Math.max(22, textW(chipLbl, 6.3, true) + 7);
+    rect(offX + colW - 8 - chipW, ry - 6, chipW, 7.5, REP.AMBER, 2);
+    text(chipLbl, offX + colW - 8 - chipW / 2, ry - 0.5, { size: 6.3, bold: true, color: REP.WHITE, align: "center" });
   });
-  if (spacingEff) { rect(offX + 6, y + rowH - 14, colW - 12, 11, REP.LGRN, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN, align: "right" }); }
+  // Demandé : couleur distincte (indigo) pour ce bandeau — le vert était déjà pris par Strengths.
+  if (spacingEff) { rect(offX + 6, y + rowH - 14, colW - 12, 11, REP.LIND, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.INDIGO }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.INDIGO, align: "right" }); }
   text("Most efficient spacings against them", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   text("(high volume · 3 games scouted)", defX + 8, y + 20, { size: 6, color: REP.MUTE });
+  // Demandé : couleur distincte (sarcelle/teal) pour les 2 lignes, au lieu du vert déjà utilisé
+  // ailleurs (Strengths, Most efficient).
   if (spacingAgainst.length) spacingAgainst.forEach((s, i) => {
     const ry = y + 32 + i * 11;
     text(s.label, defX + 8, ry, { size: 7.3, maxW: colW - 90 });
     text(`${s.count} poss.`, defX + colW - 50, ry, { size: 6.8, color: REP.MUTE, align: "right" });
-    text(s.pppp.toFixed(2), defX + colW - 8, ry, { size: 7.3, bold: true, color: REP.GRN, align: "right" });
+    const chipLbl = s.pppp.toFixed(2), chipW = Math.max(22, textW(chipLbl, 7, true) + 8);
+    rect(defX + colW - 8 - chipW, ry - 6.5, chipW, 8.5, REP.TEAL, 2);
+    text(chipLbl, defX + colW - 8 - chipW / 2, ry - 0.3, { size: 7, bold: true, color: REP.WHITE, align: "center" });
   }); else text("Not enough volume yet.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
   y += rowH + rowGap;
   // -- ligne 4 : (vide côté offensif, pour l'alignement) / défense Post Up majoritaire --
@@ -21327,17 +21319,15 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // passe nettement plus radicale : carte beaucoup plus haute, photo quasi doublée, tous les
   // textes de la carte agrandis d'un cran de plus.
   const pcardW = (W - 2 * M - 16) / 3, pcardH = 235, photoD = 56;
-  // Demandé (toujours un fond noir malgré le rectangle blanc) : la photo est maintenant aplatie
-  // sur fond blanc via un canvas AVANT d'être donnée à jsPDF (voir repFlattenPhotoOnWhite) —
-  // jsPDF reçoit une image déjà 100% opaque, donc plus aucune zone transparente ne peut ressortir
-  // en noir, quel que soit son rendu interne du PNG.
-  const top3FlatPhotos = await Promise.all(top3.map(p => (p.card && p.card.photo) ? repFlattenPhotoOnWhite(p.card.photo, photoD * 4) : Promise.resolve(null)));
+  // Demandé : photo FFBB posée SANS fond (ni blanc, ni noir) — maintenant que la photo est
+  // récupérée et stockée en PNG avec sa transparence d'origine intacte (voir Sync roster FFBB),
+  // on la pose directement : le fond de la carte transparaît naturellement derrière.
   top3.forEach((p, i) => {
     const x = M + i * (pcardW + 8);
     cardBox(x, y, pcardW, pcardH);
     const cx = x + pcardW / 2;
-    const flatPhoto = top3FlatPhotos[i];
-    if (flatPhoto) { try { doc.addImage(flatPhoto, "JPEG", cx - photoD / 2, y + 10, photoD, photoD); } catch { logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2); } }
+    const photoSrc = p.card && p.card.photo;
+    if (photoSrc) { try { doc.addImage(photoSrc, /^data:image\/jpe?g/i.test(photoSrc) ? "JPEG" : /^data:image\/webp/i.test(photoSrc) ? "WEBP" : "PNG", cx - photoD / 2, y + 10, photoD, photoD); } catch { logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2); } }
     else logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2);
     const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
     text(p.fp.name, cx, y + 80, { size: 13, bold: true, align: "center", maxW: pcardW - 10 });
@@ -22442,7 +22432,10 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
       for (const fp of data.players || []) {
         let photo = null;
         if (fp.photo) {
-          try { photo = await fileToResizedDataURL(await (await fetch(fp.photo)).blob(), 300, 0.85); } catch { photo = null; }
+          // Demandé : garder la photo FFBB telle quelle, SANS fond — en JPEG (format par défaut),
+          // la transparence d'origine se voyait remplacée par du noir (pas de canal alpha en
+          // JPEG). En PNG, la transparence est conservée intacte jusque dans le PDF.
+          try { photo = await fileToResizedDataURL(await (await fetch(fp.photo)).blob(), 300, 0.9, "image/png"); } catch { photo = null; }
         }
         const existing = report.players.find(p => ffbbSamePerson(p, fp));
         if (existing) {
@@ -22478,6 +22471,27 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
     } catch (err) { setRosterMsg(err.message || "FFBB sync failed."); }
     setRosterBusy(false);
   }
+  // Demandé ("je n'aimerais plus avoir à appuyer sur Sync roster, que le bouton n'existe plus,
+  // qu'il soit rechargé naturellement tous les x temps") : le bouton manuel disparaît, remplacé
+  // par un rafraîchissement automatique — au chargement de l'équipe si la dernière synchro date de
+  // plus de 24h (date mémorisée par équipe), puis revérifié toutes les heures tant que l'onglet
+  // reste ouvert (pour une session longue, sans jamais re-synchroniser plus souvent que 24h).
+  const FFBB_ROSTER_AUTO_SYNC_MS = 24 * 60 * 60 * 1000;
+  useEffect(() => {
+    if (!selectedTeam) return;
+    let cancelled = false;
+    const key = "ffbb_roster_last_sync:" + selectedTeam;
+    const checkAndSync = async () => {
+      const last = await storeGet(key);
+      if (cancelled) return;
+      if (last && Date.now() - last < FFBB_ROSTER_AUTO_SYNC_MS) return;
+      await syncFfbbRoster();
+      if (!cancelled) await storeSet(key, Date.now());
+    };
+    checkAndSync();
+    const id = setInterval(checkAndSync, 60 * 60 * 1000); // revérifie toutes les heures
+    return () => { cancelled = true; clearInterval(id); };
+  }, [selectedTeam]);
 
   async function handleLogoUpload(e) {
     const file = e.target.files[0];
@@ -22566,10 +22580,11 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
                         <TrendingUp size={14} /> Sort by position
                       </button>
                     )}
-                    <button onClick={syncFfbbRoster} disabled={rosterBusy} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 8, color: AMBER, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", opacity: rosterBusy ? 0.6 : 1 }}>
-                      <RefreshCw size={14} /> Sync roster (FFBB)
-                    </button>
-                    {rosterMsg && <span style={{ fontSize: 12, color: "#8B93A1" }}>{rosterMsg}</span>}
+                    {/* Demandé : plus de bouton "Sync roster" — la synchro FFBB (stats + photos)
+                        se fait maintenant toute seule (au chargement, puis 1x/24h). On garde
+                        juste un petit texte discret pendant qu'elle tourne, pour ne pas laisser le
+                        coach dans le flou s'il regarde l'écran à ce moment-là. */}
+                    {rosterBusy && <span style={{ fontSize: 12, color: "#8B93A1", display: "flex", alignItems: "center", gap: 6 }}><RefreshCw size={12} /> Syncing roster (FFBB)…</span>}
                   </div>
                 ) : <div />}
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
