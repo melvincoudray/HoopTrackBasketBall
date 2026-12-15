@@ -514,6 +514,13 @@ function fileToResizedDataURL(file, maxDim = 320, quality = 0.82, format = "imag
         const canvas = document.createElement("canvas");
         canvas.width = width; canvas.height = height;
         const ctx = canvas.getContext("2d");
+        // BUG RÉEL CORRIGÉ (signalé : "fond noir sur les photos joueurs" malgré des photos FFBB au
+        // fond transparent) : un canvas vierge est transparent — (0,0,0,0). Le JPEG n'ayant pas de
+        // canal alpha, l'export le remplaçait par du NOIR pur (0,0,0) sous toute zone transparente de
+        // la photo source. Le bug était donc ICI, à l'IMPORT (Sync roster FFBB), pas dans le PDF :
+        // chaque photo était déjà "cuite" avec du noir avant même d'être stockée. Un fond blanc posé
+        // avant de dessiner la photo règle le problème à la source, pour toutes les photos à venir.
+        if (format === "image/jpeg") { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, width, height); }
         ctx.drawImage(img, 0, 0, width, height);
         resolve(canvas.toDataURL(format, quality));
       };
@@ -19132,7 +19139,7 @@ function ScoutingStatsPanel({ teamName, teams, showAvg = false }) {
 // ---------------------------------------------------------------------------
 // MUTE assombri (demandé : "il faut que TOUS LES ÉLÉMENTS soient lus, plus marqués" à
 // l'impression papier — le gris clair d'origine imprimait trop pâle sur une imprimante imparfaite).
-const REP = { OR: [232, 115, 26], GREY: [91, 107, 133], GRN: [31, 157, 107], RED: [217, 69, 59], INK: [27, 36, 51], MUTE: [95, 104, 122], BG: [243, 244, 248], LGRN: [221, 242, 232], LRED: [251, 225, 222], LOR: [251, 227, 207], WHITE: [255, 255, 255] };
+const REP = { OR: [232, 115, 26], GREY: [91, 107, 133], GRN: [31, 157, 107], RED: [217, 69, 59], INK: [27, 36, 51], MUTE: [95, 104, 122], BG: [243, 244, 248], LGRN: [221, 242, 232], LRED: [251, 225, 222], LOR: [251, 227, 207], WHITE: [255, 255, 255], BLUE: [41, 98, 173] };
 const REP_GROUPS = [
   ["PLAYMAKING", ["pts", "pd", "padbp", "pctpad", "poss", "ortg"]],
   ["SHOOTING", ["pct2", "t2", "pct3", "t3", "pctlf", "efg", "ts", "pct3tst", "pct3poss", "ftafga"]],
@@ -19490,7 +19497,14 @@ function repSvgToPng(inner, vb, w = 360) {
       try { resolve({ png: c.toDataURL("image/png"), ratio: vh / vw }); } catch { resolve(null); }
     };
     img.onerror = () => resolve(null);
-    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    // BUG RÉEL CORRIGÉ (signalé : un schéma bien résolu, avec une viewBox tout à fait valide,
+    // n'apparaissait jamais sur la fiche — "No diagram linked") : certains navigateurs refusent de
+    // décoder une image SVG encodée en "data:...;charset=utf-8,<percent-encodé>" (échec SILENCIEUX,
+    // juste un onerror, sans aucun message) alors que le même SVG encodé en base64 passe sans
+    // problème. On encode donc en base64 (en gérant l'UTF-8, pour les accents des noms de plays).
+    try {
+      img.src = "data:image/svg+xml;base64," + btoa(unescape(encodeURIComponent(svg)));
+    } catch { resolve(null); }
   });
 }
 
@@ -21024,7 +21038,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   [ctx1, ctx2, ctx3].forEach(x => cardBox(x, ctxY, ctxW, ctxH));
   // -- forme --
   text("RECENT FORM — LAST 5", ctx1 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
-  const last5 = (D.recentGames || []).slice(-5);
+  // Demandé : lecture gauche à droite → le match le plus RÉCENT doit être à gauche (inversé : la
+  // liste ci-dessous est chronologique ascendante, le plus récent étant le dernier élément).
+  const last5 = (D.recentGames || []).slice(-5).reverse();
   if (!last5.length) text("No recent games synced.", ctx1 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
   else {
     const cw = (ctxW - 16) / last5.length;
@@ -21125,8 +21141,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
   // petit texte sous l'autre.
   // Demandé : plus de pourcentage de possessions sur ces pastilles, juste le type de défense.
-  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, null, REP.GREY, colW - 110); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
-  if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, null, REP.GREY, colW - 110);
+  // Demandé : les pastilles de défense "ressortent un peu" — gris trop proche du fond, passées en bleu.
+  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, null, REP.BLUE, colW - 110); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
+  if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, null, REP.BLUE, colW - 110);
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
   // Demandé : plus de place pour le schéma, en plus gros — cette ligne est agrandie (+24pt) rien
