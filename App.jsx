@@ -20859,7 +20859,8 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // l'écran) — affiche les valeurs réelles utilisées par la résolution, pour localiser l'écart
   // exact entre l'écran et le PDF sans deviner une 4e fois à l'aveugle. À retirer une fois la
   // vraie cause confirmée.
-  const hpDebug = topPlay ? `DEBUG team="${teamName}" tag="${topPlay.label}" call="${hpPlayNames[topPlay.label] || "(none)"}" drawnPlays=${hpAllPlays.length} nameHit=${hpAllPlays.filter(p => normTag(p.name) === normTag(topPlay.label) || (hpPlayNames[topPlay.label] && normTag(p.name) === normTag(hpPlayNames[topPlay.label]))).length} linked=${hpLinks[topPlay.label] ? "yes" : "no"}` : "";
+  let hpRenderErr = "";
+  const hpDebug = topPlay ? `DEBUG team="${teamName}" tag="${topPlay.label}" call="${hpPlayNames[topPlay.label] || "(none)"}" drawnPlays=${hpAllPlays.length} nameHit=${hpAllPlays.filter(p => normTag(p.name) === normTag(topPlay.label) || (hpPlayNames[topPlay.label] && normTag(p.name) === normTag(hpPlayNames[topPlay.label]))).length} linked=${hpLinks[topPlay.label] ? "yes" : "no"} resolved=${topPlayDiagram ? "yes(" + (topPlayDiagram.frames || []).length + "f)" : "no"}` : "";
 
   const spacingLabels = SPACING_LIST(cats);
   const topSpacings = topCategoryBucket(theirOff, spacingLabels, 3);
@@ -21118,20 +21119,20 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
         try {
           const fr = frames[fi];
           const img = await repSvgToPng(drawFrameSvg(fr, DRAW_PAL_PRINT), drawVB(fr), 200);
-          if (!img) continue;
+          if (!img) { hpRenderErr = "repSvgToPng→null"; continue; }
           const cx0 = boxX + (fi % fcols) * cellW, cy0 = boxY + Math.floor(fi / fcols) * cellH;
           const cs = Math.min(cellW, cellH) - cellGap;
           let iw2 = cs, ih2 = cs * img.ratio;
           if (ih2 > cs) { ih2 = cs; iw2 = cs / img.ratio; }
           doc.addImage(img.png, "PNG", cx0 + (cellW - iw2) / 2, cy0 + (cellH - ih2) / 2, iw2, ih2);
           drawnAny = true;
-        } catch { /* diagramme illisible, case suivante */ }
+        } catch (e) { hpRenderErr = String((e && e.message) || e); /* diagramme illisible, case suivante */ }
       }
     }
     if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 5.5, color: REP.MUTE, align: "center", maxW: boxS - 4 }); }
     text(topPlay.label, offX + 56, y + 30, { size: 11, bold: true, maxW: colW - 64 });
     if (frames.length > 1) text(`${frames.length} diagrams`, offX + 56, y + 42, { size: 6.5, color: REP.MUTE });
-    if (!drawnAny && hpDebug) text(hpDebug, offX + 56, y + 48, { size: 4.8, color: REP.RED, maxW: colW - 64 });
+    if (!drawnAny && hpDebug) text(`${hpDebug} renderErr="${hpRenderErr || "none"}"`, offX + 56, y + 48, { size: 4.8, color: REP.RED, maxW: colW - 64 });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
