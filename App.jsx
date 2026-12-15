@@ -19453,10 +19453,35 @@ function lsAggregate(results) {
   return { tempo: bins, impact, lineups: lineupList, games: N, rot: rotList, fatigue: fatList, last: lastGame, shotZones };
 }
 // SVG (dessin d'un play du Playbook) -> PNG pour l'insérer dans le PDF.
+// Demandé (encore) : fond noir derrière les photos joueurs malgré un rectangle blanc dessous — en
+// fait jsPDF ne compose pas toujours correctement la transparence des PNG et peint directement les
+// pixels bruts (souvent noirs) des zones détourées, par-dessus n'importe quel fond. La seule
+// parade fiable est d'aplatir nous-mêmes la photo sur un fond blanc AVANT de la donner à jsPDF
+// (via un canvas), pour qu'il ne reçoive plus qu'une image 100% opaque, sans aucune transparence.
+function repFlattenPhotoOnWhite(src, size = 240) {
+  return new Promise(resolve => {
+    if (!src) { resolve(null); return; }
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const c = document.createElement("canvas"); c.width = size; c.height = size;
+        const x = c.getContext("2d");
+        x.fillStyle = "#ffffff"; x.fillRect(0, 0, size, size);
+        x.drawImage(img, 0, 0, size, size);
+        resolve(c.toDataURL("image/jpeg", 0.92));
+      } catch { resolve(null); }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
 function repSvgToPng(inner, vb, w = 360) {
   return new Promise(resolve => {
     const [, , vw, vh] = vb.split(" ").map(Number);
-    const h = Math.round(w * vh / vw);
+    // Garde-fou : si la viewBox est dégénérée (largeur nulle/négative, ex. un schéma à une seule
+    // étape très minimaliste), le calcul donnait une hauteur 0/NaN/Infinity → image invalide →
+    // échec SILENCIEUX du chargement (onerror) → "No diagram linked" malgré un schéma bien résolu.
+    const h = Math.max(1, Math.round(w * (vh || 1) / (vw || 1)) || 1);
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" width="${w}" height="${h}">${inner}</svg>`;
     const img = new Image();
     img.onload = () => {
@@ -21104,12 +21129,15 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, null, REP.GREY, colW - 110);
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
-  cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
+  // Demandé : plus de place pour le schéma, en plus gros — cette ligne est agrandie (+24pt) rien
+  // que pour elle ; la colonne défense (liste des coverages) a largement la place en dessous.
+  const rowH2 = rowH + 24;
+  cardBox(offX, y, colW, rowH2); cardBox(defX, y, colW, rowH2);
   // BUG RÉEL CORRIGÉ : le titre n'affichait jamais le NOM du play le plus utilisé, seulement ses
   // stats — impossible pour le coach de vérifier à quel play ce bloc (et son schéma) correspond.
   text(topPlay ? `${topPlay.label} — ${roundUp5(topPlay.freq)}%/poss. · ${topPlay.ppp.toFixed(2)} ppp` : "Most used play", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (topPlay) {
-    const boxX = offX + 8, boxY = y + 18, boxS = 40; // carré, jamais déformé (comme ailleurs dans l'app)
+    const boxX = offX + 8, boxY = y + 18, boxS = 64; // carré, jamais déformé (comme ailleurs dans l'app) — agrandi 40→64
     const frames = topPlayDiagram ? topPlayDiagram.frames.slice(0, 4) : [];
     let drawnAny = false;
     if (frames.length) {
@@ -21119,7 +21147,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
         try {
           const fr = frames[fi];
           const img = await repSvgToPng(drawFrameSvg(fr, DRAW_PAL_PRINT), drawVB(fr), 200);
-          if (!img) { hpRenderErr = "repSvgToPng→null"; continue; }
+          if (!img) { hpRenderErr = `null vb=${drawVB(fr)} items=${(fr.items || []).length} lines=${(fr.lines || []).length}`; continue; }
           const cx0 = boxX + (fi % fcols) * cellW, cy0 = boxY + Math.floor(fi / fcols) * cellH;
           const cs = Math.min(cellW, cellH) - cellGap;
           let iw2 = cs, ih2 = cs * img.ratio;
@@ -21129,10 +21157,10 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
         } catch (e) { hpRenderErr = String((e && e.message) || e); /* diagramme illisible, case suivante */ }
       }
     }
-    if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 5.5, color: REP.MUTE, align: "center", maxW: boxS - 4 }); }
-    text(topPlay.label, offX + 56, y + 30, { size: 11, bold: true, maxW: colW - 64 });
-    if (frames.length > 1) text(`${frames.length} diagrams`, offX + 56, y + 42, { size: 6.5, color: REP.MUTE });
-    if (!drawnAny && hpDebug) text(`${hpDebug} renderErr="${hpRenderErr || "none"}"`, offX + 56, y + 48, { size: 4.8, color: REP.RED, maxW: colW - 64 });
+    if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 6, color: REP.MUTE, align: "center", maxW: boxS - 6 }); }
+    text(topPlay.label, offX + 80, y + 44, { size: 12, bold: true, maxW: colW - 88 });
+    if (frames.length > 1) text(`${frames.length} diagrams`, offX + 80, y + 58, { size: 6.5, color: REP.MUTE });
+    if (!drawnAny && hpDebug) text(`${hpDebug} renderErr="${hpRenderErr || "none"}"`, offX + 80, y + 70, { size: 4.8, color: REP.RED, maxW: colW - 88 });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
@@ -21141,7 +21169,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     text(`${roundUp5(r.freq)}%`, defX + colW - 50, ry, { size: 7, color: REP.MUTE, align: "right" });
     text(r.pppp.toFixed(2) + " ppp", defX + colW - 8, ry, { size: 7, bold: true, align: "right" });
   }); else text("Not enough data.", defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
-  y += rowH + rowGap;
+  y += rowH2 + rowGap;
   // -- ligne 3 : spacings les + utilisés + le + efficace / spacings les + efficaces contre eux --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Most used screen spacings (frequency)", offX + 8, y + 12, { size: 6.8, bold: true, color: REP.MUTE });
@@ -21175,14 +21203,17 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // passe nettement plus radicale : carte beaucoup plus haute, photo quasi doublée, tous les
   // textes de la carte agrandis d'un cran de plus.
   const pcardW = (W - 2 * M - 16) / 3, pcardH = 235, photoD = 56;
+  // Demandé (toujours un fond noir malgré le rectangle blanc) : la photo est maintenant aplatie
+  // sur fond blanc via un canvas AVANT d'être donnée à jsPDF (voir repFlattenPhotoOnWhite) —
+  // jsPDF reçoit une image déjà 100% opaque, donc plus aucune zone transparente ne peut ressortir
+  // en noir, quel que soit son rendu interne du PNG.
+  const top3FlatPhotos = await Promise.all(top3.map(p => (p.card && p.card.photo) ? repFlattenPhotoOnWhite(p.card.photo, photoD * 4) : Promise.resolve(null)));
   top3.forEach((p, i) => {
     const x = M + i * (pcardW + 8);
     cardBox(x, y, pcardW, pcardH);
     const cx = x + pcardW / 2;
-    // Demandé : fond blanc derrière la photo, pas noir — une photo PNG avec zones transparentes
-    // (coins, fond détouré) se voyait remplie de noir par défaut ; un rectangle blanc dessous
-    // comble la transparence avant de poser l'image.
-    if (p.card && p.card.photo) { try { rect(cx - photoD / 2, y + 10, photoD, photoD, REP.WHITE); doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - photoD / 2, y + 10, photoD, photoD); } catch { logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2); } }
+    const flatPhoto = top3FlatPhotos[i];
+    if (flatPhoto) { try { doc.addImage(flatPhoto, "JPEG", cx - photoD / 2, y + 10, photoD, photoD); } catch { logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2); } }
     else logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2);
     const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
     text(p.fp.name, cx, y + 80, { size: 13, bold: true, align: "center", maxW: pcardW - 10 });
