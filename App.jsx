@@ -18978,7 +18978,9 @@ function ScoutingStatsPanel({ teamName, teams, showAvg = false }) {
   const [poules, setPoules] = useState(null);
   useEffect(() => { let alive = true; loadFfbbPoules().then(p => alive && setPoules(p)).catch(() => {}); return () => { alive = false; }; }, []);
   const pouleInfo = teamName ? pouleFor(poules, teamName) : null;
-  const pouleTeams = pouleInfo ? Object.fromEntries(Object.entries(teams).filter(([n]) => pouleInfo.names.has(normTag(n)))) : null;
+  // Même correctif que pouleRankOf (repGatherReportData) : garder teamName dans le pool même si son
+  // nom exact ne matche pas une ligne du classement FFBB, sinon le badge "poule #x/y" reste vide.
+  const pouleTeams = pouleInfo ? Object.fromEntries(Object.entries(teams).filter(([n]) => pouleInfo.names.has(normTag(n)) || normTag(n) === normTag(teamName))) : null;
   if (!t) return <EmptyState text="Select a team." />;
   const total = Object.values(teams).length;
   const strongMax = 5, weakMin = Math.max(strongMax + 1, Math.min(20, total - 5));
@@ -19637,7 +19639,13 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
   // Rang "de poule" : le même calcul que rankOf/repLeagueRank, mais restreint aux équipes/joueurs
   // réellement dans la poule de l'adversaire (d'après le classement FFBB), en plus du rang parmi
   // les seules équipes déjà chargées dans Scouting (rankOf / LEAGUE, inchangés).
-  const pouleRankOf = pouleInfo ? (key, name) => leagueRank(Object.fromEntries(Object.entries(all).filter(([n]) => pouleInfo.names.has(normTag(n)))), key, name) : () => null;
+  // Bug corrigé : quand le nom de l'équipe classée (ex. notre propre équipe, "Aurore Vitré Basket
+  // Ball NM1") ne correspond pas EXACTEMENT au nom officiel FFBB dans la poule ("Vitré"), le filtre
+  // l'excluait du pool restreint à la poule — leagueRank ne la trouvait alors plus du tout, et le
+  // rang de poule restait vide pour toutes les stats. pouleFor() avait pourtant déjà retrouvé sa
+  // poule via une comparaison souple (comme ailleurs dans l'appli) : on garde donc toujours l'équipe
+  // demandée elle-même dans le pool, même si son nom exact ne matche pas une ligne du classement FFBB.
+  const pouleRankOf = pouleInfo ? (key, name) => leagueRank(Object.fromEntries(Object.entries(all).filter(([n]) => pouleInfo.names.has(normTag(n)) || normTag(n) === normTag(name))), key, name) : () => null;
   const LEAGUE_POULE = pouleInfo ? LEAGUE.filter(p => pouleInfo.names.has(normTag(p.team))) : [];
 
   // Plays (fréquence + PPP), pour "Most frequent / most efficient plays".
@@ -20780,16 +20788,42 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     text(String(label), x + 23, y, { size: 9, bold: true, color: REP.WHITE, align: "center" });
     if (sub) text(sub, x + 52, y, { size: 8.5, bold: true });
   };
+  // Largeur réelle d'un texte (évite les chevauchements — un décalage fixe se révèle trop court
+  // dès que le texte avant est un peu plus long que prévu, ex. "KEY PLAYERS" + sous-titre collés).
+  const textW = (s, size = 8, bold = false) => { doc.setFont("helvetica", bold ? "bold" : "normal"); doc.setFontSize(size); return doc.getTextWidth(String(s)); };
+  // Bandeau de titre de section façon maquette (fond marine, texte blanc) — remplace le simple
+  // texte orange, trop pauvre visuellement comparé à la maquette validée par le coach.
+  const NAVY = [34, 48, 77];
+  const sectionBand = (x, yy, w, label, sub) => {
+    rect(x, yy, w, 14, NAVY, 3);
+    text(label.toUpperCase(), x + 7, yy + 10, { size: 8, bold: true, color: REP.WHITE });
+    if (sub) text(sub, x + w - 7, yy + 10, { size: 6.3, color: [201, 209, 224], align: "right" });
+    return yy + 14;
+  };
 
   // ============ 1. En-tête ============
   rect(0, 0, W, H, REP.WHITE);
+  // Filigrane : logo du club adverse en grand, très transparent, centré derrière tout le contenu
+  // (demandé par l'utilisateur) — même technique que les formes décoratives de la page de garde
+  // de exportScoutingReportPdf (opacité via doc.GState).
+  if (teamLogoClean) {
+    try {
+      doc.saveGraphicsState(); doc.setGState(new doc.GState({ opacity: 0.08 }));
+      const fmt = /^data:image\/jpe?g/i.test(teamLogoClean) ? "JPEG" : /^data:image\/webp/i.test(teamLogoClean) ? "WEBP" : "PNG";
+      const size0 = 360;
+      let iw = size0, ih = size0;
+      try { const p = doc.getImageProperties(teamLogoClean); const ratio = p.height / p.width; if (ratio > 1) iw = size0 / ratio; else ih = size0 * ratio; } catch { /* proportions indisponibles */ }
+      doc.addImage(teamLogoClean, fmt, W / 2 - iw / 2, H / 2 - ih / 2, iw, ih);
+      doc.restoreGraphicsState();
+    } catch { /* filigrane facultatif — pas grave s'il échoue */ }
+  }
   logo(ourLogoClean, ourName, M + 16, M + 20, 16);
   text("VS", M + 42, M + 24, { size: 8, bold: true, color: REP.MUTE, align: "center" });
   logo(teamLogoClean, teamName, M + 70, M + 20, 20);
   text("SCOUTING HANDOUT — PLAYER COPY", M + 100, M + 10, { size: 7.5, bold: true, color: REP.OR });
   text(teamName, M + 100, M + 26, { size: 16, bold: true });
   if (D.pouleName) text(`NM1 · ${D.pouleName.toUpperCase()}`, W - M, M + 10, { size: 8, color: REP.MUTE, align: "right" });
-  rect(M, M + 46, W - 2 * M, 2, REP.INK);
+  rect(M, M + 46, W - 2 * M, 3, NAVY);
 
   // ============ 2. Contexte : forme, classement, match aller ============
   const ctxY = M + 58, ctxH = 72;
@@ -20843,9 +20877,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
 
   // ============ 3. Stats d'équipe : Possessions/ORTG/DRTG + forces/faiblesses ============
   let y = ctxY + ctxH + 10;
-  text("TEAM STATS", M, y, { size: 8.5, bold: true, color: REP.OR });
-  text(`vs ${ourName}`, M + 70, y, { size: 7.5, color: REP.MUTE });
-  y += 10;
+  y = sectionBand(M, y, W - 2 * M, "Team stats", `vs ${ourName}`) + 8;
   const tileW = (W - 2 * M - 16) / 3;
   [["Possessions", D.t.stats.poss, ourStats && ourStats.poss], ["ORTG", D.t.stats.ortg, ourStats && ourStats.ortg], ["DRTG", D.t.stats.drtg, ourStats && ourStats.drtg]].forEach(([label, v, us], i) => {
     const x = M + i * (tileW + 8);
@@ -20875,9 +20907,8 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // ============ 4. Playstyle offensif / défensif — alignés ligne par ligne ============
   const colGap = 10, colW = (W - 2 * M - colGap) / 2;
   const offX = M, defX = M + colW + colGap;
-  text("OFFENSIVE PLAYSTYLE", offX, y, { size: 8.5, bold: true, color: REP.OR });
-  text("DEFENSIVE PLAYSTYLE", defX, y, { size: 8.5, bold: true, color: REP.OR });
-  y += 10;
+  sectionBand(offX, y, colW, "Offensive playstyle"); sectionBand(defX, y, colW, "Defensive playstyle");
+  y += 14 + 6;
   const rowH = 58, rowGap = 6;
   // -- ligne 1 : fast break / 2e défense --
   frame(offX, y, colW, rowH, REP.BG); frame(defX, y, colW, rowH, REP.BG);
@@ -20933,9 +20964,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   y += 30 + 10;
 
   // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
-  text("KEY PLAYERS", M, y, { size: 8.5, bold: true, color: REP.OR });
-  text("top 3 scorers", M + 58, y, { size: 7.5, color: REP.MUTE });
-  y += 10;
+  y = sectionBand(M, y, W - 2 * M, "Key players", "top 3 scorers") + 8;
   const pcardW = (W - 2 * M - 16) / 3, pcardH = 150;
   top3.forEach((p, i) => {
     const x = M + i * (pcardW + 8);
@@ -20959,12 +20988,19 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
       fc(zoneColor(zoneName, is3)); doc.circle(zx, zy, 9, "F");
       if (st2 && st2.attempted > 0) text(st2.pct.toFixed(0) + "%", zx, zy + 2.5, { size: 6.2, bold: true, color: REP.WHITE, align: "center" });
     };
-    drawZone("Paint", cx, y + 118, false);
-    drawZone("Corner 3", x + 16, y + 100, true);
-    drawZone("Front 3", cx, y + 92, true);
-    drawZone("Midrange", x + pcardW - 16, y + 100, false);
+    const hasShotData = Object.values(zs).some(z => z.attempted > 0);
+    if (hasShotData) {
+      drawZone("Paint", cx, y + 118, false);
+      drawZone("Corner 3", x + 16, y + 100, true);
+      drawZone("Front 3", cx, y + 92, true);
+      drawZone("Midrange", x + pcardW - 16, y + 100, false);
+    } else {
+      text("No shot chart data tagged for", cx, y + 100, { size: 6.5, color: REP.MUTE, align: "center" });
+      text("this player yet (Scouting Observation).", cx, y + 109, { size: 6.5, color: REP.MUTE, align: "center" });
+    }
     const ptW = (pcardW - 16) / 2;
-    p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${t.freq.toFixed(0)}%`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
+    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${t.freq.toFixed(0)}%`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
+    else text("No playtype data tagged yet.", cx, y + pcardH - 9, { size: 6.5, color: REP.MUTE, align: "center" });
   });
   y += pcardH + 10;
 
@@ -21840,7 +21876,7 @@ function ScoutingReportOnScreen({ teamName, teams, ourStats, ourName = "Our team
 // matchs que le reste de l'onglet. NOTE : la moyenne "championnat" n'est donc en réalité qu'une
 // moyenne parmi les équipes déjà scoutées (pas littéralement toutes les équipes de la poule) —
 // seule donnée disponible dans l'app pour les Playtypes/écrans/spacing, qui ne sont pas publiés par la FFBB.
-function OwnTeamScoutingStats({ team, allPlays, matchFilter, isCoach }) {
+function OwnTeamScoutingStats({ team, roster, allPlays, matchFilter, isCoach }) {
   const teamName = team?.name || "";
   const scouting = useScoutingTeams();
   const advanced = useTeamAdvancedStats(matchFilter);
@@ -21867,6 +21903,13 @@ function OwnTeamScoutingStats({ team, allPlays, matchFilter, isCoach }) {
 
   const own = repOwnTeamPlaytypeData(allPlays, D);
   const lg = D.LS && D.LS.last;
+  // Stats FFBB "liées aux noms de mes joueurs" : on affiche le nom tel que saisi dans le roster
+  // HoopTrack (plus lisible, cohérent avec le reste de l'appli) plutôt que la graphie brute FFBB,
+  // dès qu'on retrouve le joueur (repNameMatch gère déjà "Théo Lefebvre" / "LEFEBVRE T.", etc.).
+  const FFLinked = (D.FF || []).map(item => {
+    const match = (roster || []).find(p => repNameMatch(p.name, item.fp.name));
+    return match ? { ...item, fp: { ...item.fp, name: match.name } } : item;
+  });
   return (
     <div>
       <RsCard title="Match context" sub="Standing and form computed from the FFBB box scores synchronised in HoopTrack"><RsStandings st={D.st} teamName={teamName} ourName={teamName} pouleName={D.pouleName} recentGames={D.recentGames} /></RsCard>
@@ -21909,10 +21952,10 @@ function OwnTeamScoutingStats({ team, allPlays, matchFilter, isCoach }) {
             </>
           : <RsEmpty text="No coded shot tagged Open/Ouvert for this team (Team Play) for the selected matches yet." />}
       </RsCard>
-      <RsCard title="Individual stats and points created" sub="FFBB season averages">
-        <RsIndividualStats FF={D.FF} />
+      <RsCard title="Individual stats and points created" sub="FFBB season averages, linked to your roster names">
+        <RsIndividualStats FF={FFLinked} />
         <div style={{ height: 14 }} />
-        <RsPointsCreated FF={D.FF} LS={D.LS} repNameMatch={repNameMatch} />
+        <RsPointsCreated FF={FFLinked} LS={D.LS} repNameMatch={repNameMatch} />
       </RsCard>
       <RsCard title="Player cards — scoring" sub="FFBB season averages · #rank among NM1 players (green = top 10%)">
         <RsPlayerCards FF={D.FF} LEAGUE={D.LEAGUE} LEAGUE_POULE={D.LEAGUE_POULE} pouleName={D.pouleName} PT={D.PT} ptList={D.ptList} teamName={teamName} repLeagueRank={repLeagueRank} normTag={normTag} LS={D.LS} />
@@ -27434,7 +27477,7 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
           )}
           <div style={{ marginTop: 28 }}>
             <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 10 }}>Scouting Report Stats — our team</div>
-            <OwnTeamScoutingStats team={team} allPlays={allPlays} matchFilter={matchFilter} isCoach={isCoach} />
+            <OwnTeamScoutingStats team={team} roster={roster} allPlays={allPlays} matchFilter={matchFilter} isCoach={isCoach} />
           </div>
         </>
       )}
