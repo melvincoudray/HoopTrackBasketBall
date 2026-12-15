@@ -530,6 +530,55 @@ function fileToResizedDataURL(file, maxDim = 320, quality = 0.82, format = "imag
   });
 }
 
+// Demandé à plusieurs reprises ("les photos sont toujours sur fond noir") : ce n'est en fait PAS
+// un bug d'encodage — vérifié : la photo des joueurs est récupérée côté serveur depuis proballers.com
+// (pas directement la FFBB) et renvoyée telle quelle, SANS aucune transparence. Le fond sombre fait
+// réellement partie de la photo d'origine (fond de studio). Pour l'enlever quand même, on détecte
+// le fond s'il est suffisamment UNIFORME (en comparant plusieurs points du pourtour de l'image) et
+// on rend transparents les pixels proches de cette couleur (avec un dégradé doux sur les bords pour
+// éviter un contour dur) — une vraie détourure automatique, pas juste un changement de format.
+// Si le pourtour n'est pas uniforme (fond varié, pas une photo de studio), on laisse l'image intacte
+// plutôt que de risquer de "trouer" une vraie photo.
+function removeUniformPhotoBackground(dataUrl) {
+  return new Promise(resolve => {
+    if (!dataUrl) { resolve(dataUrl); return; }
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.width, h = img.height;
+        const c = document.createElement("canvas"); c.width = w; c.height = h;
+        const ctx = c.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const id = ctx.getImageData(0, 0, w, h), d = id.data;
+        const at = (x, y) => { const i = (y * w + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+        // Échantillonne le pourtour (quelques pixels à l'intérieur du bord, pour éviter l'antialiasing)
+        const inset = Math.max(1, Math.round(Math.min(w, h) * 0.02)), N = 16, pts = [];
+        for (let k = 0; k < N; k++) {
+          const t = k / N;
+          pts.push(at(Math.round(inset + t * (w - 1 - 2 * inset)), inset));
+          pts.push(at(Math.round(inset + t * (w - 1 - 2 * inset)), h - 1 - inset));
+          pts.push(at(inset, Math.round(inset + t * (h - 1 - 2 * inset))));
+          pts.push(at(w - 1 - inset, Math.round(inset + t * (h - 1 - 2 * inset))));
+        }
+        const avg = pts.reduce((a, p) => [a[0] + p[0] / pts.length, a[1] + p[1] / pts.length, a[2] + p[2] / pts.length], [0, 0, 0]);
+        const dist = p => Math.hypot(p[0] - avg[0], p[1] - avg[1], p[2] - avg[2]);
+        const uniform = pts.every(p => dist(p) < 20);
+        if (!uniform) { resolve(dataUrl); return; } // fond non uniforme : on ne touche à rien
+        const THRESH = 38, SOFT = 28;
+        for (let i = 0; i < d.length; i += 4) {
+          const dd = Math.hypot(d[i] - avg[0], d[i + 1] - avg[1], d[i + 2] - avg[2]);
+          if (dd < THRESH) d[i + 3] = 0;
+          else if (dd < THRESH + SOFT) d[i + 3] = Math.round(d[i + 3] * (dd - THRESH) / SOFT);
+        }
+        ctx.putImageData(id, 0, 0);
+        resolve(c.toDataURL("image/png"));
+      } catch { resolve(dataUrl); }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 // Lit une capture d'écran d'un tableau de stats (photo/screenshot) via la vision de Claude
 // et en extrait les stats de scouting dans le même schéma que le reste de l'appli.
 async function extractScoutingFromImage(file) {
@@ -21265,16 +21314,18 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     text(topPlay.label, offX + 80, y + 44, { size: 12, bold: true, maxW: colW - 88 });
     if (frames.length > 1) text(`${frames.length} diagrams`, offX + 80, y + 58, { size: 6.5, color: REP.MUTE });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
-  text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 13, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : le bloc de couleur (violet) doit être sur le NOM, pas sur le chiffre — comme
   // "Post 1v1" ou "2-3".
+  // Demandé ("encore beaucoup d'espace dans ce bloc") : la ligne agrandie (rowH2) laissait ce
+  // bloc à moitié vide — texte, pastilles et espacement nettement agrandis pour remplir la place.
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
-    const ry = y + 25 + i * 10.5;
-    const chipW = Math.max(26, textW(r.name, 6.6, true) + 10);
-    rect(defX + 8, ry - 6.6, chipW, 9, REP.VIOLET, 2);
-    text(r.name, defX + 8 + chipW / 2, ry - 0.3, { size: 6.6, bold: true, color: REP.WHITE, align: "center" });
-    text(`${roundUp5(r.freq)}%`, defX + colW - 50, ry, { size: 7, color: REP.MUTE, align: "right" });
-    text(r.pppp.toFixed(2) + " ppp", defX + colW - 8, ry, { size: 7, bold: true, align: "right" });
+    const ry = y + 32 + i * 17;
+    const chipW = Math.max(34, textW(r.name, 9, true) + 14);
+    rect(defX + 8, ry - 8.5, chipW, 12, REP.VIOLET, 3);
+    text(r.name, defX + 8 + chipW / 2, ry, { size: 9, bold: true, color: REP.WHITE, align: "center" });
+    text(`${roundUp5(r.freq)}%`, defX + colW - 55, ry + 0.3, { size: 9, color: REP.MUTE, align: "right" });
+    text(r.pppp.toFixed(2) + " ppp", defX + colW - 8, ry + 0.3, { size: 9.5, bold: true, align: "right" });
   }); else text("Not enough data.", defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   y += rowH2 + rowGap;
   // -- ligne 3 : spacings les + utilisés + le + efficace / spacings les + efficaces contre eux --
@@ -22433,7 +22484,14 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
           // Demandé : garder la photo FFBB telle quelle, SANS fond — en JPEG (format par défaut),
           // la transparence d'origine se voyait remplacée par du noir (pas de canal alpha en
           // JPEG). En PNG, la transparence est conservée intacte jusque dans le PDF.
-          try { photo = await fileToResizedDataURL(await (await fetch(fp.photo)).blob(), 300, 0.9, "image/png"); } catch { photo = null; }
+          try {
+            photo = await fileToResizedDataURL(await (await fetch(fp.photo)).blob(), 300, 0.9, "image/png");
+            // Le fond noir n'est pas un bug d'encodage : la photo (récupérée côté serveur depuis
+            // proballers.com) a vraiment un fond de studio sombre, sans transparence. On tente de le
+            // détourer automatiquement (voir removeUniformPhotoBackground) — sans effet si le fond
+            // n'est pas assez uniforme pour être détecté sans risque.
+            photo = await removeUniformPhotoBackground(photo);
+          } catch { photo = null; }
         }
         const existing = report.players.find(p => ffbbSamePerson(p, fp));
         if (existing) {
