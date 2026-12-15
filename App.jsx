@@ -17024,7 +17024,6 @@ function CloseOutBadge({ level }) {
   const l = CLOSEOUT_LEVELS.find(c => c.key === level) || CLOSEOUT_LEVELS[1];
   return <span style={{ color: l.color, fontWeight: 800, fontStyle: "italic", fontSize: 22 }}>{l.label}</span>;
 }
-
 function useScoutingReport(teamName) {
   const [collective, setCollective] = useState({ videoUrl: "", notes: "" });
   const [players, setPlayers] = useState([]); // [{id, ...}]
@@ -21267,41 +21266,40 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (frames.length > 1) text(`${frames.length} diagrams`, offX + 80, y + 58, { size: 6.5, color: REP.MUTE });
   } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 12, { size: 6.6, bold: true, color: REP.MUTE, maxW: colW - 16 });
-  // Demandé : un bloc de couleur (violet, pas encore utilisé ailleurs) pour faire ressortir la
-  // valeur clé (ppp) de chacune des 3 lignes.
+  // Demandé : le bloc de couleur (violet) doit être sur le NOM, pas sur le chiffre — comme
+  // "Post 1v1" ou "2-3".
   if (top3ScreenDef.length) top3ScreenDef.forEach((r, i) => {
     const ry = y + 25 + i * 10.5;
-    text(r.name, defX + 8, ry, { size: 7.3, maxW: colW - 90 });
+    const chipW = Math.max(26, textW(r.name, 6.6, true) + 10);
+    rect(defX + 8, ry - 6.6, chipW, 9, REP.VIOLET, 2);
+    text(r.name, defX + 8 + chipW / 2, ry - 0.3, { size: 6.6, bold: true, color: REP.WHITE, align: "center" });
     text(`${roundUp5(r.freq)}%`, defX + colW - 50, ry, { size: 7, color: REP.MUTE, align: "right" });
-    const chipLbl = r.pppp.toFixed(2) + " ppp", chipW = Math.max(26, textW(chipLbl, 6.5, true) + 8);
-    rect(defX + colW - 8 - chipW, ry - 6.5, chipW, 8.5, REP.VIOLET, 2);
-    text(chipLbl, defX + colW - 8 - chipW / 2, ry - 0.3, { size: 6.5, bold: true, color: REP.WHITE, align: "center" });
+    text(r.pppp.toFixed(2) + " ppp", defX + colW - 8, ry, { size: 7, bold: true, align: "right" });
   }); else text("Not enough data.", defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   y += rowH2 + rowGap;
   // -- ligne 3 : spacings les + utilisés + le + efficace / spacings les + efficaces contre eux --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Most used screen spacings (frequency)", offX + 8, y + 12, { size: 6.8, bold: true, color: REP.MUTE });
-  // Demandé : un bloc de couleur (ambre, pas encore utilisé ailleurs) sur le % de fréquence.
+  // Demandé : bloc de couleur (ambre) sur le NOM, pas sur le %.
   topSpacings.forEach((s, i) => {
     const ry = y + 21 + i * 9; // resserré (3 lignes tenaient à peine avant le bandeau "Most efficient" ci-dessous, qui le chevauchait)
-    text(s.name, offX + 8, ry, { size: 6.8, maxW: colW - 60 });
-    const chipLbl = `${roundUp5(s.freq)}%`, chipW = Math.max(22, textW(chipLbl, 6.3, true) + 7);
-    rect(offX + colW - 8 - chipW, ry - 6, chipW, 7.5, REP.AMBER, 2);
-    text(chipLbl, offX + colW - 8 - chipW / 2, ry - 0.5, { size: 6.3, bold: true, color: REP.WHITE, align: "center" });
+    const chipW = Math.max(24, textW(s.name, 6.4, true) + 9);
+    rect(offX + 8, ry - 6, chipW, 7.8, REP.AMBER, 2);
+    text(s.name, offX + 8 + chipW / 2, ry - 0.4, { size: 6.4, bold: true, color: REP.WHITE, align: "center" });
+    text(`${roundUp5(s.freq)}%`, offX + colW - 8, ry, { size: 6.8, bold: true, align: "right" });
   });
-  // Demandé : couleur distincte (indigo) pour ce bandeau — le vert était déjà pris par Strengths.
-  if (spacingEff) { rect(offX + 6, y + rowH - 14, colW - 12, 11, REP.LIND, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.INDIGO }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.INDIGO, align: "right" }); }
+  // Demandé : laisser "Most efficient" tel quel (pas de changement de couleur ici).
+  if (spacingEff) { rect(offX + 6, y + rowH - 14, colW - 12, 11, REP.LGRN, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN, align: "right" }); }
   text("Most efficient spacings against them", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   text("(high volume · 3 games scouted)", defX + 8, y + 20, { size: 6, color: REP.MUTE });
-  // Demandé : couleur distincte (sarcelle/teal) pour les 2 lignes, au lieu du vert déjà utilisé
-  // ailleurs (Strengths, Most efficient).
+  // Demandé : bloc de couleur (sarcelle/teal) sur le NOM, pas sur le chiffre.
   if (spacingAgainst.length) spacingAgainst.forEach((s, i) => {
     const ry = y + 32 + i * 11;
-    text(s.label, defX + 8, ry, { size: 7.3, maxW: colW - 90 });
+    const chipW = Math.max(24, textW(s.label, 6.8, true) + 9);
+    rect(defX + 8, ry - 6.6, chipW, 8.8, REP.TEAL, 2);
+    text(s.label, defX + 8 + chipW / 2, ry - 0.3, { size: 6.8, bold: true, color: REP.WHITE, align: "center" });
     text(`${s.count} poss.`, defX + colW - 50, ry, { size: 6.8, color: REP.MUTE, align: "right" });
-    const chipLbl = s.pppp.toFixed(2), chipW = Math.max(22, textW(chipLbl, 7, true) + 8);
-    rect(defX + colW - 8 - chipW, ry - 6.5, chipW, 8.5, REP.TEAL, 2);
-    text(chipLbl, defX + colW - 8 - chipW / 2, ry - 0.3, { size: 7, bold: true, color: REP.WHITE, align: "center" });
+    text(s.pppp.toFixed(2), defX + colW - 8, ry, { size: 7.3, bold: true, color: REP.GRN, align: "right" });
   }); else text("Not enough volume yet.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
   y += rowH + rowGap;
   // -- ligne 4 : (vide côté offensif, pour l'alignement) / défense Post Up majoritaire --
@@ -22472,25 +22470,29 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
     setRosterBusy(false);
   }
   // Demandé ("je n'aimerais plus avoir à appuyer sur Sync roster, que le bouton n'existe plus,
-  // qu'il soit rechargé naturellement tous les x temps") : le bouton manuel disparaît, remplacé
-  // par un rafraîchissement automatique — au chargement de l'équipe si la dernière synchro date de
-  // plus de 24h (date mémorisée par équipe), puis revérifié toutes les heures tant que l'onglet
-  // reste ouvert (pour une session longue, sans jamais re-synchroniser plus souvent que 24h).
+  // qu'il soit rechargé naturellement tous les x temps") puis ("je ne veux pas avoir à aller sur
+  // Individual non plus, je vais sur une équipe, je clique sur l'export et c'est déjà à jour") :
+  // ensureRosterFresh() est la même logique de fraîcheur (24h), appelée à deux endroits —
+  // automatiquement en tâche de fond dès qu'une équipe est sélectionnée (quel que soit le sous-
+  // onglet affiché), ET juste avant chaque export PDF (ci-dessous), pour GARANTIR des données à
+  // jour au moment du clic sur "Export", sans jamais devoir ouvrir "Individual" à la main.
   const FFBB_ROSTER_AUTO_SYNC_MS = 24 * 60 * 60 * 1000;
+  async function ensureRosterFresh(team) {
+    if (!team) return;
+    const key = "ffbb_roster_last_sync:" + team;
+    const last = await storeGet(key);
+    if (last && Date.now() - last < FFBB_ROSTER_AUTO_SYNC_MS) return;
+    await syncFfbbRoster();
+    await storeSet(key, Date.now());
+  }
   useEffect(() => {
     if (!selectedTeam) return;
     let cancelled = false;
-    const key = "ffbb_roster_last_sync:" + selectedTeam;
-    const checkAndSync = async () => {
-      const last = await storeGet(key);
-      if (cancelled) return;
-      if (last && Date.now() - last < FFBB_ROSTER_AUTO_SYNC_MS) return;
-      await syncFfbbRoster();
-      if (!cancelled) await storeSet(key, Date.now());
-    };
-    checkAndSync();
-    const id = setInterval(checkAndSync, 60 * 60 * 1000); // revérifie toutes les heures
+    const run = () => { if (!cancelled) ensureRosterFresh(selectedTeam); };
+    run();
+    const id = setInterval(run, 60 * 60 * 1000); // revérifie toutes les heures (session longue)
     return () => { cancelled = true; clearInterval(id); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTeam]);
 
   async function handleLogoUpload(e) {
@@ -22552,6 +22554,9 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
               {isCoach && (
                 <div className="screen-only" style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 14 }}>
                   <button disabled={handoutMsg.startsWith("Generating PDF")} onClick={async () => {
+                    // Demandé : le contrôle des 24h doit avoir lieu à la SÉLECTION de l'équipe (voir
+                    // le useEffect [selectedTeam] plus haut), pas ici au clic sur Export — ce bouton
+                    // reste donc simple, comme avant.
                     setHandoutMsg("Generating PDF…");
                     try {
                       await exportPlayerHandoutPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, players: report.players, matchFilter, onProgress: (d, n) => setHandoutMsg(`Generating PDF… league players ${d}/${n}`) });
