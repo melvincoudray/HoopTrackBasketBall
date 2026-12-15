@@ -2495,7 +2495,12 @@ function PlayContextPanel({ sections, onDrillTag }) {
   );
 }
 
-function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, category, notesScope, playContextCats, onDrillTag }) {
+function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, category, notesScope, playContextCats, onDrillTag, playCall }) {
+  // Demandé par l'utilisateur : le "call" d'un play (ancien panneau "Name this team's plays",
+  // retiré) se définit maintenant ICI, dans la fenêtre de clips DE CE PLAY précis — un clic sur
+  // un autre play ouvre une autre fenêtre avec son propre champ, sans rien mélanger.
+  const [callDraft, setCallDraft] = useState(playCall ? playCall.value : "");
+  const [callSaved, setCallSaved] = useState(false);
   // Voir PlayContextPanel ci-dessus : calculé seulement quand l'appelant fournit playContextCats
   // (uniquement les clics sur un Play, voir OffenseDefenseBreakdown) — jamais ailleurs (clips
   // individuels d'un joueur, Screen Contest…), ces appels ne passant pas cette prop.
@@ -2882,6 +2887,23 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
           {totalClips} clip{totalClips !== 1 ? "s" : ""} found across {readyGroups.length} {pluralizeNoun(noun, readyGroups.length).toLowerCase()} ({scopeNote})
           Insert the videos you have — you don't need all of them: only the ones you add are cut. Videos you add are remembered until you close or reload the site, so you won't have to add them again. Nothing is uploaded, everything is cut directly in your browser, purely for viewing.
         </p>
+
+        {playCall && (
+          <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, padding: 12, marginBottom: 16 }}>
+            <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 8 }}>Call for this play</div>
+            {playCall.isCoach ? (
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input value={callDraft} onChange={e => { setCallDraft(e.target.value); setCallSaved(false); }}
+                  onBlur={() => { if (callDraft !== playCall.value) { playCall.onSave(callDraft); setCallSaved(true); } }}
+                  onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                  placeholder="e.g. Horns Flare" style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", flex: 1 }} />
+                {callSaved && <span style={{ fontSize: 11.5, color: TEAL }}>✓ Saved</span>}
+              </div>
+            ) : (
+              <div style={{ fontSize: 13, color: playCall.value ? PAPER : "#5C6470", fontStyle: playCall.value ? "normal" : "italic" }}>{playCall.value || "No call set."}</div>
+            )}
+          </div>
+        )}
 
         <PlayContextPanel sections={playContext} onDrillTag={onDrillTag} />
 
@@ -6654,13 +6676,18 @@ function tagBreakdown(source) {
 // liée au temps de tir adverse analysé) ; côté Team Play ("My team"), ça n'intéresse pas le coach
 // et ne faisait que créer de la confusion (une valeur "0" mal comprise). Masqué uniquement aux
 // endroits Team Play ci-dessous — inchangé partout en Scouting.
-function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true, categories, enableClipExport = false, clipGrouping, topContent, forPrint = false, enableHandFilter = false, enableDefenseTypeFilter = false, context, showShotTime = true }) {
+function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true, categories, enableClipExport = false, clipGrouping, topContent, forPrint = false, enableHandFilter = false, enableDefenseTypeFilter = false, context, showShotTime = true, playCallsTeamName, isCoach }) {
   // Demandé par l'utilisateur : un seul toggle Attaque/Défense à l'écran plutôt que les deux
   // blocs empilés d'un coup (mêmes graphiques en double, l'un sous l'autre) — pour garder la
   // cohabitation de tous les blocs lisible. En PDF (forPrint), pas de bouton cliquable
   // possible sur papier : les deux côtés restent affichés l'un après l'autre comme avant.
   const [side, setSide] = useState("off");
   const cats = categories || currentTagCategories();
+  // Demandé par l'utilisateur : le "call" d'un play (panneau "Name this team's plays", retiré)
+  // se définit maintenant directement DANS la fenêtre de clips de ce play — passé seulement par
+  // l'onglet Observation (playCallsTeamName), jamais ailleurs où ce composant est réutilisé.
+  const { names: playCallNames, setName: setPlayCallName } = useObservationPlayNames(playCallsTeamName);
+  const playTagsForCalls = useMemo(() => (playCallsTeamName ? PLAYS_LIST(cats) : []), [playCallsTeamName, cats]);
   // Demandé par l'utilisateur : filtre par main qui tire (Droite/Gauche/Les deux), important
   // notamment pour l'analyse individuelle — activé seulement là où ça a du sens (prop dédiée),
   // jamais en PDF (pas de bouton cliquable possible sur papier).
@@ -6971,6 +6998,10 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
         // des cartes "X — screen defense faced"), soit un tableau de plusieurs tags déjà actifs,
         // empilés au fil des clics dans le panneau "Play context" (voir onDrillTag ci-dessous).
         const withinList = Array.isArray(clipModal.within) ? clipModal.within : (clipModal.within ? [clipModal.within] : []);
+        // Le "call" ne se propose que pour un clic NU sur un vrai Play (pas une combinaison de
+        // filtres, pas une autre catégorie type Playtype/PnR) — et seulement depuis l'onglet
+        // Observation (playCallsTeamName fourni par l'appelant).
+        const isPlainPlayClick = !withinList.length && !(clipModal.extraTags && clipModal.extraTags.length) && playTagsForCalls.includes(clipModal.name);
         return (
           <ClipExportModal
             playName={(clipModal.extraTags && clipModal.extraTags.length ? `${clipModal.name} + (${clipModal.extraTags.join(" / ")})` : clipModal.name) + (withinList.length ? ` — ${withinList.join(" / ")}` : "")}
@@ -6979,6 +7010,7 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
             onClose={() => setClipModal(null)}
             grouping={clipGrouping}
             category={clipModal.side === "off" ? "offense" : "defense"}
+            playCall={isPlainPlayClick ? { tag: clipModal.name, value: playCallNames[clipModal.name] || "", isCoach, onSave: v => setPlayCallName(clipModal.name, v) } : undefined}
             // Demandé par l'utilisateur : le contexte (Playtypes/PnR Organisation/Screen
             // defense/Spacing les plus fréquents) doit apparaître dans TOUTES les fenêtres de
             // clips de cet écran, pas seulement en cliquant sur un Play — calculé sur les plays
@@ -19224,6 +19256,9 @@ function lsShotZoneFor(xm, ym) {
 }
 // Repères visuels (pas une tessellation exacte) dans un viewBox 300x220, panier en haut.
 const LS_ZONE_POS = { paint: [150, 75], mid: [235, 116], three: [150, 205] };
+// Demandé par l'utilisateur : seuils de couleur différents par zone (un bon % à 3pts n'est pas un
+// bon % à la Raquette) — vert au-dessus de "g", orange/jaune entre "r" et "g", rouge en dessous de "r".
+const LS_ZONE_COLOR_THRESHOLDS = { paint: { g: 50, r: 30 }, mid: { g: 35, r: 20 }, three: { g: 30, r: 15 } };
 function lsShotChartSvg(zones, line) {
   const l = line || "#C7CCD6";
   let s = `<rect x="0" y="0" width="300" height="260" fill="none" stroke="${l}" stroke-width="1.5"/>`;
@@ -19235,7 +19270,8 @@ function lsShotChartSvg(zones, line) {
     const [x, y] = LS_ZONE_POS[k];
     const z = zones && zones[k];
     const pct = z && z.a >= 2 ? (100 * z.m / z.a) : null;
-    const c = pct === null ? "#9aa3b2" : pct >= 45 ? "#1f9d6b" : pct >= 30 ? "#f2a93b" : "#d9453b";
+    const th = LS_ZONE_COLOR_THRESHOLDS[k] || { g: 45, r: 30 };
+    const c = pct === null ? "#9aa3b2" : pct >= th.g ? "#1f9d6b" : pct >= th.r ? "#f2a93b" : "#d9453b";
     s += `<circle cx="${x}" cy="${y}" r="20" fill="${c}" fill-opacity="0.88"/>`;
     s += `<text x="${x}" y="${y + 4}" text-anchor="middle" font-size="13" font-weight="700" fill="#fff" font-family="Arial,Helvetica,sans-serif">${pct === null ? "–" : Math.round(pct) + "%"}</text>`;
     s += `<text x="${x}" y="${y + 33}" text-anchor="middle" font-size="9" font-weight="600" fill="${l}" font-family="Arial,Helvetica,sans-serif">${LS_ZONE_LABELS[k]}</text>`;
@@ -20954,19 +20990,26 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // -- classement (fenêtre de 5 autour de l'adversaire + notre ligne si hors fenêtre, comme les slides) --
   text(D.pouleName ? `STANDINGS — ${D.pouleName.toUpperCase()}` : "STANDINGS", ctx2 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
   const st = D.st || [];
+  // BUG RÉEL CORRIGÉ (demandé : ajouter "mon équipe" au mini-classement pour se situer — elle
+  // n'apparaissait jamais) : la comparaison exigeait une égalité EXACTE entre "ourName" et le nom
+  // FFBB de la ligne de classement, alors que ces deux noms diffèrent souvent légèrement (ex.
+  // "Aurore Vitré Basket Ball NM1" vs "Vitré" dans le classement) — même souci déjà corrigé
+  // ailleurs pour le classement de poule de "My Team". On reprend ici la même comparaison souple
+  // (égalité OU inclusion d'un nom dans l'autre) que pouleFor().
+  const fuzzyNameEq = (a, b) => { const x = normTag(a), y = normTag(b); return x === y || x.includes(y) || y.includes(x); };
   if (!st.length) text("No standing synced.", ctx2 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
   else {
-    const oppIdx = st.findIndex(r => normTag(r.name) === normTag(teamName));
+    const oppIdx = st.findIndex(r => fuzzyNameEq(r.name, teamName));
     let windowRows;
     if (oppIdx === -1) windowRows = st.slice(0, 5);
     else { let start = Math.max(0, oppIdx - 2); const end = Math.min(st.length, start + 5); start = Math.max(0, end - 5); windowRows = st.slice(start, end); }
-    const myIdx = st.findIndex(r => normTag(r.name) === normTag(ourName));
-    const myInWindow = myIdx !== -1 && windowRows.some(r => normTag(r.name) === normTag(ourName));
+    const myIdx = st.findIndex(r => fuzzyNameEq(r.name, ourName));
+    const myInWindow = myIdx !== -1 && windowRows.some(r => fuzzyNameEq(r.name, ourName));
     const rows = myIdx !== -1 && !myInWindow ? [...windowRows, st[myIdx]] : windowRows;
     const standingsTop = 25; // demandé : un peu plus bas par rapport au titre "STANDINGS" (était 20, mangeait l'espace)
     const rh = Math.min(11, (ctxH - standingsTop) / rows.length);
     rows.forEach((r, i) => {
-      const isOpp = normTag(r.name) === normTag(teamName), isUs = normTag(r.name) === normTag(ourName);
+      const isOpp = fuzzyNameEq(r.name, teamName), isUs = fuzzyNameEq(r.name, ourName);
       const y = ctxY + standingsTop + i * rh;
       if (isOpp || isUs) rect(ctx2 + 4, y - rh * 0.72, ctxW - 8, rh, isUs ? REP.LGRN : REP.LOR, 2);
       text(r.pos ?? "–", ctx2 + 8, y, { size: 7, color: REP.MUTE });
@@ -20990,14 +21033,18 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   let y = ctxY + ctxH + 10;
   y = sectionBand(M, y, W - 2 * M, "Team stats", `vs ${ourName}`) + 8;
   const tileW = (W - 2 * M - 16) / 3;
-  [["Possessions", D.t.stats.poss, ourStats && ourStats.poss], ["ORTG", D.t.stats.ortg, ourStats && ourStats.ortg], ["DRTG", D.t.stats.drtg, ourStats && ourStats.drtg]].forEach(([label, v, us], i) => {
+  // Demandé : le rang dans la division pour Possessions/ORTG/DRTG aussi (pas seulement pour
+  // les stats de "Strengths and weaknesses" un peu plus bas) — même source (pouleRankOf).
+  [["Possessions", "poss", D.t.stats.poss, ourStats && ourStats.poss], ["ORTG", "ortg", D.t.stats.ortg, ourStats && ourStats.ortg], ["DRTG", "drtg", D.t.stats.drtg, ourStats && ourStats.drtg]].forEach(([label, key, v, us], i) => {
     const x = M + i * (tileW + 8);
-    cardBox(x, y, tileW, 34);
+    cardBox(x, y, tileW, 38);
     text(label.toUpperCase(), x + 8, y + 12, { size: 6.5, bold: true, color: REP.MUTE });
-    text(v != null ? v.toFixed(1) : "–", x + 8, y + 27, { size: 13, bold: true });
-    text(`us: ${us != null ? us.toFixed(1) : "–"}`, x + tileW - 8, y + 27, { size: 7.5, color: REP.MUTE, align: "right" });
+    const rk = D.pouleRankOf ? D.pouleRankOf(key, teamName) : null;
+    if (rk) text(`#${rk.rank}/${rk.total}`, x + tileW - 8, y + 12, { size: 6.5, bold: true, color: REP.OR, align: "right" });
+    text(v != null ? v.toFixed(1) : "–", x + 8, y + 28, { size: 13, bold: true });
+    text(`us: ${us != null ? us.toFixed(1) : "–"}`, x + tileW - 8, y + 28, { size: 7.5, color: REP.MUTE, align: "right" });
   });
-  y += 42;
+  y += 46;
   const swW = (W - 2 * M - 8) / 2;
   const swCol = (x, title, list, color) => {
     rect(x, y, swW, 46, color === REP.GRN ? REP.LGRN : REP.LRED, 4);
@@ -21021,7 +21068,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const offX = M, defX = M + colW + colGap;
   sectionBand(offX, y, colW, "Offensive playstyle"); sectionBand(defX, y, colW, "Defensive playstyle");
   y += 14 + 6;
-  const rowH = 58, rowGap = 6;
+  const rowH = 58, rowGap = 4; // resserré un peu (gain de place pour le logo de pied de page, demandé plus gros)
   // -- ligne 1 : fast break / 2e défense --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Fast break points — division rank", offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
@@ -21029,8 +21076,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
   // petit texte sous l'autre.
-  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, `${roundUp5(secondDefType.freq)}% of possessions`, REP.GREY, colW - 110); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
-  if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, `${roundUp5(thirdDefType.freq)}% of possessions`, REP.GREY, colW - 110);
+  // Demandé : plus de pourcentage de possessions sur ces pastilles, juste le type de défense.
+  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, null, REP.GREY, colW - 110); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
+  if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, null, REP.GREY, colW - 110);
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
@@ -21087,10 +21135,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   }); else text("Not enough volume yet.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
   y += rowH + rowGap;
   // -- ligne 4 : (vide côté offensif, pour l'alignement) / défense Post Up majoritaire --
-  cardBox(defX, y, colW, 30);
+  cardBox(defX, y, colW, 33);
   text("Most common post-up defense", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
-  if (postupDef) rankPill(defX + 8, y + 24, postupDef.label, `${roundUp5(postupDef.freq)}% of post-ups`, REP.RED, colW - 110); else text(postDefLabels.length ? "Not enough data." : "No \"Post Defense\" category tag set yet (Settings).", defX + 8, y + 24, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
-  y += 30 + 6;
+  // Demandé : la pastille ("Post 1v1"…) mangeait un peu sur son titre — abaissée.
+  if (postupDef) rankPill(defX + 8, y + 27, postupDef.label, `${roundUp5(postupDef.freq)}% of post-ups`, REP.RED, colW - 110); else text(postDefLabels.length ? "Not enough data." : "No \"Post Defense\" category tag set yet (Settings).", defX + 8, y + 27, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
+  y += 33 + 3;
 
   // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
   y = sectionBand(M, y, W - 2 * M, "Key players", "top 3 scorers") + 8;
@@ -21118,24 +21167,25 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
     else text("No playtype data tagged yet.", cx, y + pcardH - 9, { size: 6.5, color: REP.MUTE, align: "center" });
   });
-  y += pcardH + 4;
+  y += pcardH + 2;
 
-  // Demandé : le logo en queue de page doit être NETTEMENT plus gros (70pt jugé trop discret) —
-  // agrandi autant que l'espace restant avant le pied de page le permet.
+  // Demandé (à nouveau, "NETTEMENT plus gros") : pied de page resserré au maximum (filet et texte
+  // ramenés tout près du bord bas) + plusieurs petits resserrages plus haut sur la page pour
+  // libérer un vrai espace au logo, agrandi autant que cet espace le permet.
   if (teamLogoClean) {
     try {
       const fmt2 = /^data:image\/jpe?g/i.test(teamLogoClean) ? "JPEG" : /^data:image\/webp/i.test(teamLogoClean) ? "WEBP" : "PNG";
-      const gapTop = y, gapBottom = H - 30;
-      const logoD = Math.max(40, Math.min(95, gapBottom - gapTop - 3));
+      const gapTop = y, gapBottom = H - 22;
+      const logoD = Math.max(40, Math.min(130, gapBottom - gapTop - 2));
       let iw3 = logoD, ih3 = logoD;
       try { const p = doc.getImageProperties(teamLogoClean); const ratio = p.height / p.width; if (ratio > 1) iw3 = logoD / ratio; else ih3 = logoD * ratio; } catch { /* proportions indisponibles */ }
       doc.addImage(teamLogoClean, fmt2, W / 2 - iw3 / 2, gapTop + (gapBottom - gapTop - ih3) / 2, iw3, ih3);
     } catch { /* logo facultatif — pas grave s'il échoue */ }
   }
 
-  rect(M, H - 28, W - 2 * M, 1, REP.BG);
-  text("HoopTrack — Scouting Report", M, H - 16, { size: 6.5, color: REP.MUTE });
-  text(`${teamName} · generated on ${todayLocal()}`, W - M, H - 16, { size: 6.5, color: REP.MUTE, align: "right" });
+  rect(M, H - 18, W - 2 * M, 1, REP.BG);
+  text("HoopTrack — Scouting Report", M, H - 7, { size: 6.5, color: REP.MUTE });
+  text(`${teamName} · generated on ${todayLocal()}`, W - M, H - 7, { size: 6.5, color: REP.MUTE, align: "right" });
 
   doc.save(`player_handout_${teamName.replace(/\s+/g, "_")}_${todayLocal()}.pdf`);
 }
@@ -22846,56 +22896,6 @@ function useObservationPlayNames(teamName) {
   return { names, setName };
 }
 
-// Panneau "Name this team's plays" : un champ texte par tag de la catégorie "Plays" configurée
-// (Settings), affiché dans l'onglet Observation au-dessus des stats de l'équipe. Champs non
-// contrôlés (defaultValue, voir key ci-dessous) : la sauvegarde se fait à la perte de focus
-// (onBlur), pas à chaque frappe — comme la plupart des champs texte de l'application.
-function ObservationPlayNamesPanel({ teamName, categories, isCoach }) {
-  const { names, setName } = useObservationPlayNames(teamName);
-  const tags = PLAYS_LIST(categories);
-  // Demandé par l'utilisateur : un champ texte toujours affiché par play prenait trop de place dès
-  // qu'il y a beaucoup de tags "Plays" — remplacé par un petit bouton ("Set call"/"Edit call") qui
-  // ouvre une fenêtre pour saisir le call, au lieu d'un <input> toujours visible à côté de chaque play.
-  const [editingTag, setEditingTag] = useState(null);
-  const [draft, setDraft] = useState("");
-  if (!isCoach || !tags.length) return null;
-  return (
-    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, padding: 14, marginBottom: 20 }}>
-      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 4 }}>Name this team's plays</div>
-      <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 10 }}>
-        Optional: the call THIS team actually uses for each play — used to match it automatically to a play drawn in the Playbook, so slides can pull its Frequency/PPPP without retyping the tag.
-      </div>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-        {tags.map(tag => (
-          <button key={tag} onClick={() => { setEditingTag(tag); setDraft(names[tag] || ""); }} style={{
-            display: "flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.04)", border: `1px solid ${LINE}`,
-            borderRadius: 7, padding: "6px 10px", cursor: "pointer", fontFamily: "inherit", color: PAPER,
-          }}>
-            <span style={{ fontSize: 12.5, color: "#8B93A1" }}>{tag}</span>
-            {names[tag]
-              ? <span style={{ fontSize: 12.5, fontWeight: 700 }}>{names[tag]}</span>
-              : <span style={{ fontSize: 11.5, color: "#5C6470", fontStyle: "italic" }}>Set call…</span>}
-          </button>
-        ))}
-      </div>
-      {editingTag && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 150, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setEditingTag(null)}>
-          <div style={{ background: INK, border: `1px solid ${LINE}`, borderRadius: 12, padding: 20, width: 360, maxWidth: "100%" }} onClick={e => e.stopPropagation()}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: PAPER, marginBottom: 10 }}>Call for "{editingTag}"</div>
-            <input autoFocus value={draft} onChange={e => setDraft(e.target.value)}
-              onKeyDown={e => { if (e.key === "Enter") { setName(editingTag, draft); setEditingTag(null); } if (e.key === "Escape") setEditingTag(null); }}
-              placeholder="e.g. Horns Flare" style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: "100%" }} />
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-              <button onClick={() => setEditingTag(null)} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer", fontSize: 13, fontFamily: "inherit" }}>Cancel</button>
-              <button onClick={() => { setName(editingTag, draft); setEditingTag(null); }} style={{ background: AMBER, border: "none", color: "#1A1D24", fontWeight: 700, borderRadius: 7, padding: "7px 14px", cursor: "pointer", fontSize: 13, fontFamily: "inherit" }}>Save</button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 // Rapprochement d'un joueur déjà créé avec un joueur de l'effectif FFBB, tolérant aux écarts
 // d'orthographe du prénom (ex. "Zion" / "Zyon") : même nom complet, OU même nom de famille avec
 // soit le même numéro de maillot, soit un prénom quasi identique (2 lettres d'écart au plus).
@@ -23419,7 +23419,6 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
           ))}
         </div>
       )}
-      <ObservationPlayNamesPanel teamName={teamName} categories={categories} isCoach={isCoach} />
       {imports.length > 0 && includedImportCount === 0 ? (
         <EmptyState text="All files are unticked — tick at least one above to see the stats." />
       ) : (
@@ -23430,6 +23429,8 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
           topContent={<ObservationPlayerStrip players={scoutingPlayers} off={off} def={def} isCoach={isCoach} categories={categories} clipGrouping={clipGrouping} teamName={teamName} />}
           detailTables={false}
           context="team"
+          playCallsTeamName={teamName}
+          isCoach={isCoach}
         />
       )}
     </>
