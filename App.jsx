@@ -19130,7 +19130,9 @@ function ScoutingStatsPanel({ teamName, teams, showAvg = false }) {
 // (texte net, léger). Étape 1 : couverture, contexte du match (classement + 5 derniers matchs, calculés depuis
 // les matchs FFBB déjà synchronisés), stats générales avec rang, forces/faiblesses (stats + playtypes), playtypes, comparaisons.
 // ---------------------------------------------------------------------------
-const REP = { OR: [232, 115, 26], GREY: [91, 107, 133], GRN: [31, 157, 107], RED: [217, 69, 59], INK: [27, 36, 51], MUTE: [138, 148, 166], BG: [243, 244, 248], LGRN: [221, 242, 232], LRED: [251, 225, 222], LOR: [251, 227, 207], WHITE: [255, 255, 255] };
+// MUTE assombri (demandé : "il faut que TOUS LES ÉLÉMENTS soient lus, plus marqués" à
+// l'impression papier — le gris clair d'origine imprimait trop pâle sur une imprimante imparfaite).
+const REP = { OR: [232, 115, 26], GREY: [91, 107, 133], GRN: [31, 157, 107], RED: [217, 69, 59], INK: [27, 36, 51], MUTE: [95, 104, 122], BG: [243, 244, 248], LGRN: [221, 242, 232], LRED: [251, 225, 222], LOR: [251, 227, 207], WHITE: [255, 255, 255] };
 const REP_GROUPS = [
   ["PLAYMAKING", ["pts", "pd", "padbp", "pctpad", "poss", "ortg"]],
   ["SHOOTING", ["pct2", "t2", "pct3", "t3", "pctlf", "efg", "ts", "pct3tst", "pct3poss", "ftafga"]],
@@ -19272,9 +19274,11 @@ function lsShotChartSvg(zones, line) {
     const pct = z && z.a >= 2 ? (100 * z.m / z.a) : null;
     const th = LS_ZONE_COLOR_THRESHOLDS[k] || { g: 45, r: 30 };
     const c = pct === null ? "#9aa3b2" : pct >= th.g ? "#1f9d6b" : pct >= th.r ? "#f2a93b" : "#d9453b";
-    s += `<circle cx="${x}" cy="${y}" r="20" fill="${c}" fill-opacity="0.88"/>`;
-    s += `<text x="${x}" y="${y + 5}" text-anchor="middle" font-size="15" font-weight="700" fill="#fff" font-family="Arial,Helvetica,sans-serif">${pct === null ? "–" : Math.round(pct) + "%"}</text>`;
-    s += `<text x="${x}" y="${y + 33}" text-anchor="middle" font-size="10" font-weight="600" fill="${l}" font-family="Arial,Helvetica,sans-serif">${LS_ZONE_LABELS[k]}</text>`;
+    // Demandé (à nouveau) : pourcentages encore trop petits à l'impression — cercles et texte
+    // agrandis une 2e fois (r 20→23, pourcentage 15→20).
+    s += `<circle cx="${x}" cy="${y}" r="23" fill="${c}" fill-opacity="0.88"/>`;
+    s += `<text x="${x}" y="${y + 7}" text-anchor="middle" font-size="20" font-weight="700" fill="#fff" font-family="Arial,Helvetica,sans-serif">${pct === null ? "–" : Math.round(pct) + "%"}</text>`;
+    s += `<text x="${x}" y="${y + 37}" text-anchor="middle" font-size="11" font-weight="600" fill="${l}" font-family="Arial,Helvetica,sans-serif">${LS_ZONE_LABELS[k]}</text>`;
   });
   return { inner: s, vb: "0 0 300 260" };
 }
@@ -19627,7 +19631,16 @@ function repStripInjured(D, injuredNames) {
 async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our team", onProgress, matchFilter }) {
   let games = {};
   try { games = (await storeGet("league_games"))?.games || {}; } catch { /* classement indisponible */ }
-  const all = { ...(ourStats && Object.keys(ourStats).length ? { [ourName]: { stats: ourStats } } : {}), ...teams };
+  // BUG RÉEL CORRIGÉ (signalé : "#26" alors qu'il n'y a que 25 équipes dans la division — notre
+  // équipe comptée deux fois) : "ourStats/ourName" injecte déjà NOTRE équipe dans le classement ;
+  // si "teams" (Scouting) contient AUSSI une entrée pour notre propre club sous un nom différent
+  // (ex. doublon "Vitré" vs "Aurore Vitré Basket Ball NM1", déjà vu pour d'autres classements),
+  // elle apparaissait comme une DEUXIÈME équipe distincte. On l'exclut de "teams" avant la fusion.
+  const fuzzyNameEqAll = (a, b) => { const x = normTag(a), y = normTag(b); return x === y || x.includes(y) || y.includes(x); };
+  const teamsNoSelf = (ourStats && Object.keys(ourStats).length)
+    ? Object.fromEntries(Object.entries(teams).filter(([k]) => !fuzzyNameEqAll(k, ourName)))
+    : teams;
+  const all = { ...(ourStats && Object.keys(ourStats).length ? { [ourName]: { stats: ourStats } } : {}), ...teamsNoSelf };
   // Stats dérivées — calculées une fois ici pour que chaque équipe (y compris la nôtre) les ait,
   // qu'elle vienne d'un import "Classic" (qui ne les fournit pas telles quelles) ou non.
   Object.values(all).forEach(team => {
@@ -20895,7 +20908,8 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const tc = c => doc.setTextColor(c[0], c[1], c[2]);
   const dc = c => doc.setDrawColor(c[0], c[1], c[2]);
   const rect = (x, y, w, h, c, r = 0) => { fc(c); r ? doc.roundedRect(x, y, w, h, r, r, "F") : doc.rect(x, y, w, h, "F"); };
-  const frame = (x, y, w, h, c, r = 4) => { dc(c); doc.setLineWidth(0.6); doc.roundedRect(x, y, w, h, r, r, "S"); };
+  // Trait plus épais (demandé : tous les éléments "plus marqués, plus appuyés" à l'impression).
+  const frame = (x, y, w, h, c, r = 4) => { dc(c); doc.setLineWidth(1.0); doc.roundedRect(x, y, w, h, r, r, "S"); };
   const text = (s, x, y, { size = 8, bold = false, color = REP.INK, align = "left", maxW } = {}) => {
     doc.setFont("helvetica", bold ? "bold" : "normal"); doc.setFontSize(size); tc(color);
     doc.text(String(s), x, y, { align, ...(maxW ? { maxWidth: maxW } : {}) });
@@ -20931,7 +20945,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // Les encadrés ("Fast break points", etc.) n'avaient qu'un simple TRAIT de couleur REP.BG (gris
   // très clair) — quasi invisible sur fond blanc. "card" ajoute un léger remplissage + une bordure
   // plus visible (gris moyen, pas noir) pour qu'on distingue clairement chaque bloc.
-  const BORDER = [207, 213, 224];
+  const BORDER = [160, 168, 184]; // assombri, même raison que REP.MUTE ci-dessus
   const cardBox = (x, yy, w, h, r = 4) => { rect(x, yy, w, h, REP.BG, r); frame(x, yy, w, h, BORDER, r); };
   const roundUp5 = n => Math.ceil(n / 5) * 5; // demandé : % de fréquence arrondis au multiple de 5 supérieur
   // Postes FFBB stockés en numéro ("1".."5", parfois combinés "2-3") — l'utilisateur veut le libellé
@@ -21033,13 +21047,13 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   let y = ctxY + ctxH + 10;
   y = sectionBand(M, y, W - 2 * M, "Team stats", `vs ${ourName}`) + 8;
   const tileW = (W - 2 * M - 16) / 3;
-  // Demandé : le rang dans la division pour Possessions/ORTG/DRTG aussi (pas seulement pour
-  // les stats de "Strengths and weaknesses" un peu plus bas) — même source (pouleRankOf).
+  // Demandé : le rang de la DIVISION (toutes les équipes scoutées, ~25) pour Possessions/ORTG/
+  // DRTG, pas celui de la poule seule (~13) — même source que "Strengths and weaknesses" (rankOf).
   [["Possessions", "poss", D.t.stats.poss, ourStats && ourStats.poss], ["ORTG", "ortg", D.t.stats.ortg, ourStats && ourStats.ortg], ["DRTG", "drtg", D.t.stats.drtg, ourStats && ourStats.drtg]].forEach(([label, key, v, us], i) => {
     const x = M + i * (tileW + 8);
     cardBox(x, y, tileW, 38);
     text(label.toUpperCase(), x + 8, y + 12, { size: 6.5, bold: true, color: REP.MUTE });
-    const rk = D.pouleRankOf ? D.pouleRankOf(key, teamName) : null;
+    const rk = D.rankOf ? D.rankOf(key, teamName) : null;
     if (rk) text(`#${rk.rank}/${rk.total}`, x + tileW - 8, y + 12, { size: 6.5, bold: true, color: REP.OR, align: "right" });
     text(v != null ? v.toFixed(1) : "–", x + 8, y + 28, { size: 13, bold: true });
     text(`us: ${us != null ? us.toFixed(1) : "–"}`, x + tileW - 8, y + 28, { size: 7.5, color: REP.MUTE, align: "right" });
@@ -21147,40 +21161,48 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   y = sectionBand(M, y, W - 2 * M, "Key players", "top 3 scorers") + 8;
   // Demandé : les chiffres des joueurs étaient trop petits à l'impression papier (A4, taille
   // réelle, pas de zoom possible) — cartes rehaussées et tous les textes agrandis.
-  const pcardW = (W - 2 * M - 16) / 3, pcardH = 162;
+  // Demandé (encore) : "photo 10 fois trop petite, textes difficilement lisibles" — nouvelle
+  // passe nettement plus radicale : carte beaucoup plus haute, photo quasi doublée, tous les
+  // textes de la carte agrandis d'un cran de plus.
+  const pcardW = (W - 2 * M - 16) / 3, pcardH = 235, photoD = 56;
   top3.forEach((p, i) => {
     const x = M + i * (pcardW + 8);
     cardBox(x, y, pcardW, pcardH);
     const cx = x + pcardW / 2;
-    if (p.card && p.card.photo) { try { doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - 18, y + 8, 36, 36); } catch { logo(null, p.fp.name, cx, y + 26, 18); } }
-    else logo(null, p.fp.name, cx, y + 26, 18);
+    if (p.card && p.card.photo) { try { doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - photoD / 2, y + 10, photoD, photoD); } catch { logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2); } }
+    else logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2);
     const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
-    text(p.fp.name, cx, y + 55, { size: 10, bold: true, align: "center", maxW: pcardW - 10 });
-    text(`${(p.st.pts || 0).toFixed(1)} pts/game`, cx, y + 66, { size: 8.5, color: REP.MUTE, align: "center" });
-    if (metaBits) text(metaBits, cx, y + 76, { size: 7.5, bold: true, color: REP.OR, align: "center" });
+    text(p.fp.name, cx, y + 80, { size: 13, bold: true, align: "center", maxW: pcardW - 10 });
+    text(`${(p.st.pts || 0).toFixed(1)} pts/game`, cx, y + 94, { size: 11, color: REP.MUTE, align: "center" });
+    if (metaBits) text(metaBits, cx, y + 107, { size: 10, bold: true, color: REP.OR, align: "center" });
     // Mini shot chart LiveStats (même source que "Scouting Report Stats" — voir note plus haut).
     if (p.shotImg) {
-      const scW = Math.min(pcardW - 16, 62), scH = scW * (260 / 300); // tient entre la méta joueur et les chips playtype
-      try { doc.addImage(p.shotImg.png, "PNG", cx - scW / 2, y + 84, scW, scH); }
-      catch { text("Shot chart unavailable.", cx, y + 104, { size: 7.5, color: REP.MUTE, align: "center" }); }
+      const scW = Math.min(pcardW - 16, 106), scH = scW * (260 / 300); // tient entre la méta joueur et les chips playtype
+      try { doc.addImage(p.shotImg.png, "PNG", cx - scW / 2, y + 115, scW, scH); }
+      catch { text("Shot chart unavailable.", cx, y + 140, { size: 9, color: REP.MUTE, align: "center" }); }
     } else {
-      text("No LiveStats shot data", cx, y + 104, { size: 7.5, color: REP.MUTE, align: "center" });
-      text("for this player yet.", cx, y + 114, { size: 7.5, color: REP.MUTE, align: "center" });
+      text("No LiveStats shot data", cx, y + 140, { size: 9, color: REP.MUTE, align: "center" });
+      text("for this player yet.", cx, y + 152, { size: 9, color: REP.MUTE, align: "center" });
     }
     const ptW = (pcardW - 16) / 2;
-    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 19, ptW, 13, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 10, { size: 7, bold: true, color: REP.OR, align: "center" }); });
-    else text("No playtype data tagged yet.", cx, y + pcardH - 11, { size: 7.5, color: REP.MUTE, align: "center" });
+    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 24, ptW, 17, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 12, { size: 8.5, bold: true, color: REP.OR, align: "center" }); });
+    else text("No playtype data tagged yet.", cx, y + pcardH - 14, { size: 9, color: REP.MUTE, align: "center" });
   });
   y += pcardH + 2;
 
   // Demandé (à nouveau, "NETTEMENT plus gros") : pied de page resserré au maximum (filet et texte
   // ramenés tout près du bord bas) + plusieurs petits resserrages plus haut sur la page pour
   // libérer un vrai espace au logo, agrandi autant que cet espace le permet.
-  if (teamLogoClean) {
+  // BUG RÉEL CORRIGÉ : un minimum de 40pt était forcé même quand l'espace réellement libre était
+  // plus petit (cartes joueurs agrandies) — le logo débordait alors sur le pied de page. On ne
+  // dessine maintenant le logo que s'il reste assez de place pour qu'il reste net, sans jamais
+  // dépasser l'espace réellement disponible.
+  const gapTop0 = y, gapBottom0 = H - 22, availLogoSpace = gapBottom0 - gapTop0 - 2;
+  if (teamLogoClean && availLogoSpace >= 24) {
     try {
       const fmt2 = /^data:image\/jpe?g/i.test(teamLogoClean) ? "JPEG" : /^data:image\/webp/i.test(teamLogoClean) ? "WEBP" : "PNG";
-      const gapTop = y, gapBottom = H - 22;
-      const logoD = Math.max(40, Math.min(130, gapBottom - gapTop - 2));
+      const gapTop = gapTop0, gapBottom = gapBottom0;
+      const logoD = Math.min(130, availLogoSpace);
       let iw3 = logoD, ih3 = logoD;
       try { const p = doc.getImageProperties(teamLogoClean); const ratio = p.height / p.width; if (ratio > 1) iw3 = logoD / ratio; else ih3 = logoD * ratio; } catch { /* proportions indisponibles */ }
       doc.addImage(teamLogoClean, fmt2, W / 2 - iw3 / 2, gapTop + (gapBottom - gapTop - ih3) / 2, iw3, ih3);
