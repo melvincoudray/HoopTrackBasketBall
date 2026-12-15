@@ -19273,8 +19273,8 @@ function lsShotChartSvg(zones, line) {
     const th = LS_ZONE_COLOR_THRESHOLDS[k] || { g: 45, r: 30 };
     const c = pct === null ? "#9aa3b2" : pct >= th.g ? "#1f9d6b" : pct >= th.r ? "#f2a93b" : "#d9453b";
     s += `<circle cx="${x}" cy="${y}" r="20" fill="${c}" fill-opacity="0.88"/>`;
-    s += `<text x="${x}" y="${y + 4}" text-anchor="middle" font-size="13" font-weight="700" fill="#fff" font-family="Arial,Helvetica,sans-serif">${pct === null ? "–" : Math.round(pct) + "%"}</text>`;
-    s += `<text x="${x}" y="${y + 33}" text-anchor="middle" font-size="9" font-weight="600" fill="${l}" font-family="Arial,Helvetica,sans-serif">${LS_ZONE_LABELS[k]}</text>`;
+    s += `<text x="${x}" y="${y + 5}" text-anchor="middle" font-size="15" font-weight="700" fill="#fff" font-family="Arial,Helvetica,sans-serif">${pct === null ? "–" : Math.round(pct) + "%"}</text>`;
+    s += `<text x="${x}" y="${y + 33}" text-anchor="middle" font-size="10" font-weight="600" fill="${l}" font-family="Arial,Helvetica,sans-serif">${LS_ZONE_LABELS[k]}</text>`;
   });
   return { inner: s, vb: "0 0 300 260" };
 }
@@ -21082,7 +21082,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
-  text(topPlay ? `Most used play — ${roundUp5(topPlay.freq)}% of poss. (freq.) · ${topPlay.ppp.toFixed(2)} pts/poss` : "Most used play", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  // BUG RÉEL CORRIGÉ : le titre n'affichait jamais le NOM du play le plus utilisé, seulement ses
+  // stats — impossible pour le coach de vérifier à quel play ce bloc (et son schéma) correspond.
+  text(topPlay ? `${topPlay.label} — ${roundUp5(topPlay.freq)}%/poss. · ${topPlay.ppp.toFixed(2)} ppp` : "Most used play", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (topPlay) {
     const boxX = offX + 8, boxY = y + 18, boxS = 40; // carré, jamais déformé (comme ailleurs dans l'app)
     const frames = topPlayDiagram ? topPlayDiagram.frames.slice(0, 4) : [];
@@ -21143,7 +21145,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
 
   // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
   y = sectionBand(M, y, W - 2 * M, "Key players", "top 3 scorers") + 8;
-  const pcardW = (W - 2 * M - 16) / 3, pcardH = 150;
+  // Demandé : les chiffres des joueurs étaient trop petits à l'impression papier (A4, taille
+  // réelle, pas de zoom possible) — cartes rehaussées et tous les textes agrandis.
+  const pcardW = (W - 2 * M - 16) / 3, pcardH = 162;
   top3.forEach((p, i) => {
     const x = M + i * (pcardW + 8);
     cardBox(x, y, pcardW, pcardH);
@@ -21151,21 +21155,21 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (p.card && p.card.photo) { try { doc.addImage(p.card.photo, /^data:image\/jpe?g/i.test(p.card.photo) ? "JPEG" : "PNG", cx - 18, y + 8, 36, 36); } catch { logo(null, p.fp.name, cx, y + 26, 18); } }
     else logo(null, p.fp.name, cx, y + 26, 18);
     const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
-    text(p.fp.name, cx, y + 54, { size: 8.5, bold: true, align: "center", maxW: pcardW - 10 });
-    text(`${(p.st.pts || 0).toFixed(1)} pts/game`, cx, y + 64, { size: 7, color: REP.MUTE, align: "center" });
-    if (metaBits) text(metaBits, cx, y + 73, { size: 6.5, bold: true, color: REP.OR, align: "center" });
+    text(p.fp.name, cx, y + 55, { size: 10, bold: true, align: "center", maxW: pcardW - 10 });
+    text(`${(p.st.pts || 0).toFixed(1)} pts/game`, cx, y + 66, { size: 8.5, color: REP.MUTE, align: "center" });
+    if (metaBits) text(metaBits, cx, y + 76, { size: 7.5, bold: true, color: REP.OR, align: "center" });
     // Mini shot chart LiveStats (même source que "Scouting Report Stats" — voir note plus haut).
     if (p.shotImg) {
-      const scW = Math.min(pcardW - 16, 58), scH = scW * (260 / 300); // tient entre la méta joueur et les chips playtype (card de 150pt de haut)
-      try { doc.addImage(p.shotImg.png, "PNG", cx - scW / 2, y + 80, scW, scH); }
-      catch { text("Shot chart unavailable.", cx, y + 100, { size: 6.5, color: REP.MUTE, align: "center" }); }
+      const scW = Math.min(pcardW - 16, 62), scH = scW * (260 / 300); // tient entre la méta joueur et les chips playtype
+      try { doc.addImage(p.shotImg.png, "PNG", cx - scW / 2, y + 84, scW, scH); }
+      catch { text("Shot chart unavailable.", cx, y + 104, { size: 7.5, color: REP.MUTE, align: "center" }); }
     } else {
-      text("No LiveStats shot data", cx, y + 100, { size: 6.5, color: REP.MUTE, align: "center" });
-      text("for this player yet.", cx, y + 109, { size: 6.5, color: REP.MUTE, align: "center" });
+      text("No LiveStats shot data", cx, y + 104, { size: 7.5, color: REP.MUTE, align: "center" });
+      text("for this player yet.", cx, y + 114, { size: 7.5, color: REP.MUTE, align: "center" });
     }
     const ptW = (pcardW - 16) / 2;
-    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 16, ptW, 11, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 8, { size: 6, bold: true, color: REP.OR, align: "center" }); });
-    else text("No playtype data tagged yet.", cx, y + pcardH - 9, { size: 6.5, color: REP.MUTE, align: "center" });
+    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 19, ptW, 13, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 10, { size: 7, bold: true, color: REP.OR, align: "center" }); });
+    else text("No playtype data tagged yet.", cx, y + pcardH - 11, { size: 7.5, color: REP.MUTE, align: "center" });
   });
   y += pcardH + 2;
 
