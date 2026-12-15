@@ -7473,7 +7473,27 @@ function computeWeightedTeamPercentages(perMatch) {
   const drtg = (has("opponentScore") && has("poss") && sumPoss > 0) ? (100 * sumOpponentScore) / sumPoss : null;
   const ftRate = (has("fta") && has("fga") && sumFga > 0) ? sumFta / sumFga : null;
 
-  return { pct2, pct3, pctFT, efg, tovPct, orebPct, astPct, ortg, drtg, ftRate, pct3poss };
+  // Pendant "adversaire" des % ci-dessus (groupe "Defense (opponent)" de SCOUT_STAT_SCHEMA) —
+  // demandé pour que "my team" (Team › Advanced) ait EXACTEMENT les mêmes stats disponibles que
+  // les équipes scoutées (Scouting Report Stats), même méthode (totaux cumulés, pas une moyenne
+  // de ratios match par match).
+  const sumOppMade2 = sum("oppMade2"), sumOppMissed2 = sum("oppMissed2");
+  const dPct2 = (has("oppMade2") && has("oppMissed2") && sumOppMade2 + sumOppMissed2 > 0) ? (100 * sumOppMade2) / (sumOppMade2 + sumOppMissed2) : null;
+  const sumOppMade3 = sum("oppMade3"), sumOppMissed3 = sum("oppMissed3");
+  const dPct3 = (has("oppMade3") && has("oppMissed3") && sumOppMade3 + sumOppMissed3 > 0) ? (100 * sumOppMade3) / (sumOppMade3 + sumOppMissed3) : null;
+  const sumOppFgm = sum("oppFgm"), sumOppTpm = sum("oppTpm"), sumOppFga = sum("oppFga");
+  const dEfg = (has("oppFgm") && has("oppTpm") && sumOppFga > 0) ? (100 * (sumOppFgm + 0.5 * sumOppTpm)) / sumOppFga : null;
+  const sumOppFta = sum("oppFta");
+  const dFtafga = (has("oppFta") && has("oppFga") && sumOppFga > 0) ? sumOppFta / sumOppFga : null;
+  const sumOppTov = sum("oppTov"), sumOppPoss = sum("oppPoss");
+  const dPctbp = (has("oppTov") && has("oppPoss") && sumOppPoss > 0) ? (100 * sumOppTov) / sumOppPoss : null;
+  // % Off. rebounds adverse : leurs rebonds offensifs ÷ (les leurs + NOS rebonds défensifs) —
+  // symétrique à orebPctPrecise ci-dessus, mêmes matchs (box score adverse connu).
+  const withOppOreb = perMatch.filter(m => m.oppOreb !== null && m.oppOreb !== undefined && m.dreb !== null && m.dreb !== undefined);
+  const sumOppOrebForPct = withOppOreb.reduce((a, m) => a + m.oppOreb, 0), sumOurDrebForPct = withOppOreb.reduce((a, m) => a + m.dreb, 0);
+  const oPctro = (withOppOreb.length && sumOppOrebForPct + sumOurDrebForPct > 0) ? (100 * sumOppOrebForPct) / (sumOppOrebForPct + sumOurDrebForPct) : null;
+
+  return { pct2, pct3, pctFT, efg, tovPct, orebPct, astPct, ortg, drtg, ftRate, pct3poss, dPct2, dPct3, dEfg, dFtafga, dPctbp, oPctro };
 }
 
 // Même correctif, au niveau INDIVIDUEL cette fois : les pourcentages d'un joueur sur
@@ -7572,6 +7592,22 @@ async function loadTeamAdvancedStats(filterKeys) {
       const oppOreb = so(columns.oreb);
       const oppRebTot = so(columns.reb);
       const oppDreb = so(columns.rebDef) ?? ((oppRebTot !== null && oppOreb !== null) ? oppRebTot - oppOreb : null);
+      // Demandé par l'utilisateur ("my team" doit avoir EXACTEMENT les mêmes stats que les
+      // équipes scoutées dans "Scouting Report Stats", groupe "Defense (opponent)") : jusqu'ici
+      // seuls oppOreb/oppRebTot étaient lus sur la ligne de totaux adverse — on complète avec
+      // tout ce qui est nécessaire à dPct2/dPct3/dEfg/dPctbp/dFtafga/oPctro/oRt/oR2/oT2/oR3/oT3/
+      // oLft/oPd/oIn/oBp/oCt/oFte (ourTeamAsScoutStats / computeWeightedTeamPercentages).
+      const oppMade2 = so(columns.made2), oppMissed2 = so(columns.missed2);
+      const oppMade3 = so(columns.made3), oppMissed3 = so(columns.missed3);
+      const oppMadeFT = so(columns.madeFT), oppMissedFT = so(columns.missedFT);
+      const oppFgm = so(columns.fgm) ?? ((oppMade2 !== null || oppMade3 !== null) ? (oppMade2 || 0) + (oppMade3 || 0) : null);
+      const oppFga = so(columns.fga) ?? ((oppMade2 !== null || oppMissed2 !== null || oppMade3 !== null || oppMissed3 !== null)
+        ? (oppMade2 || 0) + (oppMissed2 || 0) + (oppMade3 || 0) + (oppMissed3 || 0) : null);
+      const oppTpm = so(columns.tpm) ?? oppMade3;
+      const oppFta = so(columns.fta) ?? ((oppMadeFT !== null || oppMissedFT !== null) ? (oppMadeFT || 0) + (oppMissedFT || 0) : null);
+      const oppTov = so(columns.tov), oppAst = so(columns.ast), oppBlk = so(columns.blk), oppStl = so(columns.stl), oppFouls = so(columns.fouls);
+      // Possessions adverses (même formule de Dean Oliver, avec LEUR oreb, pour % TOV forcés).
+      const oppPoss = (oppFga !== null && oppTov !== null && oppFta !== null) ? oppFga - (oppOreb ?? 0) + oppTov + 0.44 * oppFta : null;
       const reb = s(columns.reb); // rebonds totaux (non séparés off/def) — informatif
       const tov = s(columns.tov);
       const ast = s(columns.ast);
@@ -7629,6 +7665,7 @@ async function loadTeamAdvancedStats(filterKeys) {
         date: m.date, opponent: m.opponent, opponentScore: m.opponentScore, pts, poss, approxPoss, efg, tovPct, oreb, dreb, reb, oppOreb, oppDreb, ftRate, ortg, drtg,
         fga, fta, tov, made2, missed2, made3, missed3, madeFT, missedFT, ast, pct2, pct3, pctFT, orebPct, astPct, fgm, tpm, blk, stl, fouls,
         rebDef, foulsDrawn, eff, plusMinus,
+        oppRebTot, oppMade2, oppMissed2, oppMade3, oppMissed3, oppMadeFT, oppMissedFT, oppFgm, oppFga, oppTpm, oppFta, oppTov, oppAst, oppBlk, oppStl, oppFouls, oppPoss,
       };
     });
 
@@ -15720,6 +15757,15 @@ function ourTeamAsScoutStats(advanced, box) {
     ro: avg("oreb"), rd: avg("dreb"), rt: avg("reb"),
     pd: avg("ast"), bp: avg("tov"),
     ct: avg("blk"), int: avg("stl"), fte: avg("fouls"),
+    // Groupe "Defense (opponent)" : jusqu'ici absent pour "my team" alors qu'il est rempli pour
+    // les équipes scoutées — d'où des Forces/Faiblesses et un "General stats" différents pour une
+    // même équipe réelle (signalé par l'utilisateur). Mêmes clés que SCOUT_STAT_SCHEMA.
+    dPct2: weighted.dPct2 ?? undefined, dPct3: weighted.dPct3 ?? undefined, dEfg: weighted.dEfg ?? undefined,
+    dPctbp: weighted.dPctbp ?? undefined, dFtafga: weighted.dFtafga ?? undefined, oPctro: weighted.oPctro ?? undefined,
+    oRo: avg("oppOreb"), oRt: avg("oppRebTot"),
+    oR2: avg("oppMade2"), oT2: (avg("oppMade2") !== undefined && avg("oppMissed2") !== undefined) ? avg("oppMade2") + avg("oppMissed2") : undefined,
+    oR3: avg("oppMade3"), oT3: (avg("oppMade3") !== undefined && avg("oppMissed3") !== undefined) ? avg("oppMade3") + avg("oppMissed3") : undefined,
+    oLft: avg("oppFta"), oPd: avg("oppAst"), oIn: avg("oppStl"), oBp: avg("oppTov"), oCt: avg("oppBlk"), oFte: avg("oppFouls"),
   };
   Object.keys(stats).forEach(k => { if (stats[k] === undefined || Number.isNaN(stats[k])) delete stats[k]; });
   return stats;
@@ -17056,7 +17102,12 @@ async function unlinkScoutingPlayLink(teamName, playLabel) {
 }
 // Résout le dessin du Playbook pour un libellé de play codé en Scouting : priorité au lien
 // manuel choisi par le coach (toujours exact), sinon on retombe sur la correspondance par nom.
-function resolveScoutingPlayDiagram(label, allPlays, links) {
+// BUG RÉEL CORRIGÉ (signalé par l'utilisateur : le schéma du play le plus fréquent "ne le capte
+// pas") : la correspondance automatique par nom ne comparait le tag qu'à son propre libellé —
+// jamais au "call" que le coach a éventuellement saisi pour ce tag (panneau "Name this team's
+// plays", Observation), alors que c'est souvent SOUS CE NOM-LÀ que le play est dessiné dans le
+// Playbook. "playNames" (scouting_observation_play_names:<team>) est maintenant essayé en plus.
+function resolveScoutingPlayDiagram(label, allPlays, links, playNames) {
   let linkedId = links && links[label];
   // Repli : recherche NORMALISÉE de la clé (espaces/casse/accents) — un lien manuel fait sur
   // l'écran doit être retrouvé à l'export même si le libellé y est recalculé avec un espacement ou
@@ -17071,7 +17122,8 @@ function resolveScoutingPlayDiagram(label, allPlays, links) {
   // "Staff" à une seule étape ET le même play complet à 3-4 étapes dans le Playbook), on garde
   // celui qui a le PLUS d'étapes plutôt que le premier trouvé dans la liste — sinon on peut tomber
   // sur une version à 1 seule étape alors qu'il en existe une à 2, 3 ou 4 (signalé par l'utilisateur).
-  const matches = allPlays.filter(p => normTag(p.name) === normTag(label));
+  const altName = playNames && playNames[label];
+  const matches = allPlays.filter(p => normTag(p.name) === normTag(label) || (altName && normTag(p.name) === normTag(altName)));
   if (!matches.length) return null;
   return matches.reduce((best, p) => ((p.frames || []).length > (best.frames || []).length ? p : best));
 }
@@ -19143,7 +19195,7 @@ function fatSmoothed(vals, win = 1) {
 // LiveStats (voir netlify/functions/livestats.js) : le nom exact du champ source n'a pas pu être
 // vérifié depuis cet environnement (accès web restreint) — si le flux ne les fournit pas (ou sous
 // un autre nom), x/y valent null et la carte affiche "pas de données" plutôt que des zones fausses.
-const LS_ZONE_LABELS = { paint: "Raquette", mid: "Mid Range", three: "3 Pts" };
+const LS_ZONE_LABELS = { paint: "Paint", mid: "Mid Range", three: "3 Pts" };
 function lsShotZoneFor(xm, ym) {
   // xm, ym en mètres sur le terrain ENTIER (28 x 15 m) : les deux équipes changent de côté entre les
   // périodes 1-2 et 3-4 (vérifié sur un vrai match), donc on calcule la zone par rapport au panier le
@@ -20597,6 +20649,7 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
   } else {
     const allPlays = await loadPlaybookPlays(teamName);
     const playLinks = await loadScoutingPlayLinks(teamName);
+    const playNamesForDiagram = (await storeGet("scouting_observation_play_names:" + teamName)) || {};
     const cols2 = [["MOST FREQUENT", [...playStats].sort((a, b) => b.n - a.n).slice(0, 5), REP.OR], ["MOST EFFICIENT", [...playStats].filter(x => x.n >= 3).sort((a, b) => b.ppp - a.ppp).slice(0, 5), REP.GRN]];
     const cw3 = (W - 2 * M - 14) / 2;
     let mfeMaxY = yMFE0 + 8;
@@ -20607,7 +20660,7 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
         const it = list[i], y = yMFE0 + 8 + i * 134;
         rect(x, y, cw3, 126, REP.BG, 8);
         text(it.label, x + 10, y + 15, { size: 8.5, bold: true, maxW: cw3 - 20 });
-        const pl2 = resolveScoutingPlayDiagram(it.label, allPlays, playLinks);
+        const pl2 = resolveScoutingPlayDiagram(it.label, allPlays, playLinks, playNamesForDiagram);
         let drawn = false;
         // Le dessin reste TOUJOURS carré (jamais étiré en rectangle), ET TOUTES ses étapes
         // apparaissent (demandé : "je n'ai qu'un schéma au lieu de 2, 3 ou 4") — une grille de
@@ -20737,7 +20790,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // Vrai(s) diagramme(s) Draw — playbook du play le plus utilisé (même résolution nom→dessin que
   // "Most frequent and most efficient plays" dans exportScoutingReportPdf : lien manuel prioritaire
   // sur la correspondance par nom). S'il y en a plusieurs (jusqu'à 4), on les montre tous.
-  const topPlayDiagram = topPlay ? resolveScoutingPlayDiagram(topPlay.label, await loadPlaybookPlays(teamName), await loadScoutingPlayLinks(teamName)) : null;
+  const topPlayDiagram = topPlay ? resolveScoutingPlayDiagram(topPlay.label, await loadPlaybookPlays(teamName), await loadScoutingPlayLinks(teamName), (await storeGet("scouting_observation_play_names:" + teamName)) || {}) : null;
 
   const spacingLabels = SPACING_LIST(cats);
   const topSpacings = topCategoryBucket(theirOff, spacingLabels, 3);
@@ -20847,7 +20900,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // de exportScoutingReportPdf (opacité via doc.GState).
   if (teamLogoClean) {
     try {
-      doc.saveGraphicsState(); doc.setGState(new doc.GState({ opacity: 0.08 }));
+      doc.saveGraphicsState(); doc.setGState(new doc.GState({ opacity: 0.16 })); // demandé : plus visible (était 0.08)
       const fmt = /^data:image\/jpe?g/i.test(teamLogoClean) ? "JPEG" : /^data:image\/webp/i.test(teamLogoClean) ? "WEBP" : "PNG";
       const size0 = 360;
       let iw = size0, ih = size0;
@@ -20894,10 +20947,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     const myIdx = st.findIndex(r => normTag(r.name) === normTag(ourName));
     const myInWindow = myIdx !== -1 && windowRows.some(r => normTag(r.name) === normTag(ourName));
     const rows = myIdx !== -1 && !myInWindow ? [...windowRows, st[myIdx]] : windowRows;
-    const rh = Math.min(11, (ctxH - 20) / rows.length);
+    const standingsTop = 25; // demandé : un peu plus bas par rapport au titre "STANDINGS" (était 20, mangeait l'espace)
+    const rh = Math.min(11, (ctxH - standingsTop) / rows.length);
     rows.forEach((r, i) => {
       const isOpp = normTag(r.name) === normTag(teamName), isUs = normTag(r.name) === normTag(ourName);
-      const y = ctxY + 20 + i * rh;
+      const y = ctxY + standingsTop + i * rh;
       if (isOpp || isUs) rect(ctx2 + 4, y - rh * 0.72, ctxW - 8, rh, isUs ? REP.LGRN : REP.LOR, 2);
       text(r.pos ?? "–", ctx2 + 8, y, { size: 7, color: REP.MUTE });
       text(r.name, ctx2 + 22, y, { size: 7.3, bold: isOpp || isUs, maxW: ctxW - 60 });
@@ -20909,9 +20963,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   if (!firstLeg) text("No first leg found yet.", ctx3 + 8, ctxY + 34, { size: 8, color: REP.MUTE, maxW: ctxW - 16 });
   else {
     const win = firstLeg.pf > firstLeg.pa;
-    text(firstLeg.date || "", ctx3 + ctxW / 2, ctxY + 26, { size: 7, color: REP.MUTE, align: "center" });
-    text(`${firstLeg.pf} – ${firstLeg.pa}`, ctx3 + ctxW / 2, ctxY + 46, { size: 15, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
-    text(win ? "Win" : "Loss", ctx3 + ctxW / 2, ctxY + 60, { size: 7.5, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
+    text(firstLeg.date || "", ctx3 + ctxW / 2, ctxY + 24, { size: 7, color: REP.MUTE, align: "center" });
+    logo(ourLogoClean, ourName, ctx3 + 24, ctxY + 44, 11); // demandé : logos des 2 équipes de chaque côté du score
+    logo(teamLogoClean, teamName, ctx3 + ctxW - 24, ctxY + 44, 11);
+    text(`${firstLeg.pf} – ${firstLeg.pa}`, ctx3 + ctxW / 2, ctxY + 48, { size: 14, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
+    text(win ? "Win" : "Loss", ctx3 + ctxW / 2, ctxY + 62, { size: 7.5, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
   }
 
   // ============ 3. Stats d'équipe : Possessions/ORTG/DRTG + forces/faiblesses ============
@@ -20954,9 +21010,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Fast break points — division rank", offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (fbRank) rankPill(offX + 8, y + 32, `#${fbRank.rank}`, `of ${fbRank.total} teams`); else text("Not enough LiveStats data.", offX + 8, y + 32, { size: 7.5, color: REP.MUTE });
-  text("2nd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
-  if (secondDefType) rankPill(defX + 8, y + 33, secondDefType.label, `${roundUp5(secondDefType.freq)}% of possessions`, REP.GREY); else text("Not enough data.", defX + 8, y + 33, { size: 7.5, color: REP.MUTE });
-  if (thirdDefType) text(`+ 3rd: ${thirdDefType.label} (${roundUp5(thirdDefType.freq)}%)`, defX + 8, y + 51, { size: 6.5, color: REP.MUTE, maxW: colW - 16 });
+  text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
+  // petit texte sous l'autre.
+  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, `${roundUp5(secondDefType.freq)}% of possessions`, REP.GREY); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
+  if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, `${roundUp5(thirdDefType.freq)}% of possessions`, REP.GREY);
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
@@ -21045,6 +21103,20 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     else text("No playtype data tagged yet.", cx, y + pcardH - 9, { size: 6.5, color: REP.MUTE, align: "center" });
   });
   y += pcardH + 10;
+
+  // Demandé : on ne voit pas assez que c'est la fiche de Lorient (le filigrane est discret par
+  // nature) — un logo net, assez grand et centré, sous les fiches joueurs, dans l'espace restant
+  // avant le pied de page.
+  if (teamLogoClean) {
+    try {
+      const fmt2 = /^data:image\/jpe?g/i.test(teamLogoClean) ? "JPEG" : /^data:image\/webp/i.test(teamLogoClean) ? "WEBP" : "PNG";
+      const gapTop = y, gapBottom = H - 34;
+      const logoD = Math.max(30, Math.min(70, gapBottom - gapTop - 6));
+      let iw3 = logoD, ih3 = logoD;
+      try { const p = doc.getImageProperties(teamLogoClean); const ratio = p.height / p.width; if (ratio > 1) iw3 = logoD / ratio; else ih3 = logoD * ratio; } catch { /* proportions indisponibles */ }
+      doc.addImage(teamLogoClean, fmt2, W / 2 - iw3 / 2, gapTop + (gapBottom - gapTop - ih3) / 2, iw3, ih3);
+    } catch { /* logo facultatif — pas grave s'il échoue */ }
+  }
 
   rect(M, H - 28, W - 2 * M, 1, REP.BG);
   text("HoopTrack — Scouting Report", M, H - 16, { size: 6.5, color: REP.MUTE });
@@ -21684,6 +21756,9 @@ function RsPlays({ playStats, teamName, isCoach }) {
   const [allPlays, setAllPlays] = useState([]);
   const [links, setLinks] = useState({});
   const [nonce, setNonce] = useState(0);
+  // BUG RÉEL CORRIGÉ : le nom du dessin lié n'était comparé qu'au tag brut, jamais au "call" que
+  // le coach a éventuellement saisi pour ce tag (panneau "Name this team's plays").
+  const { names: playNames } = useObservationPlayNames(teamName);
   useEffect(() => {
     let alive = true;
     if (!teamName) return;
@@ -21697,7 +21772,7 @@ function RsPlays({ playStats, teamName, isCoach }) {
   // manuel et on retombe sur la correspondance par nom (c'est ce qui permet de corriger un mauvais lien).
   async function link(label, playId) { const next = playId ? await saveScoutingPlayLink(teamName, label, playId) : await unlinkScoutingPlayLink(teamName, label); setLinks(next); }
   const row = (it, c) => {
-    const pl = resolveScoutingPlayDiagram(it.label, allPlays, links);
+    const pl = resolveScoutingPlayDiagram(it.label, allPlays, links, playNames);
     return (
       <div key={it.label} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 8px", borderRadius: 6, background: "rgba(255,255,255,0.03)", marginBottom: 5 }}>
         <div style={{ width: pl && pl.frames.length > 1 ? 92 : 46, height: 46, borderRadius: 6, background: "#fff", flexShrink: 0, overflow: "hidden", display: "grid", gridTemplateColumns: pl && pl.frames.length >= 2 ? "1fr 1fr" : "1fr", gridTemplateRows: pl && pl.frames.length >= 3 ? "1fr 1fr" : "1fr", gap: 1 }}>
