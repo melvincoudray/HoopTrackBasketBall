@@ -11387,6 +11387,23 @@ function useMatchTypeByDate() {
   return byDate;
 }
 
+// Demandé par l'utilisateur ("voir le nom des matchs sélectionnés, Adversaire + Date") : même
+// jointure par date que useMatchTypeByDate ci-dessus, mais pour retrouver le nom de l'ADVERSAIRE
+// (champ "opponent", présent sur les deux index de matchs importés — coding ou box score).
+function useMatchOpponentByDate() {
+  const [byDate, setByDate] = useState({});
+  useEffect(() => {
+    (async () => {
+      const cIdx = (await storeGet("match_index")) || [];
+      const bIdx = (await storeGet("boxscore_index")) || [];
+      const map = {};
+      [...cIdx, ...bIdx].forEach(m => { if (m.date && m.opponent) map[m.date] = m.opponent; });
+      setByDate(map);
+    })();
+  }, []);
+  return byDate;
+}
+
 // Affiche d'export du classement (Rebound Contest / Screen Contest), pensée pour être imprimée et
 // affichée dans le vestiaire — demandé par l'utilisateur, volontairement différente du reste des
 // exports PDF du site (fond clair, plus grand, plus "poster") plutôt qu'un simple tableau de
@@ -11410,6 +11427,13 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
   function pctOf(statsObj, key) {
     const c = (statsObj && statsObj[key]) || { pct: null };
     return c.pct !== null && c.pct !== undefined ? `${Math.round(c.pct)}%` : "–";
+  }
+  // Demandé par l'utilisateur ("ajoute les totaux, 21/24 par exemple") : à côté/en dessous du
+  // pourcentage, le total brut (points obtenus / points possibles) — partout où pctOf est déjà
+  // utilisé (podium, reste du classement, bannière Team Total).
+  function fracOf(statsObj, key) {
+    const c = (statsObj && statsObj[key]) || { earned: 0, possible: 0 };
+    return c.possible > 0 ? `${c.earned}/${c.possible}` : "–";
   }
   const top3 = ranked.slice(0, 3);
   const rest = ranked.slice(3);
@@ -11473,6 +11497,7 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                       borderRadius: rank === 1 ? 8 : 7, padding: rank === 1 ? "5px 9px" : "4px 8px", minWidth: rank === 1 ? 44 : 40, fontFamily: "ui-monospace, monospace",
                     }}>
                       <div style={{ fontWeight: 800, fontSize: rank === 1 ? 13.5 : 12.5, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</div>
+                      <div style={{ fontSize: rank === 1 ? 7 : 6.5, color: "#8B93A1", fontFamily: "ui-monospace, monospace", fontWeight: 600 }}>{fracOf(p.stats, cat.key)}</div>
                       <div style={{ fontSize: rank === 1 ? 7 : 6.5, color: "#8B93A1", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
                     </div>
                   ))}
@@ -11484,6 +11509,7 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                     <text x="50" y={rank === 1 ? 66 : 64} textAnchor="middle" fontSize={rank === 1 ? 44 : rank === 2 ? 40 : 38} fontWeight="800" fill={m.text} fontFamily="Arial">{rank}</text>
                   </svg>
                   <div style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 17.5 : rank === 2 ? 15 : 13.5, fontWeight: 800, color: m.totalColor }}>{pctOf(p.stats, "total")}</div>
+                  <div style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 8 : 7, fontWeight: 700, color: m.totalColor, opacity: 0.75 }}>{fracOf(p.stats, "total")}</div>
                   <div style={{ fontSize: rank === 1 ? 7.5 : 6.5, color: m.labelColor, textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 700 }}>Total</div>
                 </div>
               </div>
@@ -11510,9 +11536,15 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                   </div>
                   <div style={{ display: "flex", gap: 9, flexShrink: 0 }}>
                     {categories.map((cat, ci) => (
-                      <div key={cat.key} style={{ fontFamily: "ui-monospace, monospace", fontSize: 10, fontWeight: 700, color: catColors[ci % catColors.length], width: 26, textAlign: "right" }}>{pctOf(p.stats, cat.key)}</div>
+                      <div key={cat.key} style={{ width: 32, textAlign: "right" }}>
+                        <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 10, fontWeight: 700, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</div>
+                        <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 6.5, fontWeight: 600, color: "#5C3A00" }}>{fracOf(p.stats, cat.key)}</div>
+                      </div>
                     ))}
-                    <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, fontWeight: 800, color: "#1A1300", width: 28, textAlign: "right" }}>{pctOf(p.stats, "total")}</div>
+                    <div style={{ width: 34, textAlign: "right" }}>
+                      <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, fontWeight: 800, color: "#1A1300" }}>{pctOf(p.stats, "total")}</div>
+                      <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 6.5, fontWeight: 700, color: "#5C3A00" }}>{fracOf(p.stats, "total")}</div>
+                    </div>
                   </div>
                 </div>
               ))}
@@ -11527,13 +11559,15 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
         <div style={{ fontWeight: 800, fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.07em", color: "#1A1300", flex: 1 }}>Team Total — All Players Combined</div>
         <div style={{ display: "flex", gap: 16 }}>
           {categories.map((cat, ci) => (
-            <div key={cat.key} style={{ textAlign: "center", minWidth: 38, fontFamily: "ui-monospace, monospace" }}>
+            <div key={cat.key} style={{ textAlign: "center", minWidth: 42, fontFamily: "ui-monospace, monospace" }}>
               <div style={{ fontWeight: 800, fontSize: 14, color: "#1A1300" }}>{pctOf(teamTotal, cat.key)}</div>
+              <div style={{ fontSize: 7, color: "#5C3A00", opacity: 0.8, fontWeight: 600 }}>{fracOf(teamTotal, cat.key)}</div>
               <div style={{ fontSize: 6.5, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
             </div>
           ))}
-          <div style={{ textAlign: "center", minWidth: 42, fontFamily: "ui-monospace, monospace" }}>
+          <div style={{ textAlign: "center", minWidth: 46, fontFamily: "ui-monospace, monospace" }}>
             <div style={{ fontWeight: 900, fontSize: 15, color: "#1A1300" }}>{pctOf(teamTotal, "total")}</div>
+            <div style={{ fontSize: 7, color: "#5C3A00", opacity: 0.85, fontWeight: 700 }}>{fracOf(teamTotal, "total")}</div>
             <div style={{ fontSize: 6.5, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>Total</div>
           </div>
         </div>
@@ -11578,9 +11612,22 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
     }
     return Object.entries(map).map(([type, ids]) => ({ type, ids }));
   }, [index, matchTypeByDate]);
+  // Demandé par l'utilisateur : le libellé affiché (y compris sur l'export) montre maintenant le
+  // VRAI match (Adversaire + Date), pas juste le libellé libre de la séance importée — sauf si la
+  // sélection correspond exactement à toute une catégorie de match (raccourci "By match category"
+  // ci-dessus), auquel cas on affiche le nom de la catégorie seul, sans détailler les adversaires.
+  const matchOpponentByDate = useMatchOpponentByDate();
+  const selectedCategoryType = useMemo(() => {
+    if (selectedIds === null) return null;
+    const sel = [...effectiveIds].sort().join(",");
+    const hit = categoryGroups.find(g => [...g.ids].sort().join(",") === sel);
+    return hit ? hit.type : null;
+  }, [effectiveIds.join(","), categoryGroups]);
   const scopeLabel = selectedIds === null
     ? "All sessions"
-    : `${effectiveIds.length} session${effectiveIds.length !== 1 ? "s" : ""} — ${index.filter(s => effectiveIds.includes(s.id)).map(s => s.label).join(", ")}`;
+    : selectedCategoryType
+      ? `${selectedCategoryType} — ${effectiveIds.length} session${effectiveIds.length !== 1 ? "s" : ""}`
+      : `${effectiveIds.length} session${effectiveIds.length !== 1 ? "s" : ""} — ${[...new Set(index.filter(s => effectiveIds.includes(s.id)).map(s => matchOpponentByDate[s.date] ? `${matchOpponentByDate[s.date]} · ${s.date}` : s.label))].join(", ")}`;
 
   const stats = useMemo(() => computeReboundContestStats(allEvents, roster.map(p => p.name), categories), [allEvents, roster, categories]);
   const ranked = roster
@@ -11833,9 +11880,22 @@ function ScreenContestTab({ roster, isCoach, teamLogo, teamName }) {
     }
     return Object.entries(map).map(([type, ids]) => ({ type, ids }));
   }, [index, matchTypeByDate]);
+  // Demandé par l'utilisateur : le libellé affiché (y compris sur l'export) montre maintenant le
+  // VRAI match (Adversaire + Date), pas juste le libellé libre de la séance importée — sauf si la
+  // sélection correspond exactement à toute une catégorie de match (raccourci "By match category"
+  // ci-dessus), auquel cas on affiche le nom de la catégorie seul, sans détailler les adversaires.
+  const matchOpponentByDate = useMatchOpponentByDate();
+  const selectedCategoryType = useMemo(() => {
+    if (selectedIds === null) return null;
+    const sel = [...effectiveIds].sort().join(",");
+    const hit = categoryGroups.find(g => [...g.ids].sort().join(",") === sel);
+    return hit ? hit.type : null;
+  }, [effectiveIds.join(","), categoryGroups]);
   const scopeLabel = selectedIds === null
     ? "All sessions"
-    : `${effectiveIds.length} session${effectiveIds.length !== 1 ? "s" : ""} — ${index.filter(s => effectiveIds.includes(s.id)).map(s => s.label).join(", ")}`;
+    : selectedCategoryType
+      ? `${selectedCategoryType} — ${effectiveIds.length} session${effectiveIds.length !== 1 ? "s" : ""}`
+      : `${effectiveIds.length} session${effectiveIds.length !== 1 ? "s" : ""} — ${[...new Set(index.filter(s => effectiveIds.includes(s.id)).map(s => matchOpponentByDate[s.date] ? `${matchOpponentByDate[s.date]} · ${s.date}` : s.label))].join(", ")}`;
 
   const stats = useMemo(() => computeScreenContestStats(allEvents, roster.map(p => p.name), categories), [allEvents, roster, categories]);
   const ranked = roster
