@@ -19249,6 +19249,36 @@ function pickDiverseStats(rowsSorted, n) {
   }
   return picked;
 }
+// Demandé (fiche "Player handout") : les joueurs ne connaissent pas forcément le sens de chaque
+// stat de forces/faiblesses (ex. "% TOV", "Blocks / 100 poss") — courte définition par clé,
+// affichée seulement pour les stats réellement sélectionnées sur la fiche (voir plus bas).
+const SCOUT_STAT_DEF = {
+  pts: "points scored per game", ptse: "points allowed per game", pctv: "win percentage",
+  pct2: "2pt shooting percentage", pct3: "3pt shooting percentage", pctlf: "free throw percentage",
+  efg: "effective FG% (3pt shots weighted more)", ts: "true shooting % (includes free throws)",
+  ftafga: "free throws drawn per shot attempt", ro: "offensive rebounds per game", rd: "defensive rebounds per game",
+  rt: "total rebounds per game", pctro: "share of available offensive rebounds grabbed",
+  pctrd: "share of available defensive rebounds grabbed", pd: "assists per game", bp: "turnovers per game",
+  pctbp: "% of possessions ending in a turnover", padbp: "assist-to-turnover ratio", ct: "blocks per game",
+  int: "steals per game", fte: "fouls per game", ortg: "points scored per 100 possessions",
+  drtg: "points allowed per 100 possessions", nrtg: "net rating (ORTG minus DRTG)",
+  dPct2: "2pt % allowed to opponents", dPct3: "3pt % allowed to opponents", dEfg: "effective FG% allowed to opponents",
+  dPctbp: "opponent turnover rate forced", dFtafga: "free throws drawn by opponents per shot",
+  oPctro: "opponents' offensive rebound share", oRo: "opponent offensive rebounds per game",
+  oRt: "opponent total rebounds per game", oBp: "opponent turnovers per game", poss: "possessions per game (pace)",
+  t2: "2pt attempts per game", t3: "3pt attempts per game", pct3poss: "3pt attempts per 100 possessions",
+  fbPts: "fast break points per game", fbPtsPct: "share of points scored on fast breaks",
+  scPts: "second-chance points per game", scPtsPct: "share of points scored on second chances",
+  toPts: "points scored off opponent turnovers", toPtsPct: "share of points scored off opponent turnovers",
+  benchPts: "bench points per game", benchPtsPct: "share of points scored by bench players",
+  paintPts: "points scored in the paint", paintPtsPct: "share of points scored in the paint",
+  pctpad: "share of made shots that were assisted", pct3tst: "share of shot attempts that are 3-pointers",
+  blk100: "blocks per 100 possessions", stl100: "steals per 100 possessions",
+  oLft: "opponent free throw attempts per game", oR2: "opponent 2pt makes per game", oT2: "opponent 2pt attempts per game",
+  oR3: "opponent 3pt makes per game", oT3: "opponent 3pt attempts per game", oPd: "opponent assists per game",
+  oIn: "opponent steals per game", oCt: "opponent blocks per game", oFte: "opponent fouls per game",
+  fo: "offensive fouls per game",
+};
 // Demandé par l'utilisateur : pour les "Scouting Report Stats" de SA PROPRE équipe (onglet Team ›
 // Advanced), afficher, à côté du rang, la moyenne du championnat pour chaque stat — moyenne de
 // cette stat sur toutes les équipes du pool fourni (mêmes équipes que le classement D/P).
@@ -21314,7 +21344,12 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   };
   swCol(M, "STRENGTHS (division rank)", strengths, REP.GRN);
   swCol(M + swW + 8, "WEAKNESSES (division rank)", weaknesses, REP.RED);
-  y += 54;
+  // Demandé ("définis aussi les stats sélectionnées dans forces et faiblesses") : une courte
+  // définition, mais SEULEMENT pour les stats réellement affichées sur cette fiche (pas les ~50
+  // possibles) — sinon ce serait beaucoup trop long à lire pour les joueurs.
+  const swDefs = [...strengths, ...weaknesses].filter((r, i, a) => a.findIndex(x => x.key === r.key) === i).map(r => SCOUT_STAT_DEF[r.key] ? `${r.label} = ${SCOUT_STAT_DEF[r.key]}` : null).filter(Boolean);
+  if (swDefs.length) text(swDefs.join("  ·  "), M, y + 56, { size: 6, color: REP.MUTE, maxW: W - 2 * M });
+  y += 64;
 
   // ============ 4. Playstyle offensif / défensif — alignés ligne par ligne ============
   const colGap = 10, colW = (W - 2 * M - colGap) / 2;
@@ -21329,7 +21364,12 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // DEBUG TEMPORAIRE (à retirer dès qu'on a la réponse) : demandé par l'utilisateur, qui voit un
   // classement "sur 20" alors que "les 25 équipes ont un lien LiveStat" — pour savoir SANS deviner
   // lesquelles des équipes chargées (D.all) n'ont pas de fbPts calculé (donc exclues du rang).
-  { const missFb = Object.keys(D.all).filter(n => D.all[n].stats.fbPts === undefined); text(`DEBUG fbPts manquant (${missFb.length}/${Object.keys(D.all).length}) : ${missFb.join(", ") || "aucune"}`, offX + 8, y + 44, { size: 5, color: REP.RED, maxW: colW - 16 }); }
+  {
+    const missFb = Object.keys(D.all).filter(n => D.all[n].stats.fbPts === undefined);
+    text(`DEBUG fbPts manquant (${missFb.length}/${Object.keys(D.all).length}) : ${missFb.join(", ") || "aucune"}`, offX + 8, y + 44, { size: 5, color: REP.RED, maxW: colW - 16 });
+    const dbg = await storeGet("debug_fbpts_unmatched");
+    if (dbg) text(`DEBUG clés LiveStats dispo (${dbg.lsKeys.length}) : ${dbg.lsKeys.join(", ")}`, offX + 8, y + 51, { size: 5, color: REP.RED, maxW: colW - 16 });
+  }
   text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
   // petit texte sous l'autre.
@@ -24530,6 +24570,14 @@ async function fetchNm1ClassicTeams() {
       const hit = ls[tn] || lsList.find(([k]) => k.includes(tn) || tn.includes(k));
       if (hit) t.stats = { ...t.stats, ...(Array.isArray(hit) ? hit[1] : hit) };
     });
+    // DEBUG TEMPORAIRE (à retirer une fois le vrai motif identifié) : pour chaque équipe NM1
+    // "Classic" dont le rapprochement a échoué, on garde les clés LiveStats réellement disponibles
+    // (pour voir SANS deviner si c'est "aucune donnée LiveStats du tout pour cette équipe" ou "la
+    // donnée existe mais le nom est trop différent pour matcher").
+    try {
+      const unmatched = teams.filter(t => t.stats.fbPts === undefined).map(t => t.name);
+      await storeSet("debug_fbpts_unmatched", { unmatched, lsKeys: lsList.map(([k]) => k), at: Date.now() });
+    } catch { /* debug seulement, jamais bloquant */ }
   } catch { /* pas bloquant */ }
   return teams;
 }
