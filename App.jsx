@@ -19896,7 +19896,21 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
   const teamsNoSelf = (ourStats && Object.keys(ourStats).length)
     ? Object.fromEntries(Object.entries(teams).filter(([k]) => !fuzzyNameEqAll(k, ourName)))
     : teams;
-  const all = { ...(ourStats && Object.keys(ourStats).length ? { [ourName]: { stats: ourStats } } : {}), ...teamsNoSelf };
+  // BUG RÉEL CORRIGÉ (signalé : "pourquoi 24 équipes sur Fast break points ?") : "ourStats" ne
+  // contient jamais les stats LiveStats FIBA (fast break, 2e chance, après perte de balle, banc,
+  // raquette) — voir fetchNm1ClassicTeams, qui garde à part un cache (league_livestat_by_team) de
+  // ces champs pour CHAQUE équipe synchronisée, nous y compris. On les ajoute ici à "ourStats"
+  // (sans écraser quoi que ce soit que ourStats fournirait déjà) avant de nous classer.
+  let ourLivestat = {};
+  try {
+    const byTeam = await storeGet("league_livestat_by_team");
+    if (byTeam && ourName) {
+      const tnOur = normTag(ourName);
+      const hitKey = byTeam[tnOur] ? tnOur : Object.keys(byTeam).find(k => k.includes(tnOur) || tnOur.includes(k));
+      if (hitKey) ourLivestat = byTeam[hitKey];
+    }
+  } catch { /* pas bloquant */ }
+  const all = { ...(ourStats && Object.keys(ourStats).length ? { [ourName]: { stats: { ...ourLivestat, ...ourStats } } } : {}), ...teamsNoSelf };
   // Stats dérivées — calculées une fois ici pour que chaque équipe (y compris la nôtre) les ait,
   // qu'elle vienne d'un import "Classic" (qui ne les fournit pas telles quelles) ou non.
   Object.values(all).forEach(team => {
@@ -21369,6 +21383,13 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     text(`DEBUG fbPts manquant (${missFb.length}/${Object.keys(D.all).length}) : ${missFb.join(", ") || "aucune"}`, offX + 8, y + 44, { size: 5, color: REP.RED, maxW: colW - 16 });
     const dbg = await storeGet("debug_fbpts_unmatched");
     if (dbg) text(`DEBUG clés LiveStats dispo (${dbg.lsKeys.length}) : ${dbg.lsKeys.join(", ")}`, offX + 8, y + 51, { size: 5, color: REP.RED, maxW: colW - 16 });
+    // DEBUG TEMPORAIRE : l'utilisateur pense que "notre équipe" apparaît 2 fois dans D.all (une
+    // fois injectée via ourStats/ourName, une fois via "teams" sous un autre nom type "Vitré" non
+    // reconnu par teamsNoSelf) — ce qui, si vrai, fausserait aussi le "/25" de Possessions/ORTG/
+    // DRTG (25 équipes affichées mais seulement 24 réellement distinctes). On liste ici tout nom
+    // du pool contenant "vitre" pour vérifier SANS deviner.
+    const vitreLike = Object.keys(D.all).filter(n => normTag(n).includes("vitre"));
+    text(`DEBUG total D.all=${Object.keys(D.all).length} · noms "vitré" dans le pool (${vitreLike.length}) : ${vitreLike.join(" | ") || "aucun"}`, offX + 8, y + 58, { size: 5, color: REP.RED, maxW: colW - 16 });
   }
   text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
@@ -24598,6 +24619,23 @@ async function fetchNm1ClassicTeams() {
       const unmatched = teams.filter(t => t.stats.fbPts === undefined).map(t => t.name);
       await storeSet("debug_fbpts_unmatched", { unmatched, lsKeys: lsList.map(([k]) => k), at: Date.now() });
     } catch { /* debug seulement, jamais bloquant */ }
+    // BUG RÉEL CORRIGÉ (signalé : "pourquoi 24 équipes ?" — c'était en fait NOTRE équipe à qui il
+    // manquait "Fast break points" etc., pas un problème de comptage) : "ourStats" (stats de NOTRE
+    // équipe dans le Scouting Report) vient du suivi Advanced local (nos matchs codés) et n'a
+    // jamais inclus les stats LiveStats FIBA (fast break, 2e chance, après perte de balle, banc,
+    // raquette) — ces stats-là ne sont calculées QUE pour les équipes synchronisées FFBB, ici.
+    // Notre propre équipe est pourtant filmée en LiveStats comme les autres ; on garde donc ces
+    // champs à part (par nom normalisé), pour que repGatherReportData puisse les ajouter à
+    // "ourStats" avant de nous classer dans le pool de la division.
+    try {
+      const LIVESTAT_PCT_KEYS = ["fbPts", "fbPtsPct", "scPts", "scPtsPct", "toPts", "toPtsPct", "benchPts", "benchPtsPct", "paintPts", "paintPtsPct"];
+      const byTeam = {};
+      teams.forEach(t => {
+        const sub = Object.fromEntries(LIVESTAT_PCT_KEYS.filter(k => t.stats[k] !== undefined).map(k => [k, t.stats[k]]));
+        if (Object.keys(sub).length) byTeam[normTag(t.name)] = sub;
+      });
+      await storeSet("league_livestat_by_team", byTeam);
+    } catch { /* cache seulement, jamais bloquant */ }
   } catch { /* pas bloquant */ }
   return teams;
 }
