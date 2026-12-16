@@ -17099,7 +17099,41 @@ function useScoutingReport(teamName) {
       }
       out.push(p);
     }
-    setPlayers(out);
+    // BUG RÉEL CORRIGÉ (signalé : "j'ai des doublons" dans Scouting Report › Individual) : la
+    // synchro FFBB automatique (ensureRosterFresh, voir plus bas) pouvait démarrer AVANT que CETTE
+    // fonction ait fini de charger les joueurs déjà enregistrés (course entre deux effets montés
+    // en même temps à la sélection d'une équipe) — elle ne trouvait alors "aucun joueur existant"
+    // pour chacun et recréait une fiche en double (minimaliste, FFBB seulement) à côté de la vraie
+    // fiche déjà complète. On fusionne ici automatiquement les doublons détectés par nom identique :
+    // on garde la fiche la plus complète (notes/plan/évaluations déjà renseignées) et on ne lui
+    // reprend que la photo/les stats FFBB de l'autre, avant de supprimer la fiche en trop.
+    const byName = new Map();
+    for (const p of out) {
+      const key = normTag((p.firstName || "") + " " + (p.lastName || ""));
+      if (!byName.has(key)) byName.set(key, []);
+      byName.get(key).push(p);
+    }
+    const deduped = [];
+    for (const group of byName.values()) {
+      if (group.length === 1) { deduped.push(group[0]); continue; }
+      const richness = p => (p.plan ? 2 : 0) + (p.highlights?.length ? 2 : 0) + (Object.values(p.ratings || {}).some(v => v !== 3) ? 1 : 0);
+      const sorted = [...group].sort((a, b) => richness(b) - richness(a));
+      const primary = sorted[0], dupes = sorted.slice(1);
+      const merged = { ...primary };
+      for (const d of dupes) {
+        if (!merged.photo && d.photo) merged.photo = d.photo;
+        if (!merged.ffbbId && d.ffbbId) merged.ffbbId = d.ffbbId;
+        if (!merged.ffbbStats && d.ffbbStats) merged.ffbbStats = d.ffbbStats;
+      }
+      if (merged.photo !== primary.photo || merged.ffbbId !== primary.ffbbId || merged.ffbbStats !== primary.ffbbStats) {
+        await storeSet("scouting_player:" + teamName + ":" + merged.id, merged);
+      }
+      for (const d of dupes) await storeDelete("scouting_player:" + teamName + ":" + d.id);
+      const remainingIds = (await storeGet("scouting_players:" + teamName)) || [];
+      await storeSet("scouting_players:" + teamName, remainingIds.filter(id => !dupes.some(d => d.id === id)));
+      deduped.push(merged);
+    }
+    setPlayers(deduped);
     setLoading(false);
   }
 
@@ -19187,6 +19221,34 @@ const SCOUT_SW_KEYS = ["pts", "ptse", "pctv", "pct2", "pct3", "pctlf", "efg", "t
   "ortg", "drtg", "nrtg", "dPct2", "dPct3", "dEfg", "dPctbp", "dFtafga", "oPctro", "oRo", "oRt", "oBp", "poss",
   "t2", "t3", "pct3poss", "fbPts", "fbPtsPct", "scPts", "scPtsPct", "toPts", "toPtsPct", "benchPts", "benchPtsPct", "paintPts", "paintPtsPct",
   "pctpad", "pct3tst", "blk100", "stl100", "oLft", "oR2", "oT2", "oR3", "oT3", "oPd", "oIn", "oCt", "oFte", "fo"];
+// Demandé (fiche "Player handout" — forces/faiblesses) : ne jamais faire apparaître ensemble deux
+// stats "similaires" (ex. "Turnovers" ET "% TOV", ou "Def. rebounds" ET "% Def. rebounds") — elles
+// racontent presque toujours la même chose, donc une "famille" ne doit fournir qu'UNE seule entrée
+// parmi les forces (ou parmi les faiblesses). Clé absente du tableau = pas de famille (toujours
+// autorisée seule).
+const SCOUT_SW_FAMILY = {
+  bp: "tov", pctbp: "tov",
+  ro: "orb", pctro: "orb",
+  rd: "drb", pctrd: "drb",
+  pd: "ast", pctpad: "ast",
+  fbPts: "fastbreak", fbPtsPct: "fastbreak",
+  scPts: "secondchance", scPtsPct: "secondchance",
+  toPts: "offto", toPtsPct: "offto",
+  benchPts: "bench", benchPtsPct: "bench",
+  paintPts: "paint", paintPtsPct: "paint",
+};
+// Choisit jusqu'à n lignes dans une liste déjà triée (meilleur rang d'abord), en sautant toute
+// ligne dont la famille a déjà été retenue.
+function pickDiverseStats(rowsSorted, n) {
+  const used = new Set(), picked = [];
+  for (const r of rowsSorted) {
+    const fam = SCOUT_SW_FAMILY[r.key] || r.key;
+    if (used.has(fam)) continue;
+    used.add(fam); picked.push(r);
+    if (picked.length >= n) break;
+  }
+  return picked;
+}
 // Demandé par l'utilisateur : pour les "Scouting Report Stats" de SA PROPRE équipe (onglet Team ›
 // Advanced), afficher, à côté du rang, la moyenne du championnat pour chaque stat — moyenne de
 // cette stat sur toutes les équipes du pool fourni (mêmes équipes que le classement D/P).
@@ -21009,10 +21071,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     if (!schema || v === undefined || v === null || isNaN(v)) return null;
     const r = leagueRank(D.all, key, teamName);
     if (!r) return null;
-    return { label: schema.label, pct: schema.pct, v, rank: r.rank, total: r.total };
+    return { key, label: schema.label, pct: schema.pct, v, rank: r.rank, total: r.total };
   }).filter(Boolean);
-  const strengths = swRows.filter(r => r.rank <= strongMax).sort((a, b) => a.rank - b.rank).slice(0, 2);
-  const weaknesses = swRows.filter(r => r.rank >= weakMin).sort((a, b) => b.rank - a.rank).slice(0, 2);
+  // Demandé : jamais 2 stats "similaires" ensemble (ex. Turnovers + % TOV) — voir SCOUT_SW_FAMILY.
+  const strengths = pickDiverseStats(swRows.filter(r => r.rank <= strongMax).sort((a, b) => a.rank - b.rank), 2);
+  const weaknesses = pickDiverseStats(swRows.filter(r => r.rank >= weakMin).sort((a, b) => b.rank - a.rank), 2);
 
   const fbRank = leagueRank(D.all, "fbPts", teamName);
   const topPlay = [...D.playStats].sort((a, b) => b.n - a.n)[0] || null;
@@ -21231,7 +21294,10 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     text(v != null ? v.toFixed(1) : "–", x + 8, y + 28, { size: 13, bold: true });
     text(`us: ${us != null ? us.toFixed(1) : "–"}`, x + tileW - 8, y + 28, { size: 7.5, color: REP.MUTE, align: "right" });
   });
-  y += 46;
+  // Demandé ("cette fiche est pour les joueurs") : les joueurs ne connaissent pas forcément ces
+  // sigles — courte légende sous les 3 tuiles pour leur dire ce qu'ils veulent dire.
+  text("Poss. = ball possessions/game  ·  ORTG = points scored per 100 poss. (higher = better)  ·  DRTG = points allowed per 100 poss. (lower = better)", M, y + 46, { size: 6, color: REP.MUTE, maxW: W - 2 * M });
+  y += 54;
   const swW = (W - 2 * M - 8) / 2;
   const swCol = (x, title, list, color) => {
     rect(x, y, swW, 46, color === REP.GRN ? REP.LGRN : REP.LRED, 4);
@@ -21260,6 +21326,10 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Fast break points — division rank", offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (fbRank) rankPill(offX + 8, y + 32, `#${fbRank.rank}`, `of ${fbRank.total} teams`); else text("Not enough LiveStats data.", offX + 8, y + 32, { size: 7.5, color: REP.MUTE });
+  // DEBUG TEMPORAIRE (à retirer dès qu'on a la réponse) : demandé par l'utilisateur, qui voit un
+  // classement "sur 20" alors que "les 25 équipes ont un lien LiveStat" — pour savoir SANS deviner
+  // lesquelles des équipes chargées (D.all) n'ont pas de fbPts calculé (donc exclues du rang).
+  { const missFb = Object.keys(D.all).filter(n => D.all[n].stats.fbPts === undefined); text(`DEBUG fbPts manquant (${missFb.length}/${Object.keys(D.all).length}) : ${missFb.join(", ") || "aucune"}`, offX + 8, y + 44, { size: 5, color: REP.RED, maxW: colW - 16 }); }
   text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
   // petit texte sous l'autre.
@@ -22524,34 +22594,51 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
         }
       }
       setRosterMsg(added + " player" + (added === 1 ? "" : "s") + " added, " + photos + " photo" + (photos === 1 ? "" : "s") + " updated.");
-    } catch (err) { setRosterMsg(err.message || "FFBB sync failed."); }
-    setRosterBusy(false);
+      setRosterBusy(false);
+      return true;
+    } catch (err) {
+      setRosterMsg(err.message || "FFBB sync failed.");
+      setRosterBusy(false);
+      return false;
+    }
   }
   // Demandé ("je n'aimerais plus avoir à appuyer sur Sync roster, que le bouton n'existe plus,
-  // qu'il soit rechargé naturellement tous les x temps") puis ("je ne veux pas avoir à aller sur
-  // Individual non plus, je vais sur une équipe, je clique sur l'export et c'est déjà à jour") :
-  // ensureRosterFresh() est la même logique de fraîcheur (24h), appelée à deux endroits —
-  // automatiquement en tâche de fond dès qu'une équipe est sélectionnée (quel que soit le sous-
-  // onglet affiché), ET juste avant chaque export PDF (ci-dessous), pour GARANTIR des données à
-  // jour au moment du clic sur "Export", sans jamais devoir ouvrir "Individual" à la main.
+  // qu'il soit rechargé naturellement tous les x temps") puis, en sens inverse ("je préfère que
+  // ce moment qui vérifie les 24h, ce soit simplement le moment où je sélectionne l'équipe") :
+  // ensureRosterFresh() ne tourne QU'à la sélection d'équipe (effet ci-dessous), plus du tout à
+  // l'export.
+  // BUG RÉEL CORRIGÉ (signalé : "les photos sont toujours noires" malgré le détourage automatique
+  // ajouté dans syncFfbbRoster) : la clé de fraîcheur "ffbb_roster_last_sync:<équipe>" avait déjà
+  // été posée par un sync EFFECTUÉ AVANT ce correctif (lors des tests précédents, dans les 24h) —
+  // donc le nouveau code de détourage n'avait tout simplement jamais encore tourné sur ce roster,
+  // quel que soit le nombre de fois où l'équipe était resélectionnée. On change le nom de la clé
+  // ("_v2") pour forcer un premier sync frais après ce déploiement. Deuxième bug lié : la date de
+  // dernier sync était enregistrée même quand syncFfbbRoster() avait échoué (ou n'avait rien pu
+  // faire), bloquant alors tout nouvel essai pendant 24h ; syncFfbbRoster() renvoie maintenant
+  // true/false et seule une réussite met à jour la date.
   const FFBB_ROSTER_AUTO_SYNC_MS = 24 * 60 * 60 * 1000;
   async function ensureRosterFresh(team) {
     if (!team) return;
-    const key = "ffbb_roster_last_sync:" + team;
+    const key = "ffbb_roster_last_sync_v2:" + team;
     const last = await storeGet(key);
     if (last && Date.now() - last < FFBB_ROSTER_AUTO_SYNC_MS) return;
-    await syncFfbbRoster();
-    await storeSet(key, Date.now());
+    const ok = await syncFfbbRoster();
+    if (ok) await storeSet(key, Date.now());
   }
+  // BUG RÉEL CORRIGÉ (signalé : "j'ai des doublons" après la synchro auto) : cet effet et le
+  // chargement des joueurs (useScoutingReport → load()) démarrent TOUS LES DEUX à la sélection
+  // d'une équipe. Si la synchro FFBB partait avant la fin de ce chargement, elle lisait encore
+  // report.players = [] et recréait chaque joueur en double. On attend maintenant explicitement
+  // la fin du chargement (report.loading === false) avant de lancer la synchro.
   useEffect(() => {
-    if (!selectedTeam) return;
+    if (!selectedTeam || report.loading) return;
     let cancelled = false;
     const run = () => { if (!cancelled) ensureRosterFresh(selectedTeam); };
     run();
     const id = setInterval(run, 60 * 60 * 1000); // revérifie toutes les heures (session longue)
     return () => { cancelled = true; clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTeam]);
+  }, [selectedTeam, report.loading]);
 
   async function handleLogoUpload(e) {
     const file = e.target.files[0];
