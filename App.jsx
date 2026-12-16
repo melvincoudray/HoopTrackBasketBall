@@ -24572,11 +24572,16 @@ async function fetchNm1ClassicTeams() {
     // explicites pour ces cas connus (clé = nom FFBB "Classic" normalisé → nom(s) LiveStats
     // normalisé(s) ; la variante LiveStats avec 2 orthographes différentes de "Boulogne" selon les
     // matchs est couverte par les deux).
+    // "SCABB" (nom FFBB très abrégé) = "Saint-Chamond Andrézieux-Bouthéon Basket" (fusion de 2
+    // clubs de la Loire en 2024) — confirmé via le site du club (lejournaldesentreprises.com) ;
+    // sa clé LiveStats ("saintchamondandrezieuxboutheonbasket") était déjà dans la liste de debug,
+    // juste jamais reliée à "SCABB" faute de sous-chaîne commune.
     const LIVESTAT_NAME_ALIASES = {
       aurorevitrebasketballnm1: ["auroredevitrebb"],
       boulognesurmer: ["boulognecotedopalebasketball", "boulognecotedoppalebasketball"],
       lessablesdolonne: ["lessablesvendeebasket"],
       salondeprovence: ["payssalonaisbasket13"],
+      scabb: ["saintchamondandrezieuxboutheonbasket"],
     };
     const lsList = Object.entries(ls);
     teams.forEach(t => {
