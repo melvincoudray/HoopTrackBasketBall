@@ -11438,7 +11438,11 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
   const top3 = ranked.slice(0, 3);
   const rest = ranked.slice(3);
   const podiumSlots = [top3[1], top3[0], top3[2]]; // ordre visuel : argent, or, bronze
-  const podiumHeights = [62, 84, 48];
+  // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "le Total du 3ème est un peu coupé") : la bande
+  // bronze (et dans une moindre mesure argent) a une hauteur FIXE trop juste pour contenir le
+  // médaillon + "% (fraction)" + "TOTAL" depuis l'ajout de la fraction — le contenu dépassait la
+  // bande et se retrouvait visuellement chevauché par ce qui suit. Bandes rehaussées en conséquence.
+  const podiumHeights = [70, 84, 62];
 
   // Nombre de colonnes pour le reste du classement : plus il y a de joueurs, plus on compacte en
   // colonnes pour tenir sur une seule page (photos de podium agrandies = moins de place
