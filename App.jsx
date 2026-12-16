@@ -11451,17 +11451,20 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
   return (
     <div style={{ width: 900, background: "#ffffff", color: "#1A1D24", fontFamily: "-apple-system, Segoe UI, Arial, sans-serif", display: "flex", flexDirection: "column" }}>
       {/* En-tête */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 32px 11px", borderBottom: "2px solid #E3E6EA" }}>
+      {/* Demandé par l'utilisateur ("comme pour l'ancien export, appuie les traits") : mêmes
+          bordures/traits plus marqués que sur le Player Handout PDF, transposés ici en CSS
+          (épaisseurs légèrement augmentées partout dans ce composant). */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 32px 11px", borderBottom: "3px solid #C7CCD3" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
           {teamLogo
             // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "le logo de club est également
             // aplati") : même cause que pour les photos de joueur — object-fit n'est pas respecté
             // par html2canvas. On dimensionne l'image elle-même (max-width/height + auto) dans un
             // conteneur centré, pour préserver son ratio d'origine au lieu de l'étirer en carré.
-            ? <div style={{ width: 38, height: 38, borderRadius: 10, background: "#F6F7F9", border: "1px solid #E3E6EA", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", flexShrink: 0 }}>
+            ? <div style={{ width: 38, height: 38, borderRadius: 10, background: "#F6F7F9", border: "1.5px solid #B9BFC7", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", flexShrink: 0 }}>
                 <img data-sharp-image="true" src={teamLogo} alt="" style={{ maxWidth: "100%", maxHeight: "100%", width: "auto", height: "auto", display: "block" }} />
               </div>
-            : <div style={{ width: 38, height: 38, borderRadius: 10, background: "#F6F7F9", border: "1px solid #E3E6EA", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, color: "#9A6B00", fontSize: 14, fontFamily: "ui-monospace, monospace" }}>{(teamName || "Team").slice(0, 2).toUpperCase()}</div>}
+            : <div style={{ width: 38, height: 38, borderRadius: 10, background: "#F6F7F9", border: "1.5px solid #B9BFC7", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, color: "#9A6B00", fontSize: 14, fontFamily: "ui-monospace, monospace" }}>{(teamName || "Team").slice(0, 2).toUpperCase()}</div>}
           <div>
             <div style={{ fontSize: 17, fontWeight: 800, color: "#1A1D24", lineHeight: 1.1 }}>{teamName || "Team"}</div>
             <div style={{ fontSize: 8.5, letterSpacing: "0.07em", textTransform: "uppercase", color: "#8B93A1", fontWeight: 700, marginTop: 2, maxWidth: 560 }}>{scopeLabel}</div>
@@ -11493,7 +11496,7 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                     <div key={cat.key} style={{
                       textAlign: "center",
                       background: rank === 1 ? catTints[ci % catTints.length] : "#F6F7F9",
-                      border: `1px solid ${rank === 1 ? catColors[ci % catColors.length] : "#E3E6EA"}`,
+                      border: `1.5px solid ${rank === 1 ? catColors[ci % catColors.length] : "#B9BFC7"}`,
                       borderRadius: rank === 1 ? 8 : 7, padding: rank === 1 ? "5px 9px" : "4px 8px", minWidth: rank === 1 ? 44 : 40, fontFamily: "ui-monospace, monospace",
                     }}>
                       <div style={{ display: "flex", alignItems: "baseline", justifyContent: "center", gap: 3 }}>
@@ -11504,7 +11507,7 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                     </div>
                   ))}
                 </div>
-                <div style={{ width: "100%", height, borderRadius: "10px 10px 0 0", background: `linear-gradient(180deg, ${m.bandFrom} 0%, ${m.bandTo} 100%)`, border: `${rank === 1 ? 1.5 : 1}px solid ${m.ring}`, borderBottom: "none", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-start", paddingTop: rank === 1 ? 9 : rank === 2 ? 7 : 6 }}>
+                <div style={{ width: "100%", height, borderRadius: "10px 10px 0 0", background: `linear-gradient(180deg, ${m.bandFrom} 0%, ${m.bandTo} 100%)`, border: `${rank === 1 ? 2.5 : 2}px solid ${m.ring}`, borderBottom: "none", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-start", paddingTop: rank === 1 ? 9 : rank === 2 ? 7 : 6 }}>
                   <svg width={medalSize} height={medalSize} viewBox="0 0 100 100" style={{ marginBottom: rank === 1 ? 4 : rank === 2 ? 3 : 2 }}>
                     <defs><linearGradient id={`contest-medal-${rank}`} x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor={m.grad[0]} /><stop offset="1" stopColor={m.grad[1]} /></linearGradient></defs>
                     <path d="M50 6 90 28V72L50 94 10 72V28Z" fill={`url(#contest-medal-${rank})`} stroke={m.stroke} strokeWidth="4" />
@@ -11521,7 +11524,7 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
           })}
         </div>
       )}
-      {top3.length > 0 && <div style={{ height: 2, background: "#E3E6EA", margin: "0 32px" }} />}
+      {top3.length > 0 && <div style={{ height: 3, background: "#C7CCD3", margin: "0 32px" }} />}
 
       {/* Reste du classement (4e et suivants) — demandé par l'utilisateur : pas de saut de page à
           l'export, donc on compacte en 2 ou 3 colonnes selon le nombre de joueurs plutôt que de
@@ -11531,7 +11534,7 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
           {restCols.map((col, colIdx) => (
             <div key={colIdx} style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
               {col.map(({ p, rank }) => (
-                <div key={p.id} data-no-split="true" style={{ display: "flex", alignItems: "center", gap: 8, background: "linear-gradient(135deg, #FFE9BE 0%, #FFD27A 100%)", border: "1px solid #E8960C", borderRadius: 8, padding: "6px 10px" }}>
+                <div key={p.id} data-no-split="true" style={{ display: "flex", alignItems: "center", gap: 8, background: "linear-gradient(135deg, #FFE9BE 0%, #FFD27A 100%)", border: "1.5px solid #B86F00", borderRadius: 8, padding: "6px 10px" }}>
                   <div style={{ width: 16, textAlign: "center", color: "#5C3A00", fontWeight: 700, fontSize: 11, fontFamily: "ui-monospace, monospace", flexShrink: 0 }}>{rank}</div>
                   <PlayerAvatar playerName={p.name} size={32} exportSafe />
                   <div style={{ flex: 1, minWidth: 0 }}>
