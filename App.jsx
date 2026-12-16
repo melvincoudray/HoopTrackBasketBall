@@ -11541,16 +11541,23 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                     <div style={{ fontWeight: 700, fontSize: 11, color: "#1A1300", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</div>
                     {p.position && <div style={{ fontSize: 8, color: "#5C3A00", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.position}</div>}
                   </div>
-                  <div style={{ display: "flex", gap: 9, flexShrink: 0 }}>
+                  {/* BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "ça dépasse et devient
+                      illisible") : en colonnes de 3 (6+ joueurs restants), il n'y a pas assez de
+                      largeur pour "% (fraction)" sur UNE ligne dans chaque cellule — le pire cas
+                      ("100% 605/942") débordait du cadre. Les totaux sont donc empilés en 2
+                      lignes étroites (comme avant l'ajout des fractions) plutôt qu'accolés sur une
+                      seule ligne large — SANS coût de hauteur : l'avatar (32px) reste l'élément le
+                      plus haut de la ligne, donc le classement tient toujours sur une seule page. */}
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                     {categories.map((cat, ci) => (
-                      <div key={cat.key} style={{ width: 62, textAlign: "right", display: "flex", alignItems: "baseline", justifyContent: "flex-end", gap: 3 }}>
-                        <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 10, fontWeight: 700, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</span>
-                        <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 7, fontWeight: 600, color: "#5C3A00" }}>{fracOf(p.stats, cat.key)}</span>
+                      <div key={cat.key} style={{ width: 38, textAlign: "right" }}>
+                        <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 10, fontWeight: 700, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</div>
+                        <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 6.5, fontWeight: 600, color: "#5C3A00" }}>{fracOf(p.stats, cat.key)}</div>
                       </div>
                     ))}
-                    <div style={{ width: 66, textAlign: "right", display: "flex", alignItems: "baseline", justifyContent: "flex-end", gap: 3 }}>
-                      <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, fontWeight: 800, color: "#1A1300" }}>{pctOf(p.stats, "total")}</span>
-                      <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 7, fontWeight: 700, color: "#5C3A00" }}>{fracOf(p.stats, "total")}</span>
+                    <div style={{ width: 40, textAlign: "right" }}>
+                      <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, fontWeight: 800, color: "#1A1300" }}>{pctOf(p.stats, "total")}</div>
+                      <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 6.5, fontWeight: 700, color: "#5C3A00" }}>{fracOf(p.stats, "total")}</div>
                     </div>
                   </div>
                 </div>
