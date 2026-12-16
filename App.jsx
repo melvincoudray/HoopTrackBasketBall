@@ -21375,22 +21375,6 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
   text("Fast break points — division rank", offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (fbRank) rankPill(offX + 8, y + 32, `#${fbRank.rank}`, `of ${fbRank.total} teams`); else text("Not enough LiveStats data.", offX + 8, y + 32, { size: 7.5, color: REP.MUTE });
-  // DEBUG TEMPORAIRE (à retirer dès qu'on a la réponse) : demandé par l'utilisateur, qui voit un
-  // classement "sur 20" alors que "les 25 équipes ont un lien LiveStat" — pour savoir SANS deviner
-  // lesquelles des équipes chargées (D.all) n'ont pas de fbPts calculé (donc exclues du rang).
-  {
-    const missFb = Object.keys(D.all).filter(n => D.all[n].stats.fbPts === undefined);
-    text(`DEBUG fbPts manquant (${missFb.length}/${Object.keys(D.all).length}) : ${missFb.join(", ") || "aucune"}`, offX + 8, y + 44, { size: 5, color: REP.RED, maxW: colW - 16 });
-    const dbg = await storeGet("debug_fbpts_unmatched");
-    if (dbg) text(`DEBUG clés LiveStats dispo (${dbg.lsKeys.length}) : ${dbg.lsKeys.join(", ")}`, offX + 8, y + 51, { size: 5, color: REP.RED, maxW: colW - 16 });
-    // DEBUG TEMPORAIRE : l'utilisateur pense que "notre équipe" apparaît 2 fois dans D.all (une
-    // fois injectée via ourStats/ourName, une fois via "teams" sous un autre nom type "Vitré" non
-    // reconnu par teamsNoSelf) — ce qui, si vrai, fausserait aussi le "/25" de Possessions/ORTG/
-    // DRTG (25 équipes affichées mais seulement 24 réellement distinctes). On liste ici tout nom
-    // du pool contenant "vitre" pour vérifier SANS deviner.
-    const vitreLike = Object.keys(D.all).filter(n => normTag(n).includes("vitre"));
-    text(`DEBUG total D.all=${Object.keys(D.all).length} · noms "vitré" dans le pool (${vitreLike.length}) : ${vitreLike.join(" | ") || "aucun"}`, offX + 8, y + 58, { size: 5, color: REP.RED, maxW: colW - 16 });
-  }
   text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
   // petit texte sous l'autre.
@@ -24611,14 +24595,6 @@ async function fetchNm1ClassicTeams() {
       const hit = ls[tn] || (aliasKeys && aliasKeys.map(k => ls[k]).find(Boolean)) || lsList.find(([k]) => k.includes(tn) || tn.includes(k));
       if (hit) t.stats = { ...t.stats, ...(Array.isArray(hit) ? hit[1] : hit) };
     });
-    // DEBUG TEMPORAIRE (à retirer une fois le vrai motif identifié) : pour chaque équipe NM1
-    // "Classic" dont le rapprochement a échoué, on garde les clés LiveStats réellement disponibles
-    // (pour voir SANS deviner si c'est "aucune donnée LiveStats du tout pour cette équipe" ou "la
-    // donnée existe mais le nom est trop différent pour matcher").
-    try {
-      const unmatched = teams.filter(t => t.stats.fbPts === undefined).map(t => t.name);
-      await storeSet("debug_fbpts_unmatched", { unmatched, lsKeys: lsList.map(([k]) => k), at: Date.now() });
-    } catch { /* debug seulement, jamais bloquant */ }
     // BUG RÉEL CORRIGÉ (signalé : "pourquoi 24 équipes ?" — c'était en fait NOTRE équipe à qui il
     // manquait "Fast break points" etc., pas un problème de comptage) : "ourStats" (stats de NOTRE
     // équipe dans le Scouting Report) vient du suivi Advanced local (nos matchs codés) et n'a
