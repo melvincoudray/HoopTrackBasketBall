@@ -24564,10 +24564,25 @@ async function fetchNm1ClassicTeams() {
     // (ex. "Chartres") — une égalité stricte sur normTag() ne matchait donc JAMAIS. On tolère maintenant
     // que l'un des deux noms normalisés contienne l'autre, comme fait déjà ailleurs pour rapprocher des
     // noms venant de sources différentes.
+    // BUG RÉEL CORRIGÉ (signalé : "Fast break points" manquant pour certaines équipes malgré un
+    // lien LiveStats existant) : identifié via debug (clés LiveStats réellement reçues) que, pour
+    // 4 équipes précises, même le rapprochement souple échoue — le nom LiveStats et le nom FFBB
+    // "Classic" ne partagent pas une sous-chaîne commune assez longue (ex. "Boulogne-sur-Mer" vs
+    // "Boulogne Côte d'Opale Basket-ball" : même club, aucune sous-chaîne commune utile). Alias
+    // explicites pour ces cas connus (clé = nom FFBB "Classic" normalisé → nom(s) LiveStats
+    // normalisé(s) ; la variante LiveStats avec 2 orthographes différentes de "Boulogne" selon les
+    // matchs est couverte par les deux).
+    const LIVESTAT_NAME_ALIASES = {
+      aurorevitrebasketballnm1: ["auroredevitrebb"],
+      boulognesurmer: ["boulognecotedopalebasketball", "boulognecotedoppalebasketball"],
+      lessablesdolonne: ["lessablesvendeebasket"],
+      salondeprovence: ["payssalonaisbasket13"],
+    };
     const lsList = Object.entries(ls);
     teams.forEach(t => {
       const tn = normTag(t.name);
-      const hit = ls[tn] || lsList.find(([k]) => k.includes(tn) || tn.includes(k));
+      const aliasKeys = LIVESTAT_NAME_ALIASES[tn];
+      const hit = ls[tn] || (aliasKeys && aliasKeys.map(k => ls[k]).find(Boolean)) || lsList.find(([k]) => k.includes(tn) || tn.includes(k));
       if (hit) t.stats = { ...t.stats, ...(Array.isArray(hit) ? hit[1] : hit) };
     });
     // DEBUG TEMPORAIRE (à retirer une fois le vrai motif identifié) : pour chaque équipe NM1
