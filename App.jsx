@@ -6345,6 +6345,25 @@ function computeReboundContestStats(events, playerNames, categories = DEFAULT_RE
   return out;
 }
 
+// Demandé par l'utilisateur ("un camembert montrant le nombre de possessions avec 4 Tagg à 2
+// Pts, 3, 2, 1, 0") : vision COLLECTIVE, pas par joueur — pour une catégorie donnée (ex. "tag"),
+// répartition des POSSESSIONS (événements) selon le nombre de joueurs ayant obtenu les 2 points
+// (le maximum) sur cette possession précise. maxPlayers borne le nombre de buckets (4 pour
+// Tagg, 5 pour Box Out, demandé explicitement par l'utilisateur) ; un éventuel surplus est
+// regroupé dans le dernier bucket plutôt que de créer des colonnes supplémentaires imprévues.
+function possess2ptsDistribution(events, categoryKey, maxPlayers) {
+  const counts = new Array(maxPlayers + 1).fill(0); // index n = possessions avec n joueurs à 2 pts
+  for (const ev of events) {
+    if (ev.categoryKey !== categoryKey) continue;
+    const n = Object.values(ev.scores || {}).filter(v => v === 2).length;
+    counts[Math.min(n, maxPlayers)]++;
+  }
+  // Ordre d'affichage demandé : du plus haut nombre de joueurs au plus bas (ex. 4, 3, 2, 1, 0).
+  const out = [];
+  for (let n = maxPlayers; n >= 0; n--) out.push({ n, value: counts[n] });
+  return out;
+}
+
 function parseBoxScoreFile(arrayBuffer, roster, teamName) {
   const wb = XLSX.read(arrayBuffer, { type: "array" });
   // On cherche la feuille la plus plausible : celle qui contient le plus de noms de joueurs du roster.
@@ -11594,6 +11613,17 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
     return { ...catTotals, total: { earned: grandEarned, possible: grandPossible, pct: grandPossible > 0 ? (100 * grandEarned) / grandPossible : null } };
   }, [ranked, categories]);
 
+  // Demandé par l'utilisateur : deux camemberts "vision collective" (par possession, pas par
+  // joueur) — Tagg jusqu'à 4 joueurs à 2 pts, Box Out jusqu'à 5 joueurs à 2 pts, chacun affiché
+  // seulement si la catégorie correspondante existe encore (le coach peut l'avoir retirée dans
+  // Settings — voir ReboundContestSettings, qui ne permet jamais de changer la "key").
+  const PIE5 = ["#1F9D6B", TEAL, AMBER, "#E4581C", RED];
+  const PIE6 = ["#1F9D6B", TEAL, "#5CB3E0", AMBER, "#E4581C", RED];
+  const tagCat = categories.find(c => c.key === "tag");
+  const boxOutCat = categories.find(c => c.key === "boxOut");
+  const tagDist = useMemo(() => tagCat ? possess2ptsDistribution(allEvents, "tag", 4).map((d, i) => ({ name: `${d.n} player${d.n !== 1 ? "s" : ""}`, value: d.value, color: PIE5[i] })) : null, [allEvents, tagCat]);
+  const boxOutDist = useMemo(() => boxOutCat ? possess2ptsDistribution(allEvents, "boxOut", 5).map((d, i) => ({ name: `${d.n} player${d.n !== 1 ? "s" : ""}`, value: d.value, color: PIE6[i] })) : null, [allEvents, boxOutCat]);
+
   if (loading) return <div style={{ color: "#5C6470", fontSize: 13 }}>Loading…</div>;
   if (!index.length) return <EmptyState text={`No ${tabName} session imported yet — import one from the 'Import' tab.`} />;
 
@@ -11727,6 +11757,16 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Demandé par l'utilisateur : camemberts "répartition collective" — par possession (pas
+          par joueur), combien de fois 4, 3, 2, 1 ou 0 joueurs ont été taggés à 2 pts (Tagg), et
+          même chose jusqu'à 5 joueurs pour Box Out. */}
+      {(tagDist || boxOutDist) && (
+        <div style={{ marginTop: 24, display: "flex", gap: 16, flexWrap: "wrap" }}>
+          {tagDist && <DonutCard title={`${tagCat.label} — players at 2 pts per possession`} data={tagDist} unit="poss." />}
+          {boxOutDist && <DonutCard title={`${boxOutCat.label} — players at 2 pts per possession`} data={boxOutDist} unit="poss." />}
         </div>
       )}
 
