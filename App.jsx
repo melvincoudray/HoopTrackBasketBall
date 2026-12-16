@@ -11496,8 +11496,10 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                       border: `1px solid ${rank === 1 ? catColors[ci % catColors.length] : "#E3E6EA"}`,
                       borderRadius: rank === 1 ? 8 : 7, padding: rank === 1 ? "5px 9px" : "4px 8px", minWidth: rank === 1 ? 44 : 40, fontFamily: "ui-monospace, monospace",
                     }}>
-                      <div style={{ fontWeight: 800, fontSize: rank === 1 ? 13.5 : 12.5, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</div>
-                      <div style={{ fontSize: rank === 1 ? 7 : 6.5, color: "#8B93A1", fontFamily: "ui-monospace, monospace", fontWeight: 600 }}>{fracOf(p.stats, cat.key)}</div>
+                      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "center", gap: 3 }}>
+                        <span style={{ fontWeight: 800, fontSize: rank === 1 ? 13.5 : 12.5, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</span>
+                        <span style={{ fontSize: rank === 1 ? 7 : 6.5, color: "#8B93A1", fontWeight: 600 }}>{fracOf(p.stats, cat.key)}</span>
+                      </div>
                       <div style={{ fontSize: rank === 1 ? 7 : 6.5, color: "#8B93A1", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
                     </div>
                   ))}
@@ -11508,8 +11510,10 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                     <path d="M50 6 90 28V72L50 94 10 72V28Z" fill={`url(#contest-medal-${rank})`} stroke={m.stroke} strokeWidth="4" />
                     <text x="50" y={rank === 1 ? 66 : 64} textAnchor="middle" fontSize={rank === 1 ? 44 : rank === 2 ? 40 : 38} fontWeight="800" fill={m.text} fontFamily="Arial">{rank}</text>
                   </svg>
-                  <div style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 17.5 : rank === 2 ? 15 : 13.5, fontWeight: 800, color: m.totalColor }}>{pctOf(p.stats, "total")}</div>
-                  <div style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 8 : 7, fontWeight: 700, color: m.totalColor, opacity: 0.75 }}>{fracOf(p.stats, "total")}</div>
+                  <div style={{ display: "flex", alignItems: "baseline", gap: 4 }}>
+                    <span style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 17.5 : rank === 2 ? 15 : 13.5, fontWeight: 800, color: m.totalColor }}>{pctOf(p.stats, "total")}</span>
+                    <span style={{ fontFamily: "ui-monospace, monospace", fontSize: rank === 1 ? 8 : 7, fontWeight: 700, color: m.totalColor, opacity: 0.75 }}>{fracOf(p.stats, "total")}</span>
+                  </div>
                   <div style={{ fontSize: rank === 1 ? 7.5 : 6.5, color: m.labelColor, textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 700 }}>Total</div>
                 </div>
               </div>
@@ -11536,14 +11540,14 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                   </div>
                   <div style={{ display: "flex", gap: 9, flexShrink: 0 }}>
                     {categories.map((cat, ci) => (
-                      <div key={cat.key} style={{ width: 32, textAlign: "right" }}>
-                        <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 10, fontWeight: 700, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</div>
-                        <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 6.5, fontWeight: 600, color: "#5C3A00" }}>{fracOf(p.stats, cat.key)}</div>
+                      <div key={cat.key} style={{ width: 62, textAlign: "right", display: "flex", alignItems: "baseline", justifyContent: "flex-end", gap: 3 }}>
+                        <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 10, fontWeight: 700, color: catColors[ci % catColors.length] }}>{pctOf(p.stats, cat.key)}</span>
+                        <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 7, fontWeight: 600, color: "#5C3A00" }}>{fracOf(p.stats, cat.key)}</span>
                       </div>
                     ))}
-                    <div style={{ width: 34, textAlign: "right" }}>
-                      <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, fontWeight: 800, color: "#1A1300" }}>{pctOf(p.stats, "total")}</div>
-                      <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 6.5, fontWeight: 700, color: "#5C3A00" }}>{fracOf(p.stats, "total")}</div>
+                    <div style={{ width: 66, textAlign: "right", display: "flex", alignItems: "baseline", justifyContent: "flex-end", gap: 3 }}>
+                      <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, fontWeight: 800, color: "#1A1300" }}>{pctOf(p.stats, "total")}</span>
+                      <span style={{ fontFamily: "ui-monospace, monospace", fontSize: 7, fontWeight: 700, color: "#5C3A00" }}>{fracOf(p.stats, "total")}</span>
                     </div>
                   </div>
                 </div>
@@ -11559,15 +11563,19 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
         <div style={{ fontWeight: 800, fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.07em", color: "#1A1300", flex: 1 }}>Team Total — All Players Combined</div>
         <div style={{ display: "flex", gap: 16 }}>
           {categories.map((cat, ci) => (
-            <div key={cat.key} style={{ textAlign: "center", minWidth: 42, fontFamily: "ui-monospace, monospace" }}>
-              <div style={{ fontWeight: 800, fontSize: 14, color: "#1A1300" }}>{pctOf(teamTotal, cat.key)}</div>
-              <div style={{ fontSize: 7, color: "#5C3A00", opacity: 0.8, fontWeight: 600 }}>{fracOf(teamTotal, cat.key)}</div>
+            <div key={cat.key} style={{ textAlign: "center", minWidth: 56, fontFamily: "ui-monospace, monospace" }}>
+              <div style={{ display: "flex", alignItems: "baseline", justifyContent: "center", gap: 4 }}>
+                <span style={{ fontWeight: 800, fontSize: 14, color: "#1A1300" }}>{pctOf(teamTotal, cat.key)}</span>
+                <span style={{ fontSize: 7, color: "#5C3A00", opacity: 0.8, fontWeight: 600 }}>{fracOf(teamTotal, cat.key)}</span>
+              </div>
               <div style={{ fontSize: 6.5, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>{cat.label}</div>
             </div>
           ))}
-          <div style={{ textAlign: "center", minWidth: 46, fontFamily: "ui-monospace, monospace" }}>
-            <div style={{ fontWeight: 900, fontSize: 15, color: "#1A1300" }}>{pctOf(teamTotal, "total")}</div>
-            <div style={{ fontSize: 7, color: "#5C3A00", opacity: 0.85, fontWeight: 700 }}>{fracOf(teamTotal, "total")}</div>
+          <div style={{ textAlign: "center", minWidth: 60, fontFamily: "ui-monospace, monospace" }}>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "center", gap: 4 }}>
+              <span style={{ fontWeight: 900, fontSize: 15, color: "#1A1300" }}>{pctOf(teamTotal, "total")}</span>
+              <span style={{ fontSize: 7, color: "#5C3A00", opacity: 0.85, fontWeight: 700 }}>{fracOf(teamTotal, "total")}</span>
+            </div>
             <div style={{ fontSize: 6.5, color: "#5C3A00", textTransform: "uppercase", fontWeight: 700 }}>Total</div>
           </div>
         </div>
