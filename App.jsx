@@ -19279,6 +19279,89 @@ const SCOUT_STAT_DEF = {
   oIn: "opponent steals per game", oCt: "opponent blocks per game", oFte: "opponent fouls per game",
   fo: "offensive fouls per game",
 };
+// Demandé ("je voudrais la même chose mais avec un autre bouton pour exporter en français") :
+// version française des définitions ci-dessus, mêmes clés — utilisée par le bouton d'export
+// français de la fiche "Player handout". Les NOMS de stats (SCOUT_STAT_SCHEMA.label, ex. "% TOV")
+// restent en anglais (partagés avec le reste de l'app, dont la fiche anglaise) ; seule la phrase
+// d'explication après "=" change de langue.
+const SCOUT_STAT_DEF_FR = {
+  pts: "points marqués par match", ptse: "points encaissés par match", pctv: "pourcentage de victoires",
+  pct2: "pourcentage de réussite à 2pts", pct3: "pourcentage de réussite à 3pts", pctlf: "pourcentage de réussite aux lancers francs",
+  efg: "FG% effectif (tirs à 3pts pondérés davantage)", ts: "true shooting % (lancers francs inclus)",
+  ftafga: "lancers francs obtenus par tir tenté", ro: "rebonds offensifs par match", rd: "rebonds défensifs par match",
+  rt: "rebonds totaux par match", pctro: "part des rebonds offensifs disponibles captés",
+  pctrd: "part des rebonds défensifs disponibles captés", pd: "passes décisives par match", bp: "balles perdues par match",
+  pctbp: "% de possessions terminées par une balle perdue", padbp: "ratio passes décisives / balles perdues", ct: "contres par match",
+  int: "interceptions par match", fte: "fautes par match", ortg: "points marqués pour 100 possessions",
+  drtg: "points encaissés pour 100 possessions", nrtg: "net rating (ORTG moins DRTG)",
+  dPct2: "% à 2pts concédé aux adversaires", dPct3: "% à 3pts concédé aux adversaires", dEfg: "FG% effectif concédé aux adversaires",
+  dPctbp: "taux de balles perdues forcées à l'adversaire", dFtafga: "lancers francs concédés par tir adverse",
+  oPctro: "part des rebonds offensifs captés par l'adversaire", oRo: "rebonds offensifs adverses par match",
+  oRt: "rebonds totaux adverses par match", oBp: "balles perdues adverses par match", poss: "possessions par match (rythme)",
+  t2: "tirs à 2pts tentés par match", t3: "tirs à 3pts tentés par match", pct3poss: "tirs à 3pts tentés pour 100 possessions",
+  fbPts: "points en contre-attaque par match", fbPtsPct: "part des points marqués en contre-attaque",
+  scPts: "points en 2e chance par match", scPtsPct: "part des points marqués en 2e chance",
+  toPts: "points marqués après balle perdue adverse", toPtsPct: "part des points marqués après balle perdue adverse",
+  benchPts: "points du banc par match", benchPtsPct: "part des points marqués par le banc",
+  paintPts: "points marqués dans la raquette", paintPtsPct: "part des points marqués dans la raquette",
+  pctpad: "part des paniers marqués sur passe décisive", pct3tst: "part des tirs tentés qui sont à 3pts",
+  blk100: "contres pour 100 possessions", stl100: "interceptions pour 100 possessions",
+  oLft: "lancers francs tentés par l'adversaire par match", oR2: "paniers à 2pts marqués par l'adversaire par match", oT2: "tirs à 2pts tentés par l'adversaire par match",
+  oR3: "paniers à 3pts marqués par l'adversaire par match", oT3: "tirs à 3pts tentés par l'adversaire par match", oPd: "passes décisives adverses par match",
+  oIn: "interceptions adverses par match", oCt: "contres adverses par match", oFte: "fautes adverses par match",
+  fo: "fautes offensives par match",
+};
+// Textes fixes de la fiche "Player handout" (pas les données : noms de joueurs, de plays, de tags
+// de catégorie — ceux-là restent tels que le coach les a saisis, quelle que soit la langue). "en"
+// = fiche historique (inchangée) ; "fr" = nouveau bouton d'export demandé par l'utilisateur.
+const HP_I18N = {
+  en: {
+    header: "SCOUTING HANDOUT — PLAYER COPY", recentForm: "RECENT FORM — LAST 5", noRecentGames: "No recent games synced.",
+    standings: poule => poule ? `STANDINGS — ${poule.toUpperCase()}` : "STANDINGS", noStanding: "No standing synced.",
+    firstLeg: "FIRST LEG", noFirstLeg: "No first leg found yet.", win: "Win", loss: "Loss",
+    teamStats: "Team stats", vs: name => `vs ${name}`, us: v => `us: ${v}`,
+    statsLegend: "Poss. = ball possessions/game  ·  ORTG = points scored per 100 poss. (higher = better)  ·  DRTG = points allowed per 100 poss. (lower = better)",
+    strengths: "STRENGTHS (division rank)", weaknesses: "WEAKNESSES (division rank)", noneInRange: "None in range.",
+    offensivePlaystyle: "Offensive playstyle", defensivePlaystyle: "Defensive playstyle",
+    fastBreakRank: "Fast break points — division rank", notEnoughLivestats: "Not enough LiveStats data.", ofTeams: n => `of ${n} teams`,
+    secondThirdDef: "2nd & 3rd most used defense (zone/man type)", notEnoughData: "Not enough data.",
+    mostUsedPlay: "Most used play", playHeader: (label, freq, ppp) => `${label} — ${freq}%/poss. · ${ppp} ppp`,
+    noDiagram: "No diagram linked", diagramsCount: n => `${n} diagrams`, notEnoughPlays: "Not enough coded Plays data.",
+    screenCoverages: "Most used screen coverages (freq. · not success rate)", screenSpacings: "Most used screen spacings (frequency)",
+    mostEfficient: label => `Most efficient: ${label}`, spacingsAgainst: "Most efficient spacings against them",
+    highVolumeNote: "(high volume · 3 games scouted)", possCount: n => `${n} poss.`, notEnoughVolume: "Not enough volume yet.",
+    postupDef: "Most common post-up defense", pctOfPostups: pct => `${pct}% of post-ups`,
+    noPostDefenseTag: 'No "Post Defense" category tag set yet (Settings).',
+    keyPlayers: "Key players", top3Scorers: "top 3 scorers", ptsPerGame: v => `${v} pts/game`,
+    shotChartUnavailable: "Shot chart unavailable.", noShotData1: "No LiveStats shot data", noShotData2: "for this player yet.",
+    freqSuffix: (name, pct) => `${name} ${pct}% freq.`, noPlaytype: "No playtype data tagged yet.",
+    footerBrand: "HoopTrack — Scouting Report", footerGenerated: (team, date) => `${team} · generated on ${date}`,
+    statDef: SCOUT_STAT_DEF, posLabels: { 1: "PG", 2: "SG", 3: "SF", 4: "PF", 5: "C" },
+  },
+  fr: {
+    header: "FICHE DE SCOUTING — COPIE JOUEUR", recentForm: "FORME RÉCENTE — 5 DERNIERS MATCHS", noRecentGames: "Aucun match récent synchronisé.",
+    standings: poule => poule ? `CLASSEMENT — ${poule.toUpperCase()}` : "CLASSEMENT", noStanding: "Aucun classement synchronisé.",
+    firstLeg: "MATCH ALLER", noFirstLeg: "Match aller introuvable pour l'instant.", win: "Victoire", loss: "Défaite",
+    teamStats: "Stats d'équipe", vs: name => `vs ${name}`, us: v => `nous : ${v}`,
+    statsLegend: "Poss. = possessions de balle par match  ·  ORTG = points marqués pour 100 poss. (plus haut = mieux)  ·  DRTG = points encaissés pour 100 poss. (plus bas = mieux)",
+    strengths: "FORCES (rang division)", weaknesses: "FAIBLESSES (rang division)", noneInRange: "Aucune dans la plage.",
+    offensivePlaystyle: "Style de jeu offensif", defensivePlaystyle: "Style de jeu défensif",
+    fastBreakRank: "Points en contre-attaque — rang division", notEnoughLivestats: "Pas assez de données LiveStats.", ofTeams: n => `sur ${n} équipes`,
+    secondThirdDef: "2e & 3e défenses les plus utilisées (zone/homme à homme)", notEnoughData: "Pas assez de données.",
+    mostUsedPlay: "Play le plus utilisé", playHeader: (label, freq, ppp) => `${label} — ${freq}%/poss. · ${ppp} pts/poss`,
+    noDiagram: "Aucun schéma associé", diagramsCount: n => `${n} schémas`, notEnoughPlays: "Pas assez de plays codés.",
+    screenCoverages: "Couvertures d'écran les plus utilisées (fréq. · pas le taux de réussite)", screenSpacings: "Spacings d'écran les plus utilisés (fréquence)",
+    mostEfficient: label => `Le plus efficace : ${label}`, spacingsAgainst: "Spacings les plus efficaces contre eux",
+    highVolumeNote: "(gros volume · 3 matchs scoutés)", possCount: n => `${n} poss.`, notEnoughVolume: "Pas assez de volume pour l'instant.",
+    postupDef: "Défense post-up la plus utilisée", pctOfPostups: pct => `${pct}% des post-ups`,
+    noPostDefenseTag: 'Aucun tag de catégorie "Post Defense" défini (Réglages).',
+    keyPlayers: "Joueurs clés", top3Scorers: "3 meilleurs marqueurs", ptsPerGame: v => `${v} pts/match`,
+    shotChartUnavailable: "Diagramme de tirs indisponible.", noShotData1: "Pas de données de tirs LiveStats", noShotData2: "pour ce joueur pour l'instant.",
+    freqSuffix: (name, pct) => `${name} ${pct}% fréq.`, noPlaytype: "Aucun playtype tagué pour l'instant.",
+    footerBrand: "HoopTrack — Fiche de scouting", footerGenerated: (team, date) => `${team} · générée le ${date}`,
+    statDef: SCOUT_STAT_DEF_FR, posLabels: { 1: "Meneur", 2: "Arrière", 3: "Ailier", 4: "Ailier Fort", 5: "Pivot" },
+  },
+};
 // Demandé par l'utilisateur : pour les "Scouting Report Stats" de SA PROPRE équipe (onglet Team ›
 // Advanced), afficher, à côté du rang, la moyenne du championnat pour chaque stat — moyenne de
 // cette stat sur toutes les équipes du pool fourni (mêmes équipes que le classement D/P).
@@ -21098,8 +21181,9 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
 // NOTE : le "schéma" du play le plus utilisé est un dessin générique (pas le vrai diagramme du
 // Draw/Playbook) — relier automatiquement un play à son diagramme dans un PDF demanderait de
 // reconstruire tout le moteur de dessin du Draw, hors scope ici.
-async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, players, matchFilter, onProgress }) {
+async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, players, matchFilter, onProgress, lang = "en" }) {
   const { jsPDF } = await import("jspdf");
+  const HP = HP_I18N[lang] || HP_I18N.en;
   const D = await repGatherReportData({ teamName, teams, ourStats, ourName, matchFilter, onProgress });
   const cats = currentObservationTagCategories();
   const theirPlays = D.PT.myPlays || [];
@@ -21227,9 +21311,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const cardBox = (x, yy, w, h, r = 4) => { rect(x, yy, w, h, REP.BG, r); frame(x, yy, w, h, BORDER, r); };
   const roundUp5 = n => Math.ceil(n / 5) * 5; // demandé : % de fréquence arrondis au multiple de 5 supérieur
   // Postes FFBB stockés en numéro ("1".."5", parfois combinés "2-3") — l'utilisateur veut le libellé
-  // anglais usuel (PG/SG/SF/PF/C) plutôt que le chiffre brut.
-  const POS_LABEL = { 1: "PG", 2: "SG", 3: "SF", 4: "PF", 5: "C" };
-  const posLabel = pos => String(pos || "").split("-").map(n => POS_LABEL[n.trim()] || n.trim()).filter(Boolean).join("/");
+  // usuel (PG/SG/SF/PF/C, ou leur équivalent français selon la langue d'export) plutôt que le
+  // chiffre brut.
+  const posLabel = pos => String(pos || "").split("-").map(n => HP.posLabels[n.trim()] || n.trim()).filter(Boolean).join("/");
   const sectionBand = (x, yy, w, label, sub) => {
     rect(x, yy, w, 14, NAVY, 3);
     text(label.toUpperCase(), x + 7, yy + 10, { size: 8, bold: true, color: REP.WHITE });
@@ -21256,7 +21340,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   logo(ourLogoClean, ourName, M + 16, M + 20, 16);
   text("VS", M + 42, M + 24, { size: 8, bold: true, color: REP.MUTE, align: "center" });
   logo(teamLogoClean, teamName, M + 70, M + 20, 20);
-  text("SCOUTING HANDOUT — PLAYER COPY", M + 100, M + 10, { size: 7.5, bold: true, color: REP.OR });
+  text(HP.header, M + 100, M + 10, { size: 7.5, bold: true, color: REP.OR });
   text(teamName, M + 100, M + 26, { size: 16, bold: true });
   if (D.pouleName) text(`NM1 · ${D.pouleName.toUpperCase()}`, W - M, M + 10, { size: 8, color: REP.MUTE, align: "right" });
   rect(M, M + 46, W - 2 * M, 3, NAVY);
@@ -21267,11 +21351,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   const ctx1 = M, ctx2 = M + ctxW + ctxGap, ctx3 = M + 2 * (ctxW + ctxGap);
   [ctx1, ctx2, ctx3].forEach(x => cardBox(x, ctxY, ctxW, ctxH));
   // -- forme --
-  text("RECENT FORM — LAST 5", ctx1 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
+  text(HP.recentForm, ctx1 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
   // Demandé : lecture gauche à droite → le match le plus RÉCENT doit être à gauche (inversé : la
   // liste ci-dessous est chronologique ascendante, le plus récent étant le dernier élément).
   const last5 = (D.recentGames || []).slice(-5).reverse();
-  if (!last5.length) text("No recent games synced.", ctx1 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
+  if (!last5.length) text(HP.noRecentGames, ctx1 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
   else {
     const cw = (ctxW - 16) / last5.length;
     last5.forEach((g, i) => {
@@ -21282,7 +21366,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     });
   }
   // -- classement (fenêtre de 5 autour de l'adversaire + notre ligne si hors fenêtre, comme les slides) --
-  text(D.pouleName ? `STANDINGS — ${D.pouleName.toUpperCase()}` : "STANDINGS", ctx2 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
+  text(HP.standings(D.pouleName), ctx2 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
   const st = D.st || [];
   // BUG RÉEL CORRIGÉ (demandé : ajouter "mon équipe" au mini-classement pour se situer — elle
   // n'apparaissait jamais) : la comparaison exigeait une égalité EXACTE entre "ourName" et le nom
@@ -21291,7 +21375,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // ailleurs pour le classement de poule de "My Team". On reprend ici la même comparaison souple
   // (égalité OU inclusion d'un nom dans l'autre) que pouleFor().
   const fuzzyNameEq = (a, b) => { const x = normTag(a), y = normTag(b); return x === y || x.includes(y) || y.includes(x); };
-  if (!st.length) text("No standing synced.", ctx2 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
+  if (!st.length) text(HP.noStanding, ctx2 + 8, ctxY + 34, { size: 8, color: REP.MUTE });
   else {
     const oppIdx = st.findIndex(r => fuzzyNameEq(r.name, teamName));
     let windowRows;
@@ -21312,20 +21396,20 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     });
   }
   // -- match aller --
-  text("FIRST LEG", ctx3 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
-  if (!firstLeg) text("No first leg found yet.", ctx3 + 8, ctxY + 34, { size: 8, color: REP.MUTE, maxW: ctxW - 16 });
+  text(HP.firstLeg, ctx3 + 8, ctxY + 14, { size: 7, bold: true, color: REP.MUTE });
+  if (!firstLeg) text(HP.noFirstLeg, ctx3 + 8, ctxY + 34, { size: 8, color: REP.MUTE, maxW: ctxW - 16 });
   else {
     const win = firstLeg.pf > firstLeg.pa;
     text(firstLeg.date || "", ctx3 + ctxW / 2, ctxY + 24, { size: 7, color: REP.MUTE, align: "center" });
     logo(ourLogoClean, ourName, ctx3 + 24, ctxY + 44, 11); // demandé : logos des 2 équipes de chaque côté du score
     logo(teamLogoClean, teamName, ctx3 + ctxW - 24, ctxY + 44, 11);
     text(`${firstLeg.pf} – ${firstLeg.pa}`, ctx3 + ctxW / 2, ctxY + 48, { size: 14, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
-    text(win ? "Win" : "Loss", ctx3 + ctxW / 2, ctxY + 62, { size: 7.5, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
+    text(win ? HP.win : HP.loss, ctx3 + ctxW / 2, ctxY + 62, { size: 7.5, bold: true, color: win ? REP.GRN : REP.RED, align: "center" });
   }
 
   // ============ 3. Stats d'équipe : Possessions/ORTG/DRTG + forces/faiblesses ============
   let y = ctxY + ctxH + 10;
-  y = sectionBand(M, y, W - 2 * M, "Team stats", `vs ${ourName}`) + 8;
+  y = sectionBand(M, y, W - 2 * M, HP.teamStats, HP.vs(ourName)) + 8;
   const tileW = (W - 2 * M - 16) / 3;
   // Demandé : le rang de la DIVISION (toutes les équipes scoutées, ~25) pour Possessions/ORTG/
   // DRTG, pas celui de la poule seule (~13) — même source que "Strengths and weaknesses" (rankOf).
@@ -21336,11 +21420,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     const rk = D.rankOf ? D.rankOf(key, teamName) : null;
     if (rk) text(`#${rk.rank}/${rk.total}`, x + tileW - 8, y + 12, { size: 6.5, bold: true, color: REP.OR, align: "right" });
     text(v != null ? v.toFixed(1) : "–", x + 8, y + 28, { size: 13, bold: true });
-    text(`us: ${us != null ? us.toFixed(1) : "–"}`, x + tileW - 8, y + 28, { size: 7.5, color: REP.MUTE, align: "right" });
+    text(HP.us(us != null ? us.toFixed(1) : "–"), x + tileW - 8, y + 28, { size: 7.5, color: REP.MUTE, align: "right" });
   });
   // Demandé ("cette fiche est pour les joueurs") : les joueurs ne connaissent pas forcément ces
   // sigles — courte légende sous les 3 tuiles pour leur dire ce qu'ils veulent dire.
-  text("Poss. = ball possessions/game  ·  ORTG = points scored per 100 poss. (higher = better)  ·  DRTG = points allowed per 100 poss. (lower = better)", M, y + 46, { size: 6, color: REP.MUTE, maxW: W - 2 * M });
+  text(HP.statsLegend, M, y + 46, { size: 6, color: REP.MUTE, maxW: W - 2 * M });
   y += 54;
   const swW = (W - 2 * M - 8) / 2;
   const swCol = (x, title, list, color) => {
@@ -21354,33 +21438,33 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
       text(r.label, x + 32, ry, { size: 7.3, maxW: swW - 90 });
       text(r.pct ? r.v.toFixed(1) + "%" : Number.isInteger(r.v) ? String(r.v) : r.v.toFixed(2), x + swW - 8, ry, { size: 7.3, bold: true, align: "right" });
     });
-    if (!list.length) text("None in range.", x + 8, y + 26, { size: 7.5, color: REP.MUTE });
+    if (!list.length) text(HP.noneInRange, x + 8, y + 26, { size: 7.5, color: REP.MUTE });
   };
-  swCol(M, "STRENGTHS (division rank)", strengths, REP.GRN);
-  swCol(M + swW + 8, "WEAKNESSES (division rank)", weaknesses, REP.RED);
+  swCol(M, HP.strengths, strengths, REP.GRN);
+  swCol(M + swW + 8, HP.weaknesses, weaknesses, REP.RED);
   // Demandé ("définis aussi les stats sélectionnées dans forces et faiblesses") : une courte
   // définition, mais SEULEMENT pour les stats réellement affichées sur cette fiche (pas les ~50
   // possibles) — sinon ce serait beaucoup trop long à lire pour les joueurs.
-  const swDefs = [...strengths, ...weaknesses].filter((r, i, a) => a.findIndex(x => x.key === r.key) === i).map(r => SCOUT_STAT_DEF[r.key] ? `${r.label} = ${SCOUT_STAT_DEF[r.key]}` : null).filter(Boolean);
+  const swDefs = [...strengths, ...weaknesses].filter((r, i, a) => a.findIndex(x => x.key === r.key) === i).map(r => HP.statDef[r.key] ? `${r.label} = ${HP.statDef[r.key]}` : null).filter(Boolean);
   if (swDefs.length) text(swDefs.join("  ·  "), M, y + 56, { size: 6, color: REP.MUTE, maxW: W - 2 * M });
   y += 64;
 
   // ============ 4. Playstyle offensif / défensif — alignés ligne par ligne ============
   const colGap = 10, colW = (W - 2 * M - colGap) / 2;
   const offX = M, defX = M + colW + colGap;
-  sectionBand(offX, y, colW, "Offensive playstyle"); sectionBand(defX, y, colW, "Defensive playstyle");
+  sectionBand(offX, y, colW, HP.offensivePlaystyle); sectionBand(defX, y, colW, HP.defensivePlaystyle);
   y += 14 + 6;
   const rowH = 58, rowGap = 4; // resserré un peu (gain de place pour le logo de pied de page, demandé plus gros)
   // -- ligne 1 : fast break / 2e défense --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
-  text("Fast break points — division rank", offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
-  if (fbRank) rankPill(offX + 8, y + 32, `#${fbRank.rank}`, `of ${fbRank.total} teams`); else text("Not enough LiveStats data.", offX + 8, y + 32, { size: 7.5, color: REP.MUTE });
-  text("2nd & 3rd most used defense (zone/man type)", defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  text(HP.fastBreakRank, offX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  if (fbRank) rankPill(offX + 8, y + 32, `#${fbRank.rank}`, HP.ofTeams(fbRank.total)); else text(HP.notEnoughLivestats, offX + 8, y + 32, { size: 7.5, color: REP.MUTE });
+  text(HP.secondThirdDef, defX + 8, y + 14, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : les 2 défenses écrites de la même façon (même pill/taille), l'une n'était qu'un
   // petit texte sous l'autre.
   // Demandé : plus de pourcentage de possessions sur ces pastilles, juste le type de défense.
   // Demandé : les pastilles de défense "ressortent un peu" — gris trop proche du fond, passées en bleu.
-  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, null, REP.BLUE, colW - 110); else text("Not enough data.", defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
+  if (secondDefType) rankPill(defX + 8, y + 31, secondDefType.label, null, REP.BLUE, colW - 110); else text(HP.notEnoughData, defX + 8, y + 31, { size: 7.5, color: REP.MUTE });
   if (thirdDefType) rankPill(defX + 8, y + 48, thirdDefType.label, null, REP.BLUE, colW - 110);
   y += rowH + rowGap;
   // -- ligne 2 : play le plus utilisé + schéma générique / défenses d'écran majoritaires --
@@ -21390,7 +21474,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   cardBox(offX, y, colW, rowH2); cardBox(defX, y, colW, rowH2);
   // BUG RÉEL CORRIGÉ : le titre n'affichait jamais le NOM du play le plus utilisé, seulement ses
   // stats — impossible pour le coach de vérifier à quel play ce bloc (et son schéma) correspond.
-  text(topPlay ? `${topPlay.label} — ${roundUp5(topPlay.freq)}%/poss. · ${topPlay.ppp.toFixed(2)} ppp` : "Most used play", offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  text(topPlay ? HP.playHeader(topPlay.label, roundUp5(topPlay.freq), topPlay.ppp.toFixed(2)) : HP.mostUsedPlay, offX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   if (topPlay) {
     const boxX = offX + 8, boxY = y + 18, boxS = 64; // carré, jamais déformé (comme ailleurs dans l'app) — agrandi 40→64
     const frames = topPlayDiagram ? topPlayDiagram.frames.slice(0, 4) : [];
@@ -21425,11 +21509,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
         }
       }
     }
-    if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text("No diagram linked", boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 6, color: REP.MUTE, align: "center", maxW: boxS - 6 }); }
+    if (!drawnAny) { frame(boxX, boxY, boxS, boxS, REP.MUTE, 3); text(HP.noDiagram, boxX + boxS / 2, boxY + boxS / 2 + 2.5, { size: 6, color: REP.MUTE, align: "center", maxW: boxS - 6 }); }
     text(topPlay.label, offX + 80, y + 44, { size: 12, bold: true, maxW: colW - 88 });
-    if (frames.length > 1) text(`${frames.length} diagrams`, offX + 80, y + 58, { size: 6.5, color: REP.MUTE });
-  } else text("Not enough coded Plays data.", offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
-  text("Most used screen coverages (freq. · not success rate)", defX + 8, y + 13, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+    if (frames.length > 1) text(HP.diagramsCount(frames.length), offX + 80, y + 58, { size: 6.5, color: REP.MUTE });
+  } else text(HP.notEnoughPlays, offX + 8, y + 26, { size: 7.5, color: REP.MUTE });
+  text(HP.screenCoverages, defX + 8, y + 13, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
   // Demandé : le bloc de couleur (violet) doit être sur le NOM, pas sur le chiffre — comme
   // "Post 1v1" ou "2-3".
   // Demandé ("encore beaucoup d'espace dans ce bloc") : la ligne agrandie (rowH2) laissait ce
@@ -21441,11 +21525,11 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     text(r.name, defX + 8 + chipW / 2, ry, { size: 9, bold: true, color: REP.WHITE, align: "center" });
     text(`${roundUp5(r.freq)}%`, defX + colW - 55, ry + 0.3, { size: 9, color: REP.MUTE, align: "right" });
     text(r.pppp.toFixed(2) + " ppp", defX + colW - 8, ry + 0.3, { size: 9.5, bold: true, align: "right" });
-  }); else text("Not enough data.", defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
+  }); else text(HP.notEnoughData, defX + 8, y + 26, { size: 7.5, color: REP.MUTE });
   y += rowH2 + rowGap;
   // -- ligne 3 : spacings les + utilisés + le + efficace / spacings les + efficaces contre eux --
   cardBox(offX, y, colW, rowH); cardBox(defX, y, colW, rowH);
-  text("Most used screen spacings (frequency)", offX + 8, y + 12, { size: 6.8, bold: true, color: REP.MUTE });
+  text(HP.screenSpacings, offX + 8, y + 12, { size: 6.8, bold: true, color: REP.MUTE });
   // Demandé : bloc de couleur (ambre) sur le NOM, pas sur le %.
   topSpacings.forEach((s, i) => {
     const ry = y + 21 + i * 9; // resserré (3 lignes tenaient à peine avant le bandeau "Most efficient" ci-dessous, qui le chevauchait)
@@ -21455,28 +21539,28 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     text(`${roundUp5(s.freq)}%`, offX + colW - 8, ry, { size: 6.8, bold: true, align: "right" });
   });
   // Demandé : laisser "Most efficient" tel quel (pas de changement de couleur ici).
-  if (spacingEff) { rect(offX + 6, y + rowH - 14, colW - 12, 11, REP.LGRN, 2); text(`Most efficient: ${spacingEff.label}`, offX + 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN, align: "right" }); }
-  text("Most efficient spacings against them", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
-  text("(high volume · 3 games scouted)", defX + 8, y + 20, { size: 6, color: REP.MUTE });
+  if (spacingEff) { rect(offX + 6, y + rowH - 14, colW - 12, 11, REP.LGRN, 2); text(HP.mostEfficient(spacingEff.label), offX + 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN }); text(spacingEff.pppp.toFixed(2) + " pts/poss", offX + colW - 10, y + rowH - 6, { size: 6.5, bold: true, color: REP.GRN, align: "right" }); }
+  text(HP.spacingsAgainst, defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE, maxW: colW - 16 });
+  text(HP.highVolumeNote, defX + 8, y + 20, { size: 6, color: REP.MUTE });
   // Demandé : bloc de couleur (sarcelle/teal) sur le NOM, pas sur le chiffre.
   if (spacingAgainst.length) spacingAgainst.forEach((s, i) => {
     const ry = y + 32 + i * 11;
     const chipW = Math.max(24, textW(s.label, 6.8, true) + 9);
     rect(defX + 8, ry - 6.6, chipW, 8.8, REP.TEAL, 2);
     text(s.label, defX + 8 + chipW / 2, ry - 0.3, { size: 6.8, bold: true, color: REP.WHITE, align: "center" });
-    text(`${s.count} poss.`, defX + colW - 50, ry, { size: 6.8, color: REP.MUTE, align: "right" });
+    text(HP.possCount(s.count), defX + colW - 50, ry, { size: 6.8, color: REP.MUTE, align: "right" });
     text(s.pppp.toFixed(2), defX + colW - 8, ry, { size: 7.3, bold: true, color: REP.GRN, align: "right" });
-  }); else text("Not enough volume yet.", defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
+  }); else text(HP.notEnoughVolume, defX + 8, y + 32, { size: 7.5, color: REP.MUTE });
   y += rowH + rowGap;
   // -- ligne 4 : (vide côté offensif, pour l'alignement) / défense Post Up majoritaire --
   cardBox(defX, y, colW, 33);
-  text("Most common post-up defense", defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
+  text(HP.postupDef, defX + 8, y + 12, { size: 7, bold: true, color: REP.MUTE });
   // Demandé : la pastille ("Post 1v1"…) mangeait un peu sur son titre — abaissée.
-  if (postupDef) rankPill(defX + 8, y + 27, postupDef.label, `${roundUp5(postupDef.freq)}% of post-ups`, REP.RED, colW - 110); else text(postDefLabels.length ? "Not enough data." : "No \"Post Defense\" category tag set yet (Settings).", defX + 8, y + 27, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
+  if (postupDef) rankPill(defX + 8, y + 27, postupDef.label, HP.pctOfPostups(roundUp5(postupDef.freq)), REP.RED, colW - 110); else text(postDefLabels.length ? HP.notEnoughData : HP.noPostDefenseTag, defX + 8, y + 27, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
   y += 33 + 3;
 
   // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
-  y = sectionBand(M, y, W - 2 * M, "Key players", "top 3 scorers") + 8;
+  y = sectionBand(M, y, W - 2 * M, HP.keyPlayers, HP.top3Scorers) + 8;
   // Demandé : les chiffres des joueurs étaient trop petits à l'impression papier (A4, taille
   // réelle, pas de zoom possible) — cartes rehaussées et tous les textes agrandis.
   // Demandé (encore) : "photo 10 fois trop petite, textes difficilement lisibles" — nouvelle
@@ -21495,20 +21579,20 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     else logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2);
     const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
     text(p.fp.name, cx, y + 80, { size: 13, bold: true, align: "center", maxW: pcardW - 10 });
-    text(`${(p.st.pts || 0).toFixed(1)} pts/game`, cx, y + 94, { size: 11, color: REP.MUTE, align: "center" });
+    text(HP.ptsPerGame((p.st.pts || 0).toFixed(1)), cx, y + 94, { size: 11, color: REP.MUTE, align: "center" });
     if (metaBits) text(metaBits, cx, y + 107, { size: 10, bold: true, color: REP.OR, align: "center" });
     // Mini shot chart LiveStats (même source que "Scouting Report Stats" — voir note plus haut).
     if (p.shotImg) {
       const scW = Math.min(pcardW - 16, 106), scH = scW * (260 / 300); // tient entre la méta joueur et les chips playtype
       try { doc.addImage(p.shotImg.png, "PNG", cx - scW / 2, y + 115, scW, scH); }
-      catch { text("Shot chart unavailable.", cx, y + 140, { size: 9, color: REP.MUTE, align: "center" }); }
+      catch { text(HP.shotChartUnavailable, cx, y + 140, { size: 9, color: REP.MUTE, align: "center" }); }
     } else {
-      text("No LiveStats shot data", cx, y + 140, { size: 9, color: REP.MUTE, align: "center" });
-      text("for this player yet.", cx, y + 152, { size: 9, color: REP.MUTE, align: "center" });
+      text(HP.noShotData1, cx, y + 140, { size: 9, color: REP.MUTE, align: "center" });
+      text(HP.noShotData2, cx, y + 152, { size: 9, color: REP.MUTE, align: "center" });
     }
     const ptW = (pcardW - 16) / 2;
-    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 24, ptW, 17, REP.LOR, 2); text(`${t.name} ${roundUp5(t.freq)}% freq.`, x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 12, { size: 8.5, bold: true, color: REP.OR, align: "center" }); });
-    else text("No playtype data tagged yet.", cx, y + pcardH - 14, { size: 9, color: REP.MUTE, align: "center" });
+    if (p.topTypes.length) p.topTypes.forEach((t, j) => { rect(x + 8 + j * (ptW + 4), y + pcardH - 24, ptW, 17, REP.LOR, 2); text(HP.freqSuffix(t.name, roundUp5(t.freq)), x + 8 + j * (ptW + 4) + ptW / 2, y + pcardH - 12, { size: 8.5, bold: true, color: REP.OR, align: "center" }); });
+    else text(HP.noPlaytype, cx, y + pcardH - 14, { size: 9, color: REP.MUTE, align: "center" });
   });
   y += pcardH + 2;
 
@@ -21532,10 +21616,12 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   }
 
   rect(M, H - 18, W - 2 * M, 1, REP.BG);
-  text("HoopTrack — Scouting Report", M, H - 7, { size: 6.5, color: REP.MUTE });
-  text(`${teamName} · generated on ${todayLocal()}`, W - M, H - 7, { size: 6.5, color: REP.MUTE, align: "right" });
+  text(HP.footerBrand, M, H - 7, { size: 6.5, color: REP.MUTE });
+  text(HP.footerGenerated(teamName, todayLocal()), W - M, H - 7, { size: 6.5, color: REP.MUTE, align: "right" });
 
-  doc.save(`player_handout_${teamName.replace(/\s+/g, "_")}_${todayLocal()}.pdf`);
+  // Demandé ("un autre bouton pour exporter en français") : suffixe de fichier distinct pour ne
+  // jamais écraser l'export anglais existant si les deux sont générés l'un après l'autre.
+  doc.save(`player_handout_${teamName.replace(/\s+/g, "_")}_${todayLocal()}${lang === "fr" ? "_FR" : ""}.pdf`);
 }
 
 // ---------------------------------------------------------------------------
@@ -22755,6 +22841,18 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
                     catch (e) { setHandoutMsg("PDF failed (" + (e && e.message || e) + ")"); }
                   }} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 8, color: PAPER, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>
                     <Download size={14} /> Export player handout — PDF
+                  </button>
+                  {/* Demandé : "la même chose mais avec un autre bouton pour exporter en français" — même
+                      fiche, contenu traduit, fichier distinct (suffixe "_FR", voir exportPlayerHandoutPdf). */}
+                  <button disabled={handoutMsg.startsWith("Generating PDF")} onClick={async () => {
+                    setHandoutMsg("Generating PDF…");
+                    try {
+                      await exportPlayerHandoutPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, players: report.players, matchFilter, onProgress: (d, n) => setHandoutMsg(`Generating PDF… league players ${d}/${n}`), lang: "fr" });
+                      setHandoutMsg("");
+                    }
+                    catch (e) { setHandoutMsg("PDF failed (" + (e && e.message || e) + ")"); }
+                  }} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 8, color: PAPER, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>
+                    <Download size={14} /> Export player handout — PDF (Français)
                   </button>
                   {handoutMsg && <span style={{ fontSize: 12, color: handoutMsg.startsWith("PDF failed") ? RED : "#8B93A1" }}>{handoutMsg}</span>}
                 </div>
