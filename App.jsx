@@ -1526,6 +1526,107 @@ const SC_WHOLE_POSSESSION_GROUPS = new Set(["Plays", "PnR Ogranisation", "PnR Or
 // vrais tags. Sans ce filtre, le nom de l'équipe lui-même devenait un faux tag "non reconnu".
 const SC_TEAM_META_GROUPS = new Set(["Offensive Team", "Defensive Team"]);
 
+// Convention propre à Melvin (saison club, export Sportscode calqué sur son ancienne fenêtre
+// Donkidunk) : un groupe "Sur le terrain" liste, sur CHAQUE action Offense/Defense, les 5 joueurs
+// présents sur le terrain à ce moment ("Terrain <Nom>" par joueur — préfixe à retirer). Ce n'est
+// une info STRUCTURELLE (comme Offensive/Defensive Team) : jamais un vrai tag, sinon elle polluerait
+// l'alerte "non reconnus" et les rentabilités par tag avec 5 faux tags par action. Exclue de
+// relevantLabels, et utilisée à part (voir buildOnCourtPlayEntries) pour la règle Plays décrite
+// ci-dessous — n'affecte PAS Playtypes, qui reste attribué au tireur uniquement, comme avant.
+const SC_ON_COURT_GROUP = "Sur le terrain";
+// BUG RÉEL CORRIGÉ (trouvé en analysant le vrai fichier de Melvin) : les labels "Sur le terrain"
+// ET les lignes "Terrain <Nom>" ne donnent que le NOM DE FAMILLE (ex. "Terrain Plaucoste"), alors
+// que partout ailleurs dans le même fichier (groupe "Players", qui sert d'identifiant pour
+// absolument tout : plays/playtypes, box score, Clips, la fiche joueur…) c'est le nom complet qui
+// est utilisé (ex. "Sya Plaucoste"). Sans résolution, aucune des fonctionnalités basées sur "sur
+// le terrain" (règle Plays, bouton vidéo "sur le terrain") ne retrouvait jamais le bon joueur —
+// comparaison silencieusement toujours fausse. On résout le nom de famille vers le SEUL nom
+// complet connu (liste "Player" des catégories configurées) qui se termine par ce mot ; si aucun
+// ou plusieurs noms correspondent (ambigu, ex. deux joueurs avec le même nom de famille), on garde
+// le nom brut tel quel plutôt que de deviner.
+function resolveOnCourtPlayerName(raw, knownPlayerNames) {
+  const token = normTag(raw);
+  if (!token) return raw;
+  const matches = (knownPlayerNames || []).filter(full => normTag(full).endsWith(token));
+  return matches.length === 1 ? matches[0] : raw;
+}
+function onCourtNamesFromLabels(labels, knownPlayerNames) {
+  return (labels || [])
+    .filter(l => String(l.group || "").trim() === SC_ON_COURT_GROUP)
+    .map(l => resolveOnCourtPlayerName(String(l.name ?? "").replace(/^Terrain\s+/i, "").trim(), knownPlayerNames))
+    .filter(Boolean);
+}
+
+// Demandé par l'utilisateur (règle "Plays" vs "Playtypes") : un tag du groupe SportsCode "Plays"
+// (l'appel de jeu — BOB, Zip, Horn Side…) ne doit plus compter seulement pour le joueur qui a fini
+// la possession, mais pour CHACUN des joueurs présents sur le terrain à ce moment (groupe "Sur le
+// terrain" sur la même action) — pour mesurer "combien de fois ce play a tourné pendant qu'il
+// était sur le terrain, et avec quelle efficacité", pas seulement quand il en est le finisseur.
+// Si l'action n'a pas de label "Sur le terrain" (fichier plus ancien, ou ligne sans ce tag),
+// on retombe sur l'ancienne règle (le ou les joueurs déjà tagués comme Players/Shooter sur cette
+// action) — demandé explicitement par l'utilisateur. Additif uniquement : ne retire RIEN de
+// `tags` (la répartition Team Play / Playtypes existante continue de fonctionner à l'identique,
+// voir PLAYS_LIST/PLAYTYPES_LIST) — on construit juste, EN PLUS, une entrée par (play, joueur)
+// dans un tableau séparé (onCourtPlays), jamais mélangé au tableau `plays` ni à ses stats (box
+// score, Team Play…), pour ne jamais risquer de compter un même tir 5 fois.
+function buildOnCourtPlayEntries(labels, tags, flaggedPlayers, button, timestampStart, timestampEnd, knownPlayerNames) {
+  const playNames = (labels || [])
+    .filter(l => String(l.group || "").trim() === "Plays")
+    .map(l => String(l.name ?? "").trim())
+    .filter(Boolean);
+  if (!playNames.length) return [];
+  const onCourt = onCourtNamesFromLabels(labels, knownPlayerNames);
+  const targets = onCourt.length ? onCourt : flaggedPlayers;
+  if (!targets.length) return [];
+  return playNames.flatMap(play => targets.map(player => ({ play, player, tags, button, timestampStart, timestampEnd })));
+}
+
+// Lignes d'un fichier .SCTimeline qui NE SONT PAS des possessions Offense/Defense — Rebound
+// Contest (TAG/BOX), Screen Contest (Screen Set/Taken, Coverage, Navigation, Triangle, Safety —
+// noms libres, configurés par le coach dans Settings), présence sur le terrain ("Terrain <Nom>"),
+// ou toute ligne de relecture ("À corriger"). Jamais mélangées aux actions Offense/Defense : sans
+// ce filtre, chacune de leurs instances (sans label Offensive/Defensive Team) devenait une fausse
+// "possession" côté Team Play, avec le nom de la ligne comme bouton. Lues par ailleurs par leurs
+// fonctions dédiées (parseSCTimelineReboundContest, parseSCTimelineScreenContest,
+// parseSCTimelineOnCourtStints) — une ligne non encore reconnue par aucune de ces trois est
+// simplement ignorée ici, jamais traitée comme une possession par erreur.
+// Demandé par l'utilisateur : le(s) préfixe(s) reconnu(s) pour ces lignes ("Terrain " par
+// défaut) sont configurables dans Settings (voir useOnCourtPrefixes/OnCourtVideoSettings plus
+// bas) — au cas où Melvin change ce mot dans un futur export, ou en utilise plusieurs.
+const DEFAULT_ON_COURT_PREFIXES = ["Terrain "];
+async function loadOnCourtPrefixes() {
+  const v = await storeGet("on_court_row_prefixes");
+  return (v && v.length) ? v : DEFAULT_ON_COURT_PREFIXES;
+}
+// Renvoie le nom du joueur si `name` commence par un des préfixes configurés (espace(s)
+// flexibles après le préfixe, comparaison insensible à la casse), sinon null.
+function matchOnCourtPrefix(name, prefixes) {
+  const n = String(name || "").trim();
+  const list = (prefixes && prefixes.length) ? prefixes : DEFAULT_ON_COURT_PREFIXES;
+  for (const p of list) {
+    const word = String(p || "").trim();
+    if (!word) continue;
+    const re = new RegExp("^" + word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s+", "i");
+    if (re.test(n)) return n.replace(re, "").trim();
+  }
+  return null;
+}
+function isOnCourtRowName(name, prefixes) { return matchOnCourtPrefix(name, prefixes) !== null; }
+function useOnCourtPrefixes() {
+  const [prefixes, setPrefixes] = useState(DEFAULT_ON_COURT_PREFIXES);
+  useEffect(() => { loadOnCourtPrefixes().then(setPrefixes); }, []);
+  async function save(next) { const v = (next && next.length) ? next : DEFAULT_ON_COURT_PREFIXES; await storeSet("on_court_row_prefixes", v); setPrefixes(v); }
+  return { prefixes, save };
+}
+function sctimelineRowIsPossession(row, teamName) {
+  const n = normTag(row.name || "");
+  if (n === normTag("Offense") || n === normTag("Defense")) return true;
+  // Convention "Full Game" (une seule ligne) : le signal fiable est le label Offensive/Defensive
+  // Team posé sur l'instance elle-même, pas le nom de la ligne — voir offLabel plus bas.
+  if (teamName) return (row.instances || []).some(inst => (inst.labels || []).some(l => SC_TEAM_META_GROUPS.has(String(l.group || "").trim())));
+  return false;
+}
+
 // Demandé par l'utilisateur : différencier le Shooter des AUTRES rôles tagués par SportsCode sur
 // la même action (passeur, rebondeur, intercepteur, contreur) — jusqu'ici, un nom de joueur posé
 // sous l'un de ces groupes n'était reconnu nulle part : ni attribué comme joueur (seuls "Shooter"
@@ -1700,15 +1801,42 @@ function teamNameLooselyMatches(rawName, teamName) {
 // (une action = un début, une fin, et des labels { group, name }). On le traduit EXACTEMENT dans
 // le même format de sortie que parseDnkCodingFile (même contrat), pour que tout le reste du
 // site — stats, joueurs, clips — fonctionne sans aucun changement.
-function parseSCTimelineCodingFile(parsedJson, cats, unknownColumnDefault = "player", teamName) {
+function parseSCTimelineCodingFile(parsedJson, cats, unknownColumnDefault = "player", teamName, onCourtPrefixes) {
   const timeline = parsedJson && parsedJson.timeline;
   if (!timeline || !Array.isArray(timeline.rows)) throw new Error("Unrecognized coding file (no timeline found).");
   const knownPlayers = knownPlayersSet(cats);
   const knownTags = allKnownTagsSet(cats);
+  // Noms complets (casse d'origine) de l'effectif configuré — voir resolveOnCourtPlayerName :
+  // utilisé pour retrouver le joueur derrière un nom de famille seul ("Terrain Plaucoste",
+  // label "Sur le terrain"), jamais pour matcher les tags eux-mêmes (knownPlayers ci-dessus).
+  const knownPlayerNames = categoryTags("Player", cats);
   const unconfirmedTagsSet = new Set();
 
   const entries = [];
+  // Demandé par l'utilisateur (bouton vidéo "sur le terrain" par joueur) : les lignes "Terrain
+  // <Nom>" donnent directement, par joueur, chaque intervalle de temps continu passé sur le
+  // terrain (aucun label sur ces instances — juste un début/une fin) — bien plus fiable que de
+  // ne se baser que sur les labels "Sur le terrain" des possessions (qui ne couvrent que les
+  // actions tagguées, pas le temps mort entre deux actions). Stocké à part (onCourtIntervals),
+  // jamais mélangé aux possessions ni à onCourtPlays.
+  const onCourtIntervals = [];
+  // Demandé par l'utilisateur : la timeline unifiée contient aussi Rebound Contest (TAG/BOX),
+  // Screen Contest (Screen Set/Taken, Coverage, Navigation, Triangle, Safety…) et la présence sur
+  // le terrain ("Terrain <Nom>") — ces lignes ne sont PAS des possessions, lues à part par leurs
+  // fonctions dédiées (voir isOnCourtRowName/sctimelineRowIsPossession) ; jamais mélangées ici.
   for (const row of timeline.rows) {
+    const onCourtPlayerMatch = matchOnCourtPrefix(row.name, onCourtPrefixes);
+    if (onCourtPlayerMatch !== null) {
+      const player = resolveOnCourtPlayerName(onCourtPlayerMatch, knownPlayerNames);
+      if (player) {
+        for (const inst of (row.instances || [])) {
+          if (inst.startTime === undefined || inst.startTime === null || inst.endTime === undefined || inst.endTime === null) continue;
+          onCourtIntervals.push({ player, start: inst.startTime, end: inst.endTime });
+        }
+      }
+      continue;
+    }
+    if (!sctimelineRowIsPossession(row, teamName)) continue;
     for (const inst of (row.instances || [])) {
       // Demandé par l'utilisateur : un export "Full Game" n'a qu'une seule ligne (pas
       // "...Offense"/"...Defense" comme avant) — or TOUT le site (statistiques équipe/joueur,
@@ -1724,11 +1852,13 @@ function parseSCTimelineCodingFile(parsedJson, cats, unknownColumnDefault = "pla
   if (!entries.length) throw new Error("This coding file contains no coded action yet.");
   entries.sort((a, b) => (a.inst.startTime ?? 0) - (b.inst.startTime ?? 0));
 
+  const onCourtPlays = [];
   const rawPlays = entries.flatMap(({ button, inst }) => {
     const base = { category: "Possession", button: String(button), timestampStart: inst.startTime, timestampEnd: inst.endTime };
-    // Demandé par l'utilisateur : le nom d'équipe (groupe "Offensive Team"/"Defensive Team") ne
-    // doit jamais devenir un tag — c'est une info structurelle, déjà exploitée ci-dessus (offLabel).
-    const relevantLabels = (inst.labels || []).filter(l => !SC_TEAM_META_GROUPS.has(String(l.group || "").trim()));
+    // Demandé par l'utilisateur : le nom d'équipe (groupe "Offensive Team"/"Defensive Team") ni la
+    // présence sur le terrain (groupe "Sur le terrain", info structurelle — voir
+    // onCourtNamesFromLabels/buildOnCourtPlayEntries) ne doivent jamais devenir un tag.
+    const relevantLabels = (inst.labels || []).filter(l => !SC_TEAM_META_GROUPS.has(String(l.group || "").trim()) && String(l.group || "").trim() !== SC_ON_COURT_GROUP);
     const shots = splitSCInstanceByShooter(relevantLabels, knownPlayers, knownTags, unconfirmedTagsSet, unknownColumnDefault);
     // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "Shooting selection", "Screen defense" et
     // "Spacing" comptaient 2-3x trop d'actions, pas seulement "Plays") : un SEUL tir peut avoir
@@ -1743,6 +1873,8 @@ function parseSCTimelineCodingFile(parsedJson, cats, unknownColumnDefault = "pla
       const shotId = `${inst.startTime}|${inst.endTime}|${k}`;
       const list = flaggedPlayers.length === 0 ? [{ ...base, tags, player: null, roles, __shotId: shotId }] : flaggedPlayers.map(player => ({ ...base, tags, player, roles, __shotId: shotId }));
       if (ftPoints !== null && ftPoints !== undefined) list.forEach(p => { p.__ftPoints = ftPoints; });
+      // Règle "Plays" : voir buildOnCourtPlayEntries — additif, ne touche jamais `list`/`tags`.
+      onCourtPlays.push(...buildOnCourtPlayEntries(inst.labels, tags, flaggedPlayers, button, inst.startTime, inst.endTime, knownPlayerNames));
       return list;
     });
   });
@@ -1758,6 +1890,8 @@ function parseSCTimelineCodingFile(parsedJson, cats, unknownColumnDefault = "pla
     boundaryColumn: null,
     totalRows: entries.length,
     playsWithPlayer: plays.length,
+    onCourtPlays,
+    onCourtIntervals,
     detectedPlayers,
     unconfirmedPlayers,
     unconfirmedTags: [...unconfirmedTagsSet],
@@ -1989,7 +2123,13 @@ async function parseCodingFile(arrayBuffer, cats, unknownColumnDefault = "player
   const isSqlite = String.fromCharCode(...head) === "SQLite format 3";
   let parsed = null;
   if (isSqlite) parsed = await parseDnkCodingFile(arrayBuffer, cats, unknownColumnDefault);
-  else parsed = await parseTextCodingFile(arrayBuffer, cats, unknownColumnDefault, teamName);
+  else {
+    // Demandé par l'utilisateur : préfixe(s) des lignes "sur le terrain" configurable dans
+    // Settings (voir useOnCourtPrefixes/OnCourtVideoSettings) — chargé ici une seule fois, pour
+    // ne pas devoir le faire aux 6 points d'appel de parseCodingFile.
+    const onCourtPrefixes = await loadOnCourtPrefixes();
+    parsed = await parseTextCodingFile(arrayBuffer, cats, unknownColumnDefault, teamName, onCourtPrefixes);
+  }
   // Équivalences de tags déclarées dans Backup : appliquées dès l'import.
   const aliasMap = buildTagAliasMap(await loadTagAliases());
   if (aliasMap.size) {
@@ -2027,7 +2167,7 @@ async function reimportAllStoredMatchFiles(teamName) {
       const parsed = await parseCodingFile(buf, undefined, undefined, teamName);
       const record = await storeGet("match:" + m.id);
       if (!record) { skipped++; continue; }
-      await storeSet("match:" + m.id, { ...record, plays: parsed.plays });
+      await storeSet("match:" + m.id, { ...record, plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] });
       matchIdx = matchIdx.map(x => x.id === m.id ? { ...x, playsCount: parsed.plays.length } : x);
       (parsed.detectedPlayers || []).forEach(n => detectedPlayers.add(n));
       refreshed++;
@@ -2037,12 +2177,12 @@ async function reimportAllStoredMatchFiles(teamName) {
   return { refreshed, skipped, failed, failedDetails, total: matchIdx.length, detectedPlayers: [...detectedPlayers] };
 }
 
-async function parseTextCodingFile(arrayBuffer, cats, unknownColumnDefault = "player", teamName) {
+async function parseTextCodingFile(arrayBuffer, cats, unknownColumnDefault = "player", teamName, onCourtPrefixes) {
   let json = null;
   try {
     json = JSON.parse(new TextDecoder("utf-8").decode(arrayBuffer).replace(/^\uFEFF/, ""));
   } catch (e) { /* pas du JSON non plus */ }
-  if (json && json.timeline) return parseSCTimelineCodingFile(json, cats, unknownColumnDefault, teamName);
+  if (json && json.timeline) return parseSCTimelineCodingFile(json, cats, unknownColumnDefault, teamName, onCourtPrefixes);
   throw new Error("Unrecognized coding file (expected a .dnk project or a .SCTimeline file).");
 }
 
@@ -3120,6 +3260,191 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
               </button>
             )}
           </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Demandé par l'utilisateur : un bouton "On court" par joueur, à côté de "Clips" — génère EN UN
+// SEUL montage tout le temps que ce joueur a passé sur le terrain (lignes "Terrain <Nom>" de la
+// timeline .SCTimeline, voir onCourtIntervals), avec "Terrain <Nom> #N" incrusté en haut à
+// gauche de chaque segment. Priorité confirmée par l'utilisateur : la génération doit rester
+// quasi instantanée — chaque segment est donc découpé en copie de flux (pas de ré-encodage,
+// coupe calée sur l'image clé la plus proche), et une SEULE passe de ré-encodage (vidéo
+// uniquement, l'audio reste copié) est appliquée à la toute fin sur le montage déjà assemblé
+// pour incruster les légendes — un filtre "drawtext" par segment, actif seulement sur sa
+// fenêtre de temps dans le montage final ("enable=between(t,début,fin)"), jamais un
+// ré-encodage par segment.
+async function buildOnCourtMontage(spec, onProgress) {
+  const ffmpeg = await getFfmpeg();
+  onProgress("Loading the overlay font…");
+  await ffmpeg.writeFile("overlay_font.ttf", Uint8Array.from(atob(OVERLAY_FONT_B64), ch => ch.charCodeAt(0)));
+  const concatLines = [];
+  const durations = [];
+  for (let i = 0; i < spec.clips.length; i++) {
+    const c = spec.clips[i];
+    onProgress(`Cutting segment ${i + 1}/${spec.clips.length}…`);
+    if (!c.file) throw new Error(`Re-add the video for "${c.label}" above before generating this video.`);
+    const videoMount = await mountVideoForFfmpeg(ffmpeg, c.file, "oc" + i);
+    const dur = Math.max(0.1, c.end - c.start);
+    const outName = `oc_${i}.mp4`;
+    await ffmpeg.exec(["-ss", String(c.start), "-i", videoMount.path, "-t", String(dur), "-c", "copy", "-avoid_negative_ts", "make_zero", outName]);
+    await unmountVideoForFfmpeg(ffmpeg, videoMount.dir);
+    concatLines.push(`file '${outName}'`);
+    durations.push(dur);
+  }
+  onProgress("Assembling the on-court video…");
+  await ffmpeg.writeFile("oc_concat.txt", concatLines.join("\n"));
+  try { await ffmpeg.deleteFile("oc_concat_output.mp4"); } catch (e) {}
+  // Même repli copie→ré-encodage que buildMontage ci-dessus si les vidéos sources (un match
+  // différent peut avoir été exporté dans un format différent) n'ont pas toutes le même format.
+  let assembled = false;
+  try {
+    const code = await ffmpeg.exec(["-f", "concat", "-safe", "0", "-i", "oc_concat.txt", "-c", "copy", "oc_concat_output.mp4"]);
+    if (code === 0) { await ffmpeg.readFile("oc_concat_output.mp4"); assembled = true; }
+  } catch (e) {}
+  if (!assembled) {
+    onProgress("These videos have different formats — harmonizing before adding the captions, this can take a moment…");
+    try { await ffmpeg.deleteFile("oc_concat_output.mp4"); } catch (e) {}
+    await ffmpeg.exec(["-f", "concat", "-safe", "0", "-i", "oc_concat.txt", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-c:a", "aac", "oc_concat_output.mp4"]);
+  }
+  onProgress("Adding the on-screen captions…");
+  let t = 0;
+  const filters = [];
+  for (let i = 0; i < spec.clips.length; i++) {
+    const start = t, end = t + durations[i];
+    t = end;
+    const caption = (spec.clips[i].caption || "").trim();
+    if (!caption) continue;
+    // Échappement requis par le filtre "drawtext" de ffmpeg (texte entre guillemets simples).
+    const escaped = caption.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
+    filters.push(`drawtext=fontfile=overlay_font.ttf:text='${escaped}':x=24:y=24:fontsize=28:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=8:enable='between(t\\,${start.toFixed(2)}\\,${end.toFixed(2)})'`);
+  }
+  try { await ffmpeg.deleteFile("oc_output.mp4"); } catch (e) {}
+  if (filters.length) {
+    await ffmpeg.exec(["-i", "oc_concat_output.mp4", "-vf", filters.join(","), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-c:a", "copy", "oc_output.mp4"]);
+  } else {
+    await ffmpeg.exec(["-i", "oc_concat_output.mp4", "-c", "copy", "oc_output.mp4"]);
+  }
+  const data = await ffmpeg.readFile("oc_output.mp4");
+  const blob = new Blob([data.buffer], { type: "video/mp4" });
+  for (let i = 0; i < spec.clips.length; i++) { try { await ffmpeg.deleteFile(`oc_${i}.mp4`); } catch (e) {} }
+  try { await ffmpeg.deleteFile("oc_concat.txt"); } catch (e) {}
+  try { await ffmpeg.deleteFile("oc_concat_output.mp4"); } catch (e) {}
+  try { await ffmpeg.deleteFile("oc_output.mp4"); } catch (e) {}
+  return blob;
+}
+
+function OnCourtVideoModal({ playerName, intervals, onClose }) {
+  // Un lot par match — une vidéo locale à fournir par match (mémorisée le temps de la session,
+  // même principe que CLIP_VIDEO_CACHE pour les autres fenêtres de clips, préfixe dédié pour ne
+  // jamais entrer en collision avec les clips normaux de ce même match).
+  const groups = useMemo(() => {
+    const byKey = new Map();
+    for (const iv of (intervals || [])) {
+      if (iv.start === undefined || iv.start === null || iv.end === undefined || iv.end === null) continue;
+      const key = iv.matchId;
+      if (!byKey.has(key)) byKey.set(key, { key, label: `${iv.date || ""} vs ${iv.opponent || ""}`, sortKey: iv.date || "", stints: [] });
+      byKey.get(key).stints.push({ start: iv.start, end: iv.end });
+    }
+    for (const g of byKey.values()) g.stints.sort((a, b) => a.start - b.start);
+    return Array.from(byKey.values()).sort((a, b) => String(a.sortKey).localeCompare(String(b.sortKey)));
+  }, [intervals]);
+
+  const cacheKeyOf = (k) => "oncourt::" + k;
+  const [files, setFiles] = useState({});
+  const fileOf = (k) => (files[k] !== undefined ? files[k] : CLIP_VIDEO_CACHE.get(cacheKeyOf(k)));
+
+  const totalStints = groups.reduce((s, g) => s + g.stints.length, 0);
+  const totalDuration = groups.reduce((s, g) => s + g.stints.reduce((s2, st) => s2 + Math.max(0, st.end - st.start), 0), 0);
+  const canGenerate = groups.length > 0 && groups.every(g => fileOf(g.key));
+
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState("");
+  const [error, setError] = useState("");
+  const [resultUrl, setResultUrl] = useState(null);
+  const resultUrlRef = useRef(null);
+
+  useEffect(() => () => { if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current); }, []);
+
+  async function generate() {
+    if (!canGenerate || busy) return;
+    setBusy(true); setError("");
+    if (resultUrlRef.current) { URL.revokeObjectURL(resultUrlRef.current); resultUrlRef.current = null; setResultUrl(null); }
+    try {
+      // Ordre chronologique global (matchs triés par date, puis stints triés par heure dans
+      // chaque match) : la numérotation "#N" des légendes suit cet ordre, celui du montage final.
+      const clips = [];
+      groups.forEach(g => g.stints.forEach(st => clips.push({ file: fileOf(g.key), label: g.label, start: st.start, end: st.end })));
+      clips.forEach((c, i) => { c.caption = `Terrain ${playerName} #${i + 1}`; });
+      const blob = await buildOnCourtMontage({ clips }, setProgress);
+      const url = URL.createObjectURL(blob);
+      resultUrlRef.current = url;
+      setResultUrl(url);
+    } catch (err) {
+      setError(err.message || "Unable to generate this video.");
+    }
+    setBusy(false); setProgress("");
+  }
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000, padding: 20 }}>
+      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 14, padding: 24, maxWidth: 560, width: "100%", maxHeight: "86vh", overflowY: "auto" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 6 }}>
+          <div>
+            <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 4 }}>On-court video</div>
+            <h3 style={{ margin: 0, fontSize: 18, color: PAPER }}>{playerName} — every minute on court</h3>
+          </div>
+          <button onClick={onClose} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer" }}><X size={18} /></button>
+        </div>
+        <p style={{ fontSize: 12.5, color: "#8B93A1", lineHeight: 1.6, margin: "8px 0 16px" }}>
+          {totalStints} stint{totalStints !== 1 ? "s" : ""} found across {groups.length} match{groups.length !== 1 ? "es" : ""} ({fmtClock(totalDuration)} total) — one single video, cut quickly (clips may start/end a second or two off) with "Terrain {playerName} #N" shown on each segment.
+          Insert the videos you have — nothing is uploaded, everything is cut directly in your browser.
+        </p>
+
+        {groups.length === 0 ? (
+          <EmptyState text="No on-court time found for this player in the currently selected matches." />
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 18 }}>
+            {groups.map((g, i) => (
+              <div key={g.key} style={{ display: "flex", flexDirection: "column", gap: 6, padding: 12, background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 10 }}>
+                <div style={{ fontSize: 13, color: PAPER, fontWeight: 600 }}>
+                  Match {i + 1} — {g.label} <span style={{ color: "#5C6470", fontWeight: 400 }}>· {g.stints.length} stint{g.stints.length !== 1 ? "s" : ""}</span>
+                </div>
+                <input type="file" accept="video/*" disabled={busy} onChange={e => {
+                  const f = e.target.files[0];
+                  if (f) CLIP_VIDEO_CACHE.set(cacheKeyOf(g.key), f); else CLIP_VIDEO_CACHE.delete(cacheKeyOf(g.key));
+                  setFiles(prev => ({ ...prev, [g.key]: f || null }));
+                }} style={{ color: "#8B93A1", fontSize: 12.5 }} />
+                {fileOf(g.key) && (
+                  <span style={{ fontSize: 11.5, color: TEAL }}>
+                    ✓ {fileOf(g.key).name}{files[g.key] === undefined ? " (remembered)" : ""}
+                    {!busy && (
+                      <button onClick={() => { CLIP_VIDEO_CACHE.delete(cacheKeyOf(g.key)); setFiles(prev => ({ ...prev, [g.key]: null })); }}
+                        style={{ marginLeft: 8, background: "none", border: "none", color: "#8B93A1", textDecoration: "underline", cursor: "pointer", fontSize: 11.5, fontFamily: "inherit", padding: 0 }}>
+                        Remove
+                      </button>
+                    )}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {error && <div style={{ color: RED, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+
+        {resultUrl ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <video controls autoPlay src={resultUrl} style={{ width: "100%", borderRadius: 8, background: "#000" }} />
+            <a href={resultUrl} download={`terrain_${playerName}_${todayLocal()}.mp4`} style={{ ...btnPrimary, textAlign: "center", textDecoration: "none", display: "block" }}>Download</a>
+          </div>
+        ) : (
+          <button disabled={!canGenerate || busy} onClick={generate} style={{ ...btnPrimary, width: "100%", opacity: (!canGenerate || busy) ? 0.5 : 1, cursor: (!canGenerate || busy) ? "default" : "pointer" }}>
+            {busy ? (progress || "Processing…") : "Generate the on-court video"}
+          </button>
         )}
       </div>
     </div>
@@ -6224,6 +6549,51 @@ function computeScreenContestStats(events, playerNames, categories = DEFAULT_SCR
   return computeReboundContestStats(events, playerNames, categories, 1);
 }
 
+// Demandé par l'utilisateur : lire Rebound Contest ET Screen Contest depuis la MÊME timeline
+// .SCTimeline unifiée que Coding (Offense/Defense) — plus besoin d'un fichier .dnk séparé par
+// fonctionnalité, tout en gardant l'import solo (CSV/Excel/.dnk) disponible tel quel. Dans cette
+// convention, chaque catégorie est une LIGNE à part entière (son nom = la catégorie, ex. "TAG",
+// "Screen Set", "Coverage"...) — pas un "button" à l'intérieur d'une ligne Offense/Defense comme
+// pour le Coding. Les mots reconnus (categories[].matchValues, configurés dans Settings) sont
+// comparés au NOM DE LA LIGNE plutôt qu'à un bouton, sinon identique au .dnk (scores par joueur
+// "Nom 0"/"Nom 1"/"Nom 2" dans les labels de chaque instance, avec horodatage pour les clips).
+function parseContestSCTimeline(parsedJson, roster, categories) {
+  const timeline = parsedJson && parsedJson.timeline;
+  if (!timeline || !Array.isArray(timeline.rows)) throw new Error("Unrecognized coding file (no timeline found).");
+  const wordToKey = {};
+  for (const cat of categories) for (const w of cat.matchValues) wordToKey[String(w).trim().toUpperCase()] = cat.key;
+  const rosterNames = new Set(roster.map(p => p.name));
+  const unmatched = new Set();
+  const events = [];
+  for (const row of timeline.rows) {
+    const categoryKey = wordToKey[String(row.name || "").trim().toUpperCase()];
+    if (!categoryKey) continue; // ligne non reconnue (ex. Coding, Terrain X, À corriger) : ignorée ici, lue par ailleurs
+    for (const inst of (row.instances || [])) {
+      const scores = {};
+      for (const label of (inst.labels || [])) {
+        const m = String(label.name ?? "").match(/^(.+?)\s+([012])$/);
+        if (!m) continue;
+        const name = m[1].trim();
+        scores[name] = Number(m[2]);
+        if (!rosterNames.has(name)) unmatched.add(name);
+      }
+      if (Object.keys(scores).length > 0) events.push({ categoryKey, scores, timestampStart: inst.startTime, timestampEnd: inst.endTime });
+    }
+  }
+  if (!events.length) throw new Error(`No ${categories.map(c => c.label).join("/")} event found in this file.`);
+  const pathHint = timeline.packagePath ? String(timeline.packagePath).split(/[\\/]/).pop() : null;
+  return { events, unmatchedColumns: [...unmatched], videoPathHint: pathHint };
+}
+// Essaie de lire `arrayBuffer` comme un .SCTimeline (JSON avec champ "timeline") — renvoie null
+// si ce n'est manifestement pas ce format (JSON invalide, ou JSON sans "timeline"), pour que
+// l'appelant retombe sur son ancienne logique .dnk/CSV/Excel sans rien changer dans ce cas.
+function tryParseAsSCTimelineJson(arrayBuffer) {
+  try {
+    const json = JSON.parse(new TextDecoder("utf-8").decode(arrayBuffer).replace(/^\uFEFF/, ""));
+    return (json && json.timeline) ? json : null;
+  } catch (e) { return null; }
+}
+
 // Lit un fichier de "Rebound Contest" : chaque ligne représente UN événement de rebond, où
 // plusieurs joueurs peuvent être notés simultanément — 3 colonnes par joueur ("Nom 0", "Nom 1",
 // "Nom 2"), une seule vaut "1" pour les joueurs concernés par cet événement précis (indiquant
@@ -6751,7 +7121,7 @@ function tagBreakdown(source) {
 // liée au temps de tir adverse analysé) ; côté Team Play ("My team"), ça n'intéresse pas le coach
 // et ne faisait que créer de la confusion (une valeur "0" mal comprise). Masqué uniquement aux
 // endroits Team Play ci-dessous — inchangé partout en Scouting.
-function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true, categories, enableClipExport = false, clipGrouping, topContent, forPrint = false, enableHandFilter = false, enableDefenseTypeFilter = false, context, showShotTime = true, playCallsTeamName, isCoach }) {
+function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true, categories, enableClipExport = false, clipGrouping, topContent, forPrint = false, enableHandFilter = false, enableDefenseTypeFilter = false, context, showShotTime = true, playCallsTeamName, isCoach, onCourtPlays }) {
   // Demandé par l'utilisateur : un seul toggle Attaque/Défense à l'écran plutôt que les deux
   // blocs empilés d'un coup (mêmes graphiques en double, l'un sous l'autre) — pour garder la
   // cohabitation de tous les blocs lisible. En PDF (forPrint), pas de bouton cliquable
@@ -6815,6 +7185,50 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
   // après une modification des catégories de tags dans Settings. Concerne en réalité TOUTES
   // ces répartitions (Plays, Playtypes, Shooting Selection, Screen defense, Spacing), pas
   // seulement les erreurs défensives — juste plus visible pour cette catégorie précise.
+  // Demandé par l'utilisateur : dans la fiche joueur (où `onCourtPlays` est fourni), le bloc
+  // "Plays" ne doit plus montrer la rentabilité du joueur comme FINISSEUR de la possession, mais
+  // "combien de fois ce play a tourné pendant qu'il était sur le terrain, et avec quelle
+  // efficacité" — à partir de `onCourtPlays` (voir buildOnCourtPlayEntries à l'import). Fusionné
+  // MATCH PAR MATCH avec l'ANCIEN calcul (finisseur, depuis `off`/`def`) pour les matchs qui n'ont
+  // justement PAS cette donnée (ex. anciens imports .dnk, sans "Sur le terrain") — sinon ces
+  // matchs disparaîtraient purement et simplement de ce bloc. Mélanger les deux conventions sur
+  // une même sélection donne des chiffres pas directement comparables : signalé et accepté par
+  // l'utilisateur en connaissance de cause. Jamais appliqué côté "team" (My Team garde son calcul
+  // existant, inchangé) : seuls les appels qui fournissent `onCourtPlays` l'utilisent.
+  const useOnCourtPlays = Array.isArray(onCourtPlays) && onCourtPlays.length > 0;
+  const onCourtMatchIds = useMemo(() => new Set((onCourtPlays || []).map(e => e.matchId)), [onCourtPlays]);
+  // Entrées unifiées {label, tags} : une par (play, joueur) déjà dédupliquée pour les matchs
+  // "sur le terrain" (onCourtPlays, un enregistrement par joueur par construction), et une par tir
+  // déjà dédupliqué par __shotId (comme groupBreakdown) pour les matchs SANS cette donnée.
+  function unifiedPlayEntries(oldPlays, onCourtEntries) {
+    const playLabels = PLAYS_LIST(cats);
+    const oldRows = playLabels.flatMap(label => dedupeWholePossessionPlays(oldPlays.filter(p => tagIsSet(p.tags, label)), label).map(p => ({ label, tags: p.tags })));
+    const onCourtRows = onCourtEntries.map(e => ({ label: e.play, tags: e.tags }));
+    return [...oldRows, ...onCourtRows];
+  }
+  function aggregateByLabel(entries) {
+    const byLabel = new Map();
+    for (const e of entries) { if (!byLabel.has(e.label)) byLabel.set(e.label, []); byLabel.get(e.label).push(e); }
+    const items = [...byLabel.entries()].map(([label, list]) => {
+      const pts = list.reduce((s, e) => s + playPoints(e.tags), 0);
+      return { label, count: list.length, pppp: list.length ? pts / list.length : 0, open: openPct(list), tov: tovPct(list) };
+    });
+    const total = items.reduce((s, g) => s + g.count, 0);
+    return items.map(g => ({ ...g, freq: total ? (100 * g.count) / total : 0 }));
+  }
+  const onCourtOffList = useMemo(() => {
+    if (!useOnCourtPlays) return [];
+    const oldOff = off.filter(p => !onCourtMatchIds.has(p.matchId));
+    const entries = onCourtPlays.filter(e => /offense/i.test(e.button || ""));
+    return aggregateByLabel(unifiedPlayEntries(oldOff, entries)).sort((a, b) => b.count - a.count).map(g => ({ name: g.label, value: g.count, freq: g.freq, pppp: g.pppp, open: g.open, tov: g.tov }));
+  }, [useOnCourtPlays, off, onCourtPlays, onCourtMatchIds, cats]);
+  const onCourtDefList = useMemo(() => {
+    if (!useOnCourtPlays) return [];
+    const oldDef = def.filter(p => !onCourtMatchIds.has(p.matchId));
+    const entries = onCourtPlays.filter(e => /defense/i.test(e.button || ""));
+    return aggregateByLabel(unifiedPlayEntries(oldDef, entries)).sort((a, b) => b.count - a.count).map(g => ({ name: g.label, value: g.count, freq: g.freq, pppp: g.pppp, open: g.open, tov: g.tov }));
+  }, [useOnCourtPlays, def, onCourtPlays, onCourtMatchIds, cats]);
+
   const offPlaysDonut = useMemo(() => categoryBreakdown(off, PLAYS_LIST(cats)).sort((a, b) => b.count - a.count).map(g => ({ name: g.label, value: g.count, freq: g.freq, pppp: g.pppp, open: g.open, tov: g.tov })), [off, cats]);
   // Demandé par l'utilisateur : Plays et Playtypes affichaient tous les deux un "top N" tronqué
   // (9 pour les Plays, 8 pour les Playtypes) — il veut voir l'efficacité sur TOUS les
@@ -6904,7 +7318,9 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
     const next = () => CHART_COLORS[i++ % CHART_COLORS.length];
     const cards = [];
     if (isOff) {
-      cards.push({ key: "plays", accent: next(), donutTitle: "Plays (game entries)", donutData: offPlaysDonut.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), metricTitle: "Efficiency by play", items: offPlaysList, metricColor, onItemClick: clipPlay, onPpppClick, onOpenClick, onTovClick });
+      cards.push(useOnCourtPlays
+        ? { key: "plays", accent: next(), donutTitle: "Plays (on court)", donutData: onCourtOffList.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No \"Sur le terrain\" play tagged for this player yet.", metricTitle: "Efficiency while on court", items: onCourtOffList, metricColor }
+        : { key: "plays", accent: next(), donutTitle: "Plays (game entries)", donutData: offPlaysDonut.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), metricTitle: "Efficiency by play", items: offPlaysList, metricColor, onItemClick: clipPlay, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "shooting", accent: next(), donutTitle: "Shooting Selection", donutData: offShooting, donutNote: "Open/Contested tags not present yet.", metricTitle: "Efficiency by playtype", items: offPlaytypesList, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "screendef", accent: next(), donutTitle: "Screen defense faced (opponent coverage)", donutData: offScreenDef.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No screen coverage tag detected.", metricTitle: "Efficiency by coverage faced", items: offScreenDef, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "spacing", accent: next(), donutTitle: "Spacing played on screens", donutData: offSpacing.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No spacing tag detected.", metricTitle: "Efficiency by spacing", items: offSpacing, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
@@ -6927,7 +7343,7 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
       });
     } else {
       cards.push({ key: "shooting", accent: next(), donutTitle: "Shooting Selection (defense)", donutData: defShooting, donutNote: "Open/Contested tags not present yet.", metricTitle: "Playtypes defended — efficiency", items: defPlaytypesList, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
-      cards.push({ key: "mistakes", accent: next(), donutTitle: "Defensive mistakes", donutData: defMistakes, donutNote: "No defensive mistake tag detected.", metricTitle: "Plays defended — efficiency", items: defPlaysList, metricColor, onItemClick: clipPlay, onPpppClick, onOpenClick, onTovClick });
+      cards.push({ key: "mistakes", accent: next(), donutTitle: "Defensive mistakes", donutData: defMistakes, donutNote: "No defensive mistake tag detected.", metricTitle: useOnCourtPlays ? "Plays defended while on court" : "Plays defended — efficiency", items: useOnCourtPlays ? onCourtDefList : defPlaysList, metricColor, onItemClick: useOnCourtPlays ? undefined : clipPlay, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "screendef", accent: next(), donutTitle: "Screen defense played", donutData: defScreenDef.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No screen coverage tag detected.", metricTitle: "Efficiency by coverage used", items: defScreenDef, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "spacing", accent: next(), donutTitle: "Spacing faced on screens", donutData: defSpacing.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No spacing tag detected.", metricTitle: "Efficiency by spacing faced", items: defSpacing, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
       if (showShotTime) cards.push({ key: "shottime", accent: next(), donutTitle: "Shot time", donutData: defShotTime.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No shot clock value detected.", metricTitle: "Efficiency by shot time", items: defShotTime, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
@@ -8888,6 +9304,34 @@ export default function App() {
     return out.filter(p => effectiveMatchFilter.has(matchKey(p.date, p.opponent)));
   }, [matches, matchesIndex, effectiveMatchFilter]);
 
+  // Même principe que allPlays ci-dessus, mais pour les entrées "Plays sur le terrain" (voir
+  // buildOnCourtPlayEntries à l'import .SCTimeline) — jamais mélangé à allPlays (tableau
+  // totalement séparé, pour ne jamais fausser le box score/Team Play), filtré par le même
+  // sélecteur de matchs, puis par joueur dans PlayerDetail.
+  const allOnCourtPlays = useMemo(() => {
+    const out = [];
+    for (const m of matchesIndex) {
+      const d = matches[m.id];
+      if (d) (d.onCourtPlays || []).forEach(p => out.push({ ...p, matchId: m.id, date: m.date, opponent: m.opponent }));
+    }
+    if (!effectiveMatchFilter) return out;
+    return out.filter(p => effectiveMatchFilter.has(matchKey(p.date, p.opponent)));
+  }, [matches, matchesIndex, effectiveMatchFilter]);
+
+  // Demandé par l'utilisateur (bouton vidéo "sur le terrain" par joueur) : intervalles de temps
+  // sur le terrain par joueur (lignes "Terrain <Nom>" de la timeline — voir onCourtIntervals à
+  // l'import .SCTimeline), jamais mélangé à allPlays/allOnCourtPlays, filtré par le même
+  // sélecteur de matchs, puis par joueur dans PlayerDetail.
+  const allOnCourtIntervals = useMemo(() => {
+    const out = [];
+    for (const m of matchesIndex) {
+      const d = matches[m.id];
+      if (d) (d.onCourtIntervals || []).forEach(p => out.push({ ...p, matchId: m.id, date: m.date, opponent: m.opponent }));
+    }
+    if (!effectiveMatchFilter) return out;
+    return out.filter(p => effectiveMatchFilter.has(matchKey(p.date, p.opponent)));
+  }, [matches, matchesIndex, effectiveMatchFilter]);
+
   // Liste unifiée de tous les matchs connus (fichier de coding et/ou box score), dédupliquée
   // par date+adversaire, pour le sélecteur de matchs.
   const allMatchOptions = useMemo(() => {
@@ -9010,6 +9454,7 @@ export default function App() {
             isCoach={session.role === "coach"}
             playerName={session.role === "player" ? session.name : null}
             allPlays={allPlays}
+            allOnCourtPlays={allOnCourtPlays}
             roster={roster}
             matchFilter={effectiveMatchFilter}
             team={team}
@@ -9046,7 +9491,7 @@ export default function App() {
             teamName={team.name}
             onImported={async (parsed, meta) => {
               const id = uid();
-              const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", plays: parsed.plays };
+              const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
               await storeSet("match:" + id, record);
               if (parsed.fileDataUrl) await storeSet("match_file:" + id, { name: parsed.fileName || "match.xlsx", dataUrl: parsed.fileDataUrl });
               const newIdx = [...matchesIndex, { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", playsCount: parsed.plays.length }]
@@ -9111,7 +9556,7 @@ export default function App() {
               // l'adversaire ou le type de match déjà renseignés.
               const record = matches[id] || (await storeGet("match:" + id));
               if (!record) return;
-              const updatedRecord = { ...record, plays: parsed.plays };
+              const updatedRecord = { ...record, plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
               await storeSet("match:" + id, updatedRecord);
               setMatches(m => ({ ...m, [id]: updatedRecord }));
               if (parsed.fileDataUrl) await storeSet("match_file:" + id, { name: parsed.fileName || "match.dnk", dataUrl: parsed.fileDataUrl });
@@ -9196,6 +9641,8 @@ export default function App() {
           <PlayerDetail
             playerName={selectedPlayer}
             allPlays={allPlays}
+            allOnCourtPlays={allOnCourtPlays}
+            allOnCourtIntervals={allOnCourtIntervals}
             roster={roster}
             matchFilter={effectiveMatchFilter}
             onBack={() => setSelectedPlayer(null)}
@@ -9271,6 +9718,8 @@ export default function App() {
             <ReboundContestSettings />
             <div style={{ height: 26 }} />
             <ScreenContestSettings />
+            <div style={{ height: 26 }} />
+            <OnCourtVideoSettings />
             <div style={{ height: 26 }} />
             <BoxColumnAliasesSettings />
             <div style={{ height: 26 }} />
@@ -10042,7 +10491,7 @@ function matchScoutingTeamKey(teams, name) {
   return keys.find(k => words(k).some(w => nWords.includes(w))) || null;
 }
 
-function HomeTab({ session, isCoach, playerName, allPlays, roster, matchFilter, team, goToPlayer, goToPlayers, goToScouting, goToTeam, goToPlanning, goToDraw, goToMontage, visibility }) {
+function HomeTab({ session, isCoach, playerName, allPlays, allOnCourtPlays, roster, matchFilter, team, goToPlayer, goToPlayers, goToScouting, goToTeam, goToPlanning, goToDraw, goToMontage, visibility }) {
   const box = useBoxScore(playerName, matchFilter);
   const advanced = useTeamAdvancedStats(matchFilter);
   const objectives = useObjectives(playerName || "");
@@ -10277,6 +10726,7 @@ function HomeTab({ session, isCoach, playerName, allPlays, roster, matchFilter, 
   const plays = playerName ? allPlays.filter(p => p.player === playerName) : [];
   const off = plays.filter(isOffense);
   const def = plays.filter(isDefense);
+  const onCourtPlaysForPlayer = playerName ? (allOnCourtPlays || []).filter(p => p.player === playerName) : [];
 
   const teamOff = allPlays.filter(isOffense);
   const teamDef = allPlays.filter(isDefense);
@@ -10635,7 +11085,7 @@ function HomeTab({ session, isCoach, playerName, allPlays, roster, matchFilter, 
               {off.length === 0 && def.length === 0 ? (
                 <EmptyState text="No action coded yet (Import Match tab)." />
               ) : (
-                <OffenseDefenseBreakdown off={off} def={def} detailTables={false} context="players" showShotTime={false} />
+                <OffenseDefenseBreakdown off={off} def={def} onCourtPlays={onCourtPlaysForPlayer} detailTables={false} context="players" showShotTime={false} />
               )}
             </>
           )}
@@ -12136,13 +12586,17 @@ function ReboundContestImportPanel({ roster }) {
     setFileErr(""); setPreview(null);
     try {
       const buf = await file.arrayBuffer();
-      const { events, unmatchedColumns } = parseReboundContestFile(buf, roster, categories);
+      // Demandé par l'utilisateur : accepter aussi la timeline .SCTimeline unifiée (Coding +
+      // Rebound Contest + Screen Contest dans un seul fichier) — essayée en premier, repli sur
+      // l'ancien import CSV/Excel solo si ce n'est manifestement pas ce format.
+      const scJson = tryParseAsSCTimelineJson(buf);
+      const { events, unmatchedColumns, videoPathHint } = scJson ? parseContestSCTimeline(scJson, roster, categories) : parseReboundContestFile(buf, roster, categories);
       if (!events.length) throw new Error(`No ${categories.map(c => c.label).join("/")} event found in this file — check the "button" column (recognized words: ${categories.flatMap(c => c.matchValues).join(", ")}) and the player columns ("Name 0", "Name 1", "Name 2").`);
       // Pré-remplit le libellé à partir du nom du fichier (ex. "Practice_18_Aout_export.csv"
       // -> "Practice 18 Aout"), comme demandé implicitement par l'exemple envoyé.
-      const guessedLabel = file.name.replace(/\.(csv|xlsx?|xls)$/i, "").replace(/_export$/i, "").replace(/_/g, " ").trim();
+      const guessedLabel = file.name.replace(/\.(csv|xlsx?|xls|sctimeline)$/i, "").replace(/_export$/i, "").replace(/_/g, " ").trim();
       setLabel(guessedLabel);
-      setPreview({ events, unmatchedColumns });
+      setPreview({ events, unmatchedColumns, videoPathHint, hasVideo: !!scJson });
     } catch (err) {
       setFileErr(err.message || "Unable to read this file.");
     }
@@ -12166,17 +12620,18 @@ function ReboundContestImportPanel({ roster }) {
       <SectionTitle eyebrow={tabName} title={`Import a ${categories.map(c => c.label).join(" / ")} session`} />
       <div style={{ fontSize: 12.5, color: "#8B93A1", marginBottom: 16, maxWidth: 600 }}>
         One row per rebound event, with a "button" column ({categories.map(c => c.matchValues.join("/")).join(" or ")}) and 3 columns per
-        player ("Name 0", "Name 1", "Name 2") marking the points earned on that event.
+        player ("Name 0", "Name 1", "Name 2") marking the points earned on that event. A unified .SCTimeline file
+        (same one used in Import Match) is also accepted — the matching rows are read automatically.
       </div>
 
       {!preview ? (
         <div style={{ border: `1px dashed ${LINE}`, borderRadius: 10, padding: 20, textAlign: "center", marginBottom: 20 }}>
-          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} style={{ color: "#8B93A1", fontSize: 13 }} />
+          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv,.sctimeline,.SCTimeline" onChange={handleFile} style={{ color: "#8B93A1", fontSize: 13 }} />
           {fileErr && <div style={{ color: RED, fontSize: 12.5, marginTop: 10 }}>{fileErr}</div>}
         </div>
       ) : (
         <div style={{ background: PANEL, border: `1px solid ${AMBER}`, borderRadius: 10, padding: 16, marginBottom: 20 }}>
-          <div style={{ fontSize: 13, color: TEAL, marginBottom: 10 }}>{preview.events.length} event{preview.events.length !== 1 ? "s" : ""} found ({categories.map(c => `${preview.events.filter(e => e.categoryKey === c.key).length} ${c.label}`).join(", ")})</div>
+          <div style={{ fontSize: 13, color: TEAL, marginBottom: 10 }}>{preview.hasVideo ? "Video timestamps included (.SCTimeline) — " : ""}{preview.events.length} event{preview.events.length !== 1 ? "s" : ""} found ({categories.map(c => `${preview.events.filter(e => e.categoryKey === c.key).length} ${c.label}`).join(", ")})</div>
           {preview.unmatchedColumns.length > 0 && (
             <div style={{ fontSize: 12, color: AMBER, marginBottom: 10 }}>
               These column names don't match anyone in the roster, so they were ignored: {preview.unmatchedColumns.join(", ")}.
@@ -12253,13 +12708,16 @@ function ScreenContestImportPanel({ roster }) {
     try {
       const buf = await file.arrayBuffer();
       const isDnk = /\.dnk$/i.test(file.name);
-      const { events, unmatchedColumns, videoPathHint } = isDnk ? await parseScreenContestDnk(buf, roster, categories) : parseReboundContestFile(buf, roster, categories);
+      // Demandé par l'utilisateur : accepter aussi la timeline .SCTimeline unifiée (Coding +
+      // Rebound Contest + Screen Contest dans un seul fichier), essayée avant le .dnk/CSV solo.
+      const scJson = !isDnk ? tryParseAsSCTimelineJson(buf) : null;
+      const { events, unmatchedColumns, videoPathHint } = scJson ? parseContestSCTimeline(scJson, roster, categories) : isDnk ? await parseScreenContestDnk(buf, roster, categories) : parseReboundContestFile(buf, roster, categories);
       if (!events.length) throw new Error(`No ${categories.map(c => c.label).join("/")} event found in this file — check the "button" column (recognized words: ${categories.flatMap(c => c.matchValues).join(", ")}) and the player columns ("Name 0", "Name 1").`);
       // Pré-remplit le libellé à partir du nom du fichier (ex. "Practice_18_Aout_export.csv"
       // -> "Practice 18 Aout"), comme demandé implicitement par l'exemple envoyé.
-      const guessedLabel = file.name.replace(/\.(csv|xlsx?|xls|dnk)$/i, "").replace(/_export$/i, "").replace(/_/g, " ").trim();
+      const guessedLabel = file.name.replace(/\.(csv|xlsx?|xls|dnk|sctimeline)$/i, "").replace(/_export$/i, "").replace(/_/g, " ").trim();
       setLabel(guessedLabel);
-      setPreview({ events, unmatchedColumns, videoPathHint, hasVideo: isDnk });
+      setPreview({ events, unmatchedColumns, videoPathHint, hasVideo: isDnk || !!scJson });
     } catch (err) {
       setFileErr(err.message || "Unable to read this file.");
     }
@@ -12286,10 +12744,11 @@ function ScreenContestImportPanel({ roster }) {
     try {
       const buf = await file.arrayBuffer();
       const isDnk = /\.dnk$/i.test(file.name);
-      const { events } = isDnk ? await parseScreenContestDnk(buf, roster, categories) : parseReboundContestFile(buf, roster, categories);
+      const scJson = !isDnk ? tryParseAsSCTimelineJson(buf) : null;
+      const { events } = scJson ? parseContestSCTimeline(scJson, roster, categories) : isDnk ? await parseScreenContestDnk(buf, roster, categories) : parseReboundContestFile(buf, roster, categories);
       if (!events.length) throw new Error("No event found in this file.");
       await editSession(id, { events });
-      setReplaceMsg(`Session updated — ${events.length} events${isDnk ? ", with video timestamps" : ""}.`);
+      setReplaceMsg(`Session updated — ${events.length} events${(isDnk || scJson) ? ", with video timestamps" : ""}.`);
     } catch (err) { setReplaceMsg(err.message || "Unable to read this file."); }
   }
 
@@ -12301,17 +12760,18 @@ function ScreenContestImportPanel({ roster }) {
       <SectionTitle eyebrow={tabName} title={`Import a ${categories.map(c => c.label).join(" / ")} session`} />
       <div style={{ fontSize: 12.5, color: "#8B93A1", marginBottom: 16, maxWidth: 600 }}>
         One row per screen event, with a "button" column ({categories.map(c => c.matchValues.join("/")).join(" or ")}) and 2 columns per
-        player ("Name 0", "Name 1") marking the point earned on that event (1 or 0). Import the .dnk project instead of the CSV to get the video clips (click a percentage in the ranking).
+        player ("Name 0", "Name 1") marking the point earned on that event (1 or 0). Import the .dnk project, or a unified
+        .SCTimeline file (same one used in Import Match — the matching rows are read automatically), instead of the CSV to get the video clips (click a percentage in the ranking).
       </div>
 
       {!preview ? (
         <div style={{ border: `1px dashed ${LINE}`, borderRadius: 10, padding: 20, textAlign: "center", marginBottom: 20 }}>
-          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv,.dnk" onChange={handleFile} style={{ color: "#8B93A1", fontSize: 13 }} />
+          <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv,.dnk,.sctimeline,.SCTimeline" onChange={handleFile} style={{ color: "#8B93A1", fontSize: 13 }} />
           {fileErr && <div style={{ color: RED, fontSize: 12.5, marginTop: 10 }}>{fileErr}</div>}
         </div>
       ) : (
         <div style={{ background: PANEL, border: `1px solid ${AMBER}`, borderRadius: 10, padding: 16, marginBottom: 20 }}>
-          <div style={{ fontSize: 13, color: TEAL, marginBottom: 10 }}>{preview.hasVideo ? "Video timestamps included (.dnk) — " : "No video timestamps (CSV) — "}{preview.events.length} event{preview.events.length !== 1 ? "s" : ""} found ({categories.map(c => `${preview.events.filter(e => e.categoryKey === c.key).length} ${c.label}`).join(", ")})</div>
+          <div style={{ fontSize: 13, color: TEAL, marginBottom: 10 }}>{preview.hasVideo ? "Video timestamps included — " : "No video timestamps (CSV) — "}{preview.events.length} event{preview.events.length !== 1 ? "s" : ""} found ({categories.map(c => `${preview.events.filter(e => e.categoryKey === c.key).length} ${c.label}`).join(", ")})</div>
           {preview.unmatchedColumns.length > 0 && (
             <div style={{ fontSize: 12, color: AMBER, marginBottom: 10 }}>
               These column names don't match anyone in the roster, so they were ignored: {preview.unmatchedColumns.join(", ")}.
@@ -12331,7 +12791,7 @@ function ScreenContestImportPanel({ roster }) {
       {index.length > 0 && (
         <>
           <div style={{ fontSize: 12.5, fontWeight: 700, color: "#8B93A1", textTransform: "uppercase", marginBottom: 8 }}>Imported sessions</div>
-          <input ref={replaceRef} type="file" accept=".xlsx,.xls,.csv,.dnk" onChange={handleReplace} style={{ display: "none" }} />
+          <input ref={replaceRef} type="file" accept=".xlsx,.xls,.csv,.dnk,.sctimeline,.SCTimeline" onChange={handleReplace} style={{ display: "none" }} />
           {replaceMsg && <div style={{ fontSize: 12.5, color: replaceMsg.startsWith("Session updated") ? TEAL : RED, marginBottom: 8 }}>{replaceMsg}</div>}
           {index.slice().reverse().map(s => (
             <div key={s.id} style={{ ...btnRow, marginBottom: 6, cursor: "default" }}>
@@ -13004,7 +13464,7 @@ function PositionComparisonTable({ position, roster, byPlayer, playerFirst }) {
 // aucune librairie PDF n'est disponible dans cet environnement, donc on passe par
 // window.print() avec une mise en page dédiée).
 
-function PlayerPrintReport({ playerName, position, off, def, box, allBox, roster }) {
+function PlayerPrintReport({ playerName, position, off, def, onCourtPlays, box, allBox, roster }) {
   const [wellnessEntries, setWellnessEntries] = useState([]);
   useEffect(() => { storeGet("wellness:" + playerName).then(w => setWellnessEntries(w || [])); }, [playerName]);
   const wellnessChartData = [...wellnessEntries].sort((a, b) => wellnessSortKey(a).localeCompare(wellnessSortKey(b)))
@@ -13089,7 +13549,7 @@ function PlayerPrintReport({ playerName, position, off, def, box, allBox, roster
       )}
 
       <h2 style={{ fontSize: 16, marginTop: 24, marginBottom: 8 }}>Offense / Defense</h2>
-      <OffenseDefenseBreakdown off={off} def={def} forPrint detailTables={false} showShotTime={false} />
+      <OffenseDefenseBreakdown off={off} def={def} onCourtPlays={onCourtPlays} forPrint detailTables={false} showShotTime={false} />
 
       <h2 style={{ fontSize: 16, marginTop: 24, marginBottom: 8 }}>Objectives</h2>
       {(() => {
@@ -13161,12 +13621,14 @@ function PlayerPrintReport({ playerName, position, off, def, box, allBox, roster
   );
 }
 
-function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilter, visibility, teamId, teamName, initialSubtab, onEditPlayer }) {
+function PlayerDetail({ playerName, allPlays, allOnCourtPlays, allOnCourtIntervals, roster, onBack, isCoach, matchFilter, visibility, teamId, teamName, initialSubtab, onEditPlayer }) {
   const v = (visibility || DEFAULT_VISIBILITY);
   const pd = v.playerDetail || DEFAULT_VISIBILITY.playerDetail;
   const plays = allPlays.filter(p => p.player === playerName);
   const off = plays.filter(isOffense);
   const def = plays.filter(isDefense);
+  // Voir OffenseDefenseBreakdown : remplace le bloc "Plays" par la rentabilité "sur le terrain".
+  const onCourtPlaysForPlayer = useMemo(() => (allOnCourtPlays || []).filter(p => p.player === playerName), [allOnCourtPlays, playerName]);
   const { thresholds: shotChartThresholds } = useShotChartThresholds();
   const games = useMemo(() => Array.from(new Set(plays.map(p => p.matchId))), [plays]);
   const box = useBoxScore(playerName, matchFilter);
@@ -13204,6 +13666,13 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
   const clipTagNames = [`${playerName} Clip`, `${playerName} Clips`];
   const clipPlays = useMemo(() => allPlays.filter(p => clipTagNames.some(n => tagIsSet(p.tags, n))), [allPlays, playerName]);
   const [showClipsModal, setShowClipsModal] = useState(false);
+
+  // Demandé par l'utilisateur : bouton "On court" à côté de "Clips" — un montage unique de TOUT
+  // le temps de ce joueur sur le terrain (lignes "Terrain <Nom>" de la timeline, voir
+  // allOnCourtIntervals), avec en haut à gauche de chaque segment "Terrain <Nom> #N" (N = ordre
+  // chronologique dans le montage final, matchs mélangés si plusieurs sont sélectionnés).
+  const onCourtIntervalsForPlayer = useMemo(() => (allOnCourtIntervals || []).filter(p => p.player === playerName), [allOnCourtIntervals, playerName]);
+  const [showOnCourtModal, setShowOnCourtModal] = useState(false);
 
   return (
     <div>
@@ -13258,6 +13727,19 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
               <span style={{ position: "absolute", top: -4, right: -4, background: AMBER, color: "#1A1E24", borderRadius: "50%", minWidth: 16, height: 16, fontSize: 9.5, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", padding: "0 3px" }}>{clipPlays.length}</span>
             )}
           </button>
+          {/* Cercle "On court" demandé par l'utilisateur : génère un montage unique de tout le
+              temps de ce joueur sur le terrain (lignes "Terrain <Nom>" — voir onCourtIntervals). */}
+          {onCourtIntervalsForPlayer.length > 0 && (
+            <button onClick={() => setShowOnCourtModal(true)} title="On-court video for this player" style={{
+              position: "relative", width: 46, height: 46, borderRadius: "50%", background: PANEL2,
+              border: `2px solid ${TEAL}`, display: "flex", flexDirection: "column", alignItems: "center",
+              justifyContent: "center", color: TEAL, cursor: "pointer", fontFamily: "inherit", flexShrink: 0, padding: 0,
+            }}>
+              <Film size={14} />
+              <span style={{ fontSize: 8.5, fontWeight: 700, marginTop: 1, lineHeight: 1 }}>On court</span>
+              <span style={{ position: "absolute", top: -4, right: -4, background: TEAL, color: "#1A1E24", borderRadius: "50%", minWidth: 16, height: 16, fontSize: 9.5, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", padding: "0 3px" }}>{onCourtIntervalsForPlayer.length}</span>
+            </button>
+          )}
           <button onClick={async () => {
             const filename = `fiche_${playerName}_${todayLocal()}.html`;
             const pdfOk = await tryExportPdf("player-print-content", filename, "light");
@@ -13380,7 +13862,7 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
               </>
             )}
 
-            <OffenseDefenseBreakdown off={off} def={def} enableClipExport detailTables={false} enableHandFilter context="players" showShotTime={false} />
+            <OffenseDefenseBreakdown off={off} def={def} onCourtPlays={onCourtPlaysForPlayer} enableClipExport detailTables={false} enableHandFilter context="players" showShotTime={false} />
           </>
         )}
 
@@ -13394,7 +13876,7 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
       </div>
 
       <div className="print-only" id="player-print-content">
-        <PlayerPrintReport playerName={playerName} position={position} off={off} def={def} box={box} allBox={allBox} roster={roster} />
+        <PlayerPrintReport playerName={playerName} position={position} off={off} def={def} onCourtPlays={onCourtPlaysForPlayer} box={box} allBox={allBox} roster={roster} />
       </div>
       <ExportModal report={exportReport} onClose={() => setExportReport(null)} />
       {showClipsModal && (
@@ -13405,6 +13887,13 @@ function PlayerDetail({ playerName, allPlays, roster, onBack, isCoach, matchFilt
           onClose={() => setShowClipsModal(false)}
           category="player"
           notesScope={playerName}
+        />
+      )}
+      {showOnCourtModal && (
+        <OnCourtVideoModal
+          playerName={playerName}
+          intervals={onCourtIntervalsForPlayer}
+          onClose={() => setShowOnCourtModal(false)}
         />
       )}
     </div>
@@ -25725,6 +26214,50 @@ function ScreenContestSettings() {
         <button onClick={addCategory} style={{ padding: "8px 16px", background: "none", border: `1px solid ${LINE}`, borderRadius: 8, color: "#8B93A1", cursor: "pointer", fontFamily: "inherit", fontSize: 12.5 }}>+ Add category</button>
         {catsDirty && (
           <button onClick={() => saveCategories(draftCats)} style={{ padding: "8px 16px", background: AMBER, border: "none", borderRadius: 8, color: "#1a1200", fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>Save categories</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Demandé par l'utilisateur : le(s) préfixe(s) reconnu(s) pour les lignes "sur le terrain" d'un
+// fichier .SCTimeline (ex. "Terrain " devant "Terrain Plaucoste") — configurable au cas où
+// Melvin change ce mot dans un futur export, ou en utilise plusieurs en parallèle. Un seul champ
+// par préfixe (pas de catégorie/mots reconnus comme Screen/Rebound Contest : ici c'est TOUJOURS
+// le nom du joueur qui suit directement le préfixe sur la même ligne).
+function OnCourtVideoSettings() {
+  const { prefixes, save } = useOnCourtPrefixes();
+  const [draft, setDraft] = useState(prefixes);
+  useEffect(() => setDraft(prefixes), [prefixes]);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(prefixes);
+
+  function updatePrefix(i, value) { setDraft(d => d.map((p, idx) => idx === i ? value : p)); }
+  function addPrefix() { setDraft(d => [...d, ""]); }
+  function removePrefix(i) { setDraft(d => d.filter((_, idx) => idx !== i)); }
+
+  return (
+    <div>
+      <SectionTitle eyebrow="Settings" title="On-court video — row prefix" />
+      <div style={{ fontSize: 12.5, color: "#8B93A1", marginBottom: 16, maxWidth: 600 }}>
+        In the .SCTimeline file, the rows giving each player's on-court time are recognized by this
+        prefix (e.g. "Terrain " before "Terrain Plaucoste") — the rest of the row name is read as the
+        player's name. Add another prefix if you ever use a different word, in French or any other language.
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 16, maxWidth: 420 }}>
+        {draft.map((p, i) => (
+          <div key={i} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <input value={p} onChange={e => updatePrefix(i, e.target.value)} placeholder="e.g. Terrain "
+              style={{ flex: 1, padding: "8px 12px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 8, color: PAPER, fontFamily: "inherit" }} />
+            {draft.length > 1 && (
+              <button onClick={() => removePrefix(i)} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer" }}><X size={15} /></button>
+            )}
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 10 }}>
+        <button onClick={addPrefix} style={{ padding: "8px 16px", background: "none", border: `1px solid ${LINE}`, borderRadius: 8, color: "#8B93A1", cursor: "pointer", fontFamily: "inherit", fontSize: 12.5 }}>+ Add prefix</button>
+        {dirty && (
+          <button onClick={() => save(draft.map(s => s.trim()).filter(Boolean))} style={{ padding: "8px 16px", background: AMBER, border: "none", borderRadius: 8, color: "#1a1200", fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>Save</button>
         )}
       </div>
     </div>
