@@ -4,7 +4,7 @@ import * as XLSX from "xlsx";
 import initSqlJs from "sql.js";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { toBlobURL } from "@ffmpeg/util";
-import { Upload, Users, LayoutGrid, LogOut, Trash2, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ShieldCheck, Plus, X, AlertTriangle, TrendingUp, TrendingDown, Minus, BarChart3, ClipboardList, Download, Camera, Search, Home, Video, Link as LinkIcon, Calendar, Star, Bell, BellOff, Pencil, RefreshCw, Film, Check } from "lucide-react";
+import { Upload, Users, LayoutGrid, LogOut, Trash2, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ShieldCheck, Plus, X, AlertTriangle, TrendingUp, TrendingDown, Minus, BarChart3, ClipboardList, Download, Camera, Search, Home, Video, Link as LinkIcon, Calendar, Star, Bell, BellOff, Pencil, RefreshCw, Film, Check, Play, Pause } from "lucide-react";
 import {
   PieChart, Pie, Cell, ComposedChart, Bar as RBar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
   RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar,
@@ -2129,6 +2129,24 @@ async function parseCodingFile(arrayBuffer, cats, unknownColumnDefault = "player
     // ne pas devoir le faire aux 6 points d'appel de parseCodingFile.
     const onCourtPrefixes = await loadOnCourtPrefixes();
     parsed = await parseTextCodingFile(arrayBuffer, cats, unknownColumnDefault, teamName, onCourtPrefixes);
+    // Demandé par l'utilisateur ("je veux simplement l'importer dans Coding, le site doit
+    // reconnaître les bonnes lignes pour alors n'avoir qu'à l'importer une seule fois") : le même
+    // fichier .SCTimeline peut aussi contenir Rebound Contest (TAG/BOX) et Screen Contest (Screen
+    // Set/Taken, Coverage, Navigation, Triangle, Safety) — on relit le JSON déjà en mémoire (coût
+    // négligeable) pour en extraire ces événements EN PLUS, avec les catégories déjà configurées
+    // dans Settings. Chacun est tenté séparément : si l'un des deux échoue (fichier sans ces
+    // lignes, ou aucune catégorie reconnue), l'autre — et surtout le Coding lui-même — n'en pâtit
+    // pas. L'import solo (CSV/Excel/.dnk dans Rebound Contest/Screen Contest) reste disponible
+    // tel quel, pour les séances sans rapport avec un match codé.
+    parsed.reboundContestEvents = [];
+    parsed.screenContestEvents = [];
+    try {
+      const json = JSON.parse(new TextDecoder("utf-8").decode(arrayBuffer).replace(/^\uFEFF/, ""));
+      if (json && json.timeline) {
+        try { parsed.reboundContestEvents = parseContestSCTimeline(json, [], await loadReboundContestCategoriesForImport()).events; } catch (e) {}
+        try { parsed.screenContestEvents = parseContestSCTimeline(json, [], await loadScreenContestCategoriesForImport()).events; } catch (e) {}
+      }
+    } catch (e) {}
   }
   // Équivalences de tags déclarées dans Backup : appliquées dès l'import.
   const aliasMap = buildTagAliasMap(await loadTagAliases());
@@ -2143,6 +2161,27 @@ async function parseCodingFile(arrayBuffer, cats, unknownColumnDefault = "player
     }
   }
   return parsed;
+}
+
+// Demandé par l'utilisateur : une session Rebound Contest / Screen Contest "liée" à ce match,
+// créée ou mise à jour automatiquement à chaque import/remplacement/réimport du fichier de
+// coding — id déterministe ("match_" + matchId), jamais en collision avec les sessions importées
+// à la main (uid()), donc jamais touchée par cette fonction. Si le fichier réimporté n'a plus ces
+// données (ex. remplacé par un .dnk plus ancien, ou par un Excel simple), la session liée est
+// retirée plutôt que laissée obsolète — les séances importées en solo restent, elles, intactes.
+async function syncContestSessionFromMatch(storageKeyPrefix, indexKey, matchId, label, date, events) {
+  const sessionId = "match_" + matchId;
+  const idx = (await storeGet(indexKey)) || [];
+  const withoutThis = idx.filter(s => s.id !== sessionId);
+  if (!events || !events.length) {
+    if (withoutThis.length !== idx.length) {
+      await storeSet(indexKey, withoutThis);
+      await storeDelete(storageKeyPrefix + sessionId);
+    }
+    return;
+  }
+  await storeSet(storageKeyPrefix + sessionId, { id: sessionId, label, date, events, autoFromMatch: true });
+  await storeSet(indexKey, [...withoutThis, { id: sessionId, label, date, eventsCount: events.length }]);
 }
 
 // Demandé par l'utilisateur : supprimer une équivalence (Tag & player name equivalences) n'annule
@@ -2168,6 +2207,8 @@ async function reimportAllStoredMatchFiles(teamName) {
       const record = await storeGet("match:" + m.id);
       if (!record) { skipped++; continue; }
       await storeSet("match:" + m.id, { ...record, plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] });
+      await syncContestSessionFromMatch("rebound_contest:", "rebound_contest_index", m.id, label, m.date, parsed.reboundContestEvents);
+      await syncContestSessionFromMatch("screen_contest:", "screen_contest_index", m.id, label, m.date, parsed.screenContestEvents);
       matchIdx = matchIdx.map(x => x.id === m.id ? { ...x, playsCount: parsed.plays.length } : x);
       (parsed.detectedPlayers || []).forEach(n => detectedPlayers.add(n));
       refreshed++;
@@ -2252,6 +2293,27 @@ async function mountVideoForFfmpeg(ffmpeg, file, slot) {
 async function unmountVideoForFfmpeg(ffmpeg, dir) {
   try { await ffmpeg.unmount(dir); } catch (e) {}
   try { await ffmpeg.deleteDir(dir); } catch (e) {}
+}
+
+// Demandé par l'utilisateur : pouvoir sortir un clip immédiatement, y compris en codant en
+// direct — sans attendre la fin du match ni l'envoi vers Import Match. Découpe simple et rapide
+// (copie de flux, pas de réencodage), même principe que les segments de buildOnCourtMontage,
+// mais pour un SEUL clip retourné aussitôt.
+async function cutSingleClipBlob(file, start, end) {
+  const ffmpeg = await getFfmpeg();
+  const videoMount = await mountVideoForFfmpeg(ffmpeg, file, "quick");
+  try {
+    const dur = Math.max(0.1, end - start);
+    const outName = "quick_clip.mp4";
+    try { await ffmpeg.deleteFile(outName); } catch (e) {}
+    await ffmpeg.exec(["-ss", String(start), "-i", videoMount.path, "-t", String(dur), "-c", "copy", "-avoid_negative_ts", "make_zero", outName]);
+    const data = await ffmpeg.readFile(outName);
+    const blob = new Blob([data.buffer], { type: "video/mp4" });
+    try { await ffmpeg.deleteFile(outName); } catch (e) {}
+    return blob;
+  } finally {
+    await unmountVideoForFfmpeg(ffmpeg, videoMount.dir);
+  }
 }
 
 // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "Could not load the font needed for the note
@@ -3337,6 +3399,81 @@ async function buildOnCourtMontage(spec, onProgress) {
   return blob;
 }
 
+// Demandé par l'utilisateur : la génération ("Adding the on-screen captions…") peut être longue
+// (réencodage de toute la vidéo assemblée) — on ne veut plus que le coach soit obligé de garder la
+// fenêtre ouverte en la regardant tourner. La génération vit donc ici, hors du cycle de vie du
+// composant modal (une Map globale, pas du useState) : fermer la fenêtre ne l'interrompt pas, elle
+// continue en arrière-plan tant que l'onglet du navigateur reste ouvert. Un seul job actif par
+// joueur (relancer "Generate" pendant qu'un job tourne déjà pour ce joueur ne fait rien).
+const ON_COURT_JOBS = new Map(); // playerName -> { status: "busy"|"done"|"error", progress, error, url }
+const ON_COURT_JOB_LISTENERS = new Set();
+function notifyOnCourtJobs() { ON_COURT_JOB_LISTENERS.forEach(fn => { try { fn(); } catch (e) {} }); }
+function useOnCourtJob(playerName) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const fn = () => setTick(t => t + 1);
+    ON_COURT_JOB_LISTENERS.add(fn);
+    return () => ON_COURT_JOB_LISTENERS.delete(fn);
+  }, []);
+  return ON_COURT_JOBS.get(playerName) || null;
+}
+function useOnCourtJobsList() {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const fn = () => setTick(t => t + 1);
+    ON_COURT_JOB_LISTENERS.add(fn);
+    return () => ON_COURT_JOB_LISTENERS.delete(fn);
+  }, []);
+  return Array.from(ON_COURT_JOBS.entries());
+}
+function startOnCourtJob(playerName, clips) {
+  const existing = ON_COURT_JOBS.get(playerName);
+  if (existing && existing.status === "busy") return;
+  if (existing && existing.url) URL.revokeObjectURL(existing.url);
+  ON_COURT_JOBS.set(playerName, { status: "busy", progress: "Starting…", error: "", url: null });
+  notifyOnCourtJobs();
+  buildOnCourtMontage({ clips }, (p) => {
+    const job = ON_COURT_JOBS.get(playerName);
+    if (job && job.status === "busy") { job.progress = p; notifyOnCourtJobs(); }
+  }).then(blob => {
+    const url = URL.createObjectURL(blob);
+    ON_COURT_JOBS.set(playerName, { status: "done", progress: "", error: "", url });
+    notifyOnCourtJobs();
+  }).catch(err => {
+    ON_COURT_JOBS.set(playerName, { status: "error", progress: "", error: err.message || "Unable to generate this video.", url: null });
+    notifyOnCourtJobs();
+  });
+}
+
+// Petite pastille persistante (visible depuis n'importe quel onglet de l'appli, montée une seule
+// fois au niveau racine) listant les vidéos "On court" en cours/terminées, pour pouvoir fermer la
+// fenêtre de génération et retrouver le résultat plus tard sans devoir rouvrir la fiche du joueur.
+function OnCourtJobsIndicator() {
+  const jobs = useOnCourtJobsList();
+  if (!jobs.length) return null;
+  return (
+    <div style={{ position: "fixed", right: 16, bottom: 16, zIndex: 1200, display: "flex", flexDirection: "column", gap: 8, maxWidth: 320 }}>
+      {jobs.map(([playerName, job]) => (
+        <div key={playerName} style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, padding: "10px 12px", boxShadow: "0 4px 16px rgba(0,0,0,0.35)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+            <div style={{ fontSize: 12.5, color: PAPER, fontWeight: 600 }}>Terrain {playerName}</div>
+            <button onClick={() => { if (job.url) URL.revokeObjectURL(job.url); ON_COURT_JOBS.delete(playerName); notifyOnCourtJobs(); }}
+              style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer", lineHeight: 1, padding: 0 }}><X size={14} /></button>
+          </div>
+          {job.status === "busy" && <div style={{ fontSize: 11.5, color: "#8B93A1", marginTop: 4 }}>{job.progress || "Processing…"}</div>}
+          {job.status === "error" && <div style={{ fontSize: 11.5, color: RED, marginTop: 4 }}>{job.error}</div>}
+          {job.status === "done" && (
+            <a href={job.url} download={`terrain_${playerName}_${todayLocal()}.mp4`}
+              style={{ ...btnPrimary, display: "block", textAlign: "center", textDecoration: "none", marginTop: 6, padding: "6px 10px", fontSize: 12 }}>
+              Video ready — Download
+            </a>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function OnCourtVideoModal({ playerName, intervals, onClose }) {
   // Un lot par match — une vidéo locale à fournir par match (mémorisée le temps de la session,
   // même principe que CLIP_VIDEO_CACHE pour les autres fenêtres de clips, préfixe dédié pour ne
@@ -3361,32 +3498,23 @@ function OnCourtVideoModal({ playerName, intervals, onClose }) {
   const totalDuration = groups.reduce((s, g) => s + g.stints.reduce((s2, st) => s2 + Math.max(0, st.end - st.start), 0), 0);
   const canGenerate = groups.length > 0 && groups.every(g => fileOf(g.key));
 
-  const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState("");
-  const [error, setError] = useState("");
-  const [resultUrl, setResultUrl] = useState(null);
-  const resultUrlRef = useRef(null);
+  // Demandé par l'utilisateur : la génération tourne hors de ce composant (voir ON_COURT_JOBS
+  // au-dessus) — fermer cette fenêtre pendant que ça tourne ne l'interrompt pas, la vidéo continue
+  // de se préparer en arrière-plan et une pastille (bas-droite de l'écran) permet de la télécharger
+  // une fois prête, même après avoir quitté la fiche du joueur.
+  const job = useOnCourtJob(playerName);
+  const busy = job?.status === "busy";
+  const error = job?.status === "error" ? job.error : "";
+  const resultUrl = job?.status === "done" ? job.url : null;
 
-  useEffect(() => () => { if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current); }, []);
-
-  async function generate() {
+  function generate() {
     if (!canGenerate || busy) return;
-    setBusy(true); setError("");
-    if (resultUrlRef.current) { URL.revokeObjectURL(resultUrlRef.current); resultUrlRef.current = null; setResultUrl(null); }
-    try {
-      // Ordre chronologique global (matchs triés par date, puis stints triés par heure dans
-      // chaque match) : la numérotation "#N" des légendes suit cet ordre, celui du montage final.
-      const clips = [];
-      groups.forEach(g => g.stints.forEach(st => clips.push({ file: fileOf(g.key), label: g.label, start: st.start, end: st.end })));
-      clips.forEach((c, i) => { c.caption = `Terrain ${playerName} #${i + 1}`; });
-      const blob = await buildOnCourtMontage({ clips }, setProgress);
-      const url = URL.createObjectURL(blob);
-      resultUrlRef.current = url;
-      setResultUrl(url);
-    } catch (err) {
-      setError(err.message || "Unable to generate this video.");
-    }
-    setBusy(false); setProgress("");
+    // Ordre chronologique global (matchs triés par date, puis stints triés par heure dans
+    // chaque match) : la numérotation "#N" des légendes suit cet ordre, celui du montage final.
+    const clips = [];
+    groups.forEach(g => g.stints.forEach(st => clips.push({ file: fileOf(g.key), label: g.label, start: st.start, end: st.end })));
+    clips.forEach((c, i) => { c.caption = `Terrain ${playerName} #${i + 1}`; });
+    startOnCourtJob(playerName, clips);
   }
 
   return (
@@ -3402,6 +3530,7 @@ function OnCourtVideoModal({ playerName, intervals, onClose }) {
         <p style={{ fontSize: 12.5, color: "#8B93A1", lineHeight: 1.6, margin: "8px 0 16px" }}>
           {totalStints} stint{totalStints !== 1 ? "s" : ""} found across {groups.length} match{groups.length !== 1 ? "es" : ""} ({fmtClock(totalDuration)} total) — one single video, cut quickly (clips may start/end a second or two off) with "Terrain {playerName} #N" shown on each segment.
           Insert the videos you have — nothing is uploaded, everything is cut directly in your browser.
+          {busy && " You can close this window — the video keeps generating in the background, and a notification will appear at the bottom-right of the screen to download it once it's ready."}
         </p>
 
         {groups.length === 0 ? (
@@ -6418,6 +6547,19 @@ const DEFAULT_SCREEN_CONTEST_CATEGORIES = [
   { key: "coverage", label: "Coverage", matchValues: ["DEFENSE (GOOD COVERAGE)", "DEFENSE", "COVERAGE"], pointDescriptions: ["pick coverage not well executed", "pick coverage well executed"] },
 ];
 const DEFAULT_SCREEN_CONTEST_TAB_NAME = "Screen Contest";
+// Demandé par l'utilisateur : "Vasy, je veux simplement l'importer dans Coding, le site doit
+// reconnaître les bonnes lignes pour alors n'avoir qu'à l'importer une seule fois" — chargeurs
+// simples (pas de cache module, appelés une seule fois par import) utilisés UNIQUEMENT par
+// parseCodingFile (voir plus bas) pour lire les catégories déjà configurées depuis Import Match,
+// sans que l'utilisateur ait à réimporter le même fichier dans Rebound Contest / Screen Contest.
+async function loadReboundContestCategoriesForImport() {
+  const v = await storeGet("rebound_contest_categories");
+  return (v && v.length) ? v : DEFAULT_REBOUND_CONTEST_CATEGORIES;
+}
+async function loadScreenContestCategoriesForImport() {
+  const v = await storeGet("screen_contest_categories");
+  return (v && v.length) ? v : DEFAULT_SCREEN_CONTEST_CATEGORIES;
+}
 function useScreenContestCategories() {
   const [categories, setCategories] = useState(DEFAULT_SCREEN_CONTEST_CATEGORIES);
   useEffect(() => { storeGet("screen_contest_categories").then(v => setCategories(v && v.length ? v : DEFAULT_SCREEN_CONTEST_CATEGORIES)); }, []);
@@ -9003,6 +9145,1110 @@ function PlayerBadges({ name, size = 40, max = 3, expandable = false }) {
   );
 }
 
+// =============================================================================================
+// Onglet CODING — demandé par l'utilisateur : "je veux pouvoir créer complètement des timelines,
+// mais aussi en modifier des déjà existantes (.dnk ou .SCTimeline), le but étant de ne plus
+// utiliser Sportscode". Live tagging pendant la vidéo (comme Sportscode), export/réexport vers
+// .dnk ET .SCTimeline pour rester compatible, et réutilisation à 100% des catégories déjà
+// configurées dans Settings (Playtypes, Plays, Possession…, Rebound Contest, Screen Contest) —
+// rien de nouveau à reconfigurer. Une fois terminé, le projet est envoyé telle une vraie
+// .SCTimeline dans l'EXACTE même chaîne d'import que "Import Match" (parseCodingFile), pour que
+// 100% des statistiques déjà existantes (Team Play, fiches joueurs, Rebound/Screen Contest, clips,
+// vidéo "sur le terrain"…) fonctionnent sans aucune divergence avec un fichier codé dans Sportscode.
+//
+// Modèle interne, indépendant du format de fichier :
+//   project = { id, name, date, opponent, linkedMatchId, updatedAt,
+//               rows: [ { id, name, kind: "offense"|"defense"|"oncourt"|"rebound"|"screen"|"custom",
+//                         instances: [ { id, start, end, labels: [{group, name}] } ] } ] }
+// "name" d'une ligne EST le nom exporté (Offense/Defense, "Terrain <Joueur>", ou la valeur
+// reconnue d'une catégorie Rebound/Screen Contest) — c'est lui qui est relu ensuite par
+// parseSCTimelineCodingFile/parseContestSCTimeline, EXACTEMENT comme un vrai export Sportscode.
+// =============================================================================================
+
+const CODING_PROJECTS_INDEX_KEY = "coding_projects_index";
+
+async function loadCodingProjectsIndex() { return (await storeGet(CODING_PROJECTS_INDEX_KEY)) || []; }
+async function saveCodingProject(project) {
+  const next = { ...project, updatedAt: Date.now() };
+  await storeSet("coding_project:" + project.id, next);
+  const idx = await loadCodingProjectsIndex();
+  const entry = { id: project.id, name: project.name, date: project.date || "", opponent: project.opponent || "", linkedMatchId: project.linkedMatchId || null, updatedAt: next.updatedAt, rowsCount: next.rows.length, instancesCount: next.rows.reduce((s, r) => s + r.instances.length, 0) };
+  const withoutThis = idx.filter(e => e.id !== project.id);
+  await storeSet(CODING_PROJECTS_INDEX_KEY, [...withoutThis, entry].sort((a, b) => b.updatedAt - a.updatedAt));
+  return next;
+}
+async function loadCodingProject(id) { return await storeGet("coding_project:" + id); }
+async function deleteCodingProject(id) {
+  await storeDelete("coding_project:" + id);
+  const idx = await loadCodingProjectsIndex();
+  await storeSet(CODING_PROJECTS_INDEX_KEY, idx.filter(e => e.id !== id));
+}
+
+// Lignes de départ d'un NOUVEAU projet : Offense/Defense, une ligne par catégorie Rebound Contest
+// et Screen Contest déjà configurée (Settings), une ligne "Terrain <Joueur>" par joueur actif du
+// roster. Un projet chargé depuis un fichier existant (.dnk/.SCTimeline) garde, lui, EXACTEMENT
+// les lignes telles qu'elles existaient dans ce fichier (voir loadFullSCTimelineProject/
+// loadFullDnkProject) — jamais régénérées depuis la config actuelle.
+function newCodingRows(roster, reboundCats, screenCats) {
+  const rows = [
+    { id: uid(), name: "Offense", kind: "offense", instances: [] },
+    { id: uid(), name: "Defense", kind: "defense", instances: [] },
+  ];
+  for (const cat of (reboundCats || [])) rows.push({ id: uid(), name: (cat.matchValues && cat.matchValues[0]) || cat.label, kind: "rebound", categoryLabel: cat.label, instances: [] });
+  for (const cat of (screenCats || [])) rows.push({ id: uid(), name: (cat.matchValues && cat.matchValues[0]) || cat.label, kind: "screen", categoryLabel: cat.label, instances: [] });
+  for (const p of (roster || [])) rows.push({ id: uid(), name: "Terrain " + p.name, kind: "oncourt", playerName: p.name, instances: [] });
+  return rows;
+}
+
+// --- Lecture complète (round-trip) d'un .SCTimeline existant — toutes les lignes/instances/labels
+// telles quelles, sans aucune extraction/filtrage (contrairement à parseSCTimelineCodingFile, qui
+// n'en tire QUE les statistiques). Permet de reprendre l'édition d'un match déjà codé sous
+// Sportscode directement dans cet onglet.
+function loadFullSCTimelineProject(parsedJson, fallbackName) {
+  const timeline = parsedJson && parsedJson.timeline;
+  if (!timeline || !Array.isArray(timeline.rows)) throw new Error("Unrecognized .SCTimeline file (no timeline found).");
+  const rows = timeline.rows.map(row => ({
+    id: uid(),
+    name: String(row.name || "").trim() || "Row",
+    kind: "custom",
+    instances: (row.instances || []).filter(i => i.startTime !== undefined && i.startTime !== null && i.endTime !== undefined && i.endTime !== null).map(i => ({
+      id: uid(), start: i.startTime, end: i.endTime, labels: (i.labels || []).map(l => ({ group: String(l.group || ""), name: String(l.name ?? "") })),
+    })),
+  }));
+  const pathHint = timeline.packagePath ? String(timeline.packagePath).split(/[\\/]/).pop() : null;
+  return { name: (pathHint || fallbackName || "Imported project").replace(/\.\w+$/, ""), rows };
+}
+
+// --- Lecture complète (round-trip) d'un .dnk existant — même principe, mais depuis le schéma
+// SQLite (category/tag/button/timeline_entry/timeline_entry_tag) : chaque "button" devient une
+// ligne, chaque timeline_entry une instance, chaque tag (avec sa catégorie) un label {group, name}.
+async function loadFullDnkProject(arrayBuffer, fallbackName) {
+  const SQL = await getSqlJs();
+  let db;
+  try { db = new SQL.Database(new Uint8Array(arrayBuffer)); } catch (e) { throw new Error("Unreadable .dnk file (not a valid project database)."); }
+  try {
+    const tableNames = new Set(db.exec("SELECT name FROM sqlite_master WHERE type='table'")[0]?.values.map(r => r[0]) || []);
+    for (const required of ["category", "tag", "button", "timeline_entry", "timeline_entry_tag"]) {
+      if (!tableNames.has(required)) throw new Error(`Unrecognized .dnk file (missing "${required}" table).`);
+    }
+    const catNameById = new Map((db.exec("SELECT id, name FROM category")[0]?.values || []).map(([id, name]) => [id, String(name)]));
+    const tagInfoById = new Map((db.exec("SELECT id, name, category_id FROM tag")[0]?.values || []).map(([id, name, catId]) => [id, { name: String(name), group: catNameById.get(catId) || "" }]));
+    const buttonNameById = new Map((db.exec("SELECT id, name FROM button")[0]?.values || []).map(([id, name]) => [id, String(name)]));
+    const labelsByEntry = new Map();
+    for (const [entryId, tagId] of (db.exec("SELECT timeline_entry_id, tag_id FROM timeline_entry_tag")[0]?.values || [])) {
+      const info = tagInfoById.get(tagId);
+      if (!info) continue;
+      if (!labelsByEntry.has(entryId)) labelsByEntry.set(entryId, []);
+      labelsByEntry.get(entryId).push({ group: info.group, name: info.name });
+    }
+    const rowsByButton = new Map(); // buttonId -> row
+    for (const [entryId, buttonId, tStart, tEnd] of (db.exec("SELECT id, button_id, timestamp_start, timestamp_end FROM timeline_entry ORDER BY timestamp_start")[0]?.values || [])) {
+      if (!rowsByButton.has(buttonId)) rowsByButton.set(buttonId, { id: uid(), name: buttonNameById.get(buttonId) || "Row", kind: "custom", instances: [] });
+      rowsByButton.get(buttonId).instances.push({ id: uid(), start: tStart, end: tEnd, labels: labelsByEntry.get(entryId) || [] });
+    }
+    let videoPathHint = null;
+    try {
+      const cfg = db.exec("SELECT value FROM configuration WHERE name = 'video_path'");
+      if (cfg.length && cfg[0].values.length) videoPathHint = String(cfg[0].values[0][0]).split(/[\\/]/).pop();
+    } catch (e) { /* non bloquant */ }
+    return { name: (videoPathHint || fallbackName || "Imported project").replace(/\.\w+$/, ""), rows: Array.from(rowsByButton.values()) };
+  } finally {
+    db.close();
+  }
+}
+
+// --- Écriture .SCTimeline (JSON) — objet JS, pas encore stringifié : réutilisé tel quel à la fois
+// pour l'export fichier (JSON.stringify) et pour l'envoi direct dans le pipeline d'import existant
+// (voir codingProjectToArrayBuffer) sans jamais dupliquer la logique d'extraction des stats.
+function buildSCTimelineJsonObject(project) {
+  return {
+    timeline: {
+      rows: project.rows.map(r => ({
+        name: r.name,
+        color: "#3B82F6",
+        instances: r.instances.map(i => ({ startTime: i.start, endTime: i.end, uniqueId: i.id, labels: i.labels })),
+      })),
+      packagePath: project.name || "HoopTrack Coding",
+      currentModifyCount: project.rows.reduce((s, r) => s + r.instances.length, 0),
+      uniqueId: project.id,
+      labels: [],
+    },
+    currentPlaybackTime: 0,
+  };
+}
+// Encode l'objet .SCTimeline en ArrayBuffer — permet de réutiliser TEL QUEL parseCodingFile
+// (lecture/extraction stats déjà existante, utilisée par Import Match) sans aucune duplication :
+// l'onglet Coding ne fait que PRODUIRE une .SCTimeline valide, jamais sa propre extraction.
+function codingProjectToArrayBuffer(project) {
+  return new TextEncoder().encode(JSON.stringify(buildSCTimelineJsonObject(project))).buffer;
+}
+
+// --- Écriture .dnk (SQLite, via sql.js) — reconstruit le même schéma que celui lu par
+// parseDnkCodingFile/loadFullDnkProject (category/tag/button/timeline_entry/timeline_entry_tag/
+// configuration), pour qu'un fichier réexporté ici reste un .dnk valide et relisible partout.
+async function buildDnkFileBlob(project) {
+  const SQL = await getSqlJs();
+  const db = new SQL.Database();
+  try {
+    db.run(`
+      CREATE TABLE category (id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE tag (id INTEGER PRIMARY KEY, name TEXT, category_id INTEGER);
+      CREATE TABLE button (id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE timeline_entry (id INTEGER PRIMARY KEY, button_id INTEGER, timestamp_start REAL, timestamp_end REAL);
+      CREATE TABLE timeline_entry_tag (timeline_entry_id INTEGER, tag_id INTEGER);
+      CREATE TABLE configuration (name TEXT, value TEXT);
+    `);
+    const catIdByName = new Map();
+    let nextCatId = 1, nextTagId = 1, nextButtonId = 1, nextEntryId = 1;
+    const tagIdByKey = new Map(); // group + "\u0001" + name -> tag id
+    const buttonIdByName = new Map();
+    db.run("INSERT INTO configuration (name, value) VALUES ('video_path', ?)", [project.name || "HoopTrack Coding"]);
+    for (const row of project.rows) {
+      if (!buttonIdByName.has(row.name)) {
+        buttonIdByName.set(row.name, nextButtonId);
+        db.run("INSERT INTO button (id, name) VALUES (?, ?)", [nextButtonId, row.name]);
+        nextButtonId++;
+      }
+      const buttonId = buttonIdByName.get(row.name);
+      for (const inst of row.instances) {
+        const entryId = nextEntryId++;
+        db.run("INSERT INTO timeline_entry (id, button_id, timestamp_start, timestamp_end) VALUES (?, ?, ?, ?)", [entryId, buttonId, inst.start, inst.end]);
+        for (const label of inst.labels) {
+          const group = label.group || "Tag";
+          const key = group + "\u0001" + label.name;
+          if (!tagIdByKey.has(key)) {
+            if (!catIdByName.has(group)) {
+              catIdByName.set(group, nextCatId);
+              db.run("INSERT INTO category (id, name) VALUES (?, ?)", [nextCatId, group]);
+              nextCatId++;
+            }
+            const tagId = nextTagId++;
+            db.run("INSERT INTO tag (id, name, category_id) VALUES (?, ?, ?)", [tagId, label.name, catIdByName.get(group)]);
+            tagIdByKey.set(key, tagId);
+          }
+          db.run("INSERT INTO timeline_entry_tag (timeline_entry_id, tag_id) VALUES (?, ?)", [entryId, tagIdByKey.get(key)]);
+        }
+      }
+    }
+    const data = db.export();
+    return new Blob([data.buffer], { type: "application/octet-stream" });
+  } finally {
+    db.close();
+  }
+}
+
+// Ajoute/retire UNE étiquette {group, name} sur une instance précise — fonction unique utilisée
+// pour TOUS les pickers (catégories de tags, Players, Sur le terrain, Assist/Rebound/Steal/
+// Turnover/Block/Defender) : toggle simple (présente → retirée, absente → ajoutée).
+function toggleCodingLabel(rows, rowId, instanceId, group, name) {
+  return rows.map(r => {
+    if (r.id !== rowId) return r;
+    return {
+      ...r, instances: r.instances.map(inst => {
+        if (inst.id !== instanceId) return inst;
+        const has = inst.labels.some(l => l.group === group && l.name === name);
+        const labels = has ? inst.labels.filter(l => !(l.group === group && l.name === name)) : [...inst.labels, { group, name }];
+        return { ...inst, labels };
+      }),
+    };
+  });
+}
+// Pose/retire le score (0/1/2) d'UN joueur sur une instance Rebound/Screen Contest — remplace
+// toujours l'éventuel label précédent de ce joueur (le score est encodé DANS le texte du label,
+// "Nom N", donc un simple toggle ne suffit pas à "changer" un score déjà posé).
+function setCodingContestScore(rows, rowId, instanceId, playerName, score) {
+  return rows.map(r => {
+    if (r.id !== rowId) return r;
+    return {
+      ...r, instances: r.instances.map(inst => {
+        if (inst.id !== instanceId) return inst;
+        const labels = inst.labels.filter(l => !(l.group === "Score" && l.name.startsWith(playerName + " ")));
+        if (score !== null) labels.push({ group: "Score", name: `${playerName} ${score}` });
+        return { ...inst, labels };
+      }),
+    };
+  });
+}
+
+// Grille de boutons à cocher pour UNE catégorie de tags (Playtypes, Plays, Results & misc., toute
+// catégorie personnalisée ajoutée par le coach…) — strictement générique : ne connaît rien du
+// contenu réel des catégories, les lit telles quelles depuis Settings.
+function CodingTagGrid({ title, values, selected, onToggle }) {
+  if (!values || !values.length) return null;
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <div style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 5 }}>{title}</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+        {values.map(v => {
+          const on = selected.has(v);
+          return (
+            <button key={v} type="button" onClick={() => onToggle(v)} style={{
+              padding: "5px 10px", borderRadius: 7, fontSize: 11.5, cursor: "pointer",
+              background: on ? TEAL : PANEL2, color: on ? "#06201C" : "#AEB5BF", border: `1px solid ${on ? TEAL : LINE}`, fontWeight: on ? 700 : 500,
+            }}>{v}</button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// Panneau de tags pour une instance Offense/Defense : toutes les catégories configurées (sauf
+// "Player", traité à part), + Players/Sur le terrain/rôles (Assist, Rebound, Steal, Turnover,
+// Block, Defender) — noms de groupe EXACTS reconnus par parseSCTimelineCodingFile/
+// extractSCLabelTags, pour que les statistiques se calculent ensuite sans aucune différence avec
+// un fichier codé dans Sportscode.
+const CODING_ROLE_GROUPS = ["Assist", "Rebound", "Steal", "Turnover", "Block"];
+function CodingPossessionLabelPanel({ instance, cats, roster, onToggle, lastOnCourt, onSetLastOnCourt }) {
+  const [rolesOpen, setRolesOpen] = useState(false);
+  const labelSet = useMemo(() => new Set(instance.labels.map(l => l.group + "\u0001" + l.name)), [instance.labels]);
+  const has = (group, name) => labelSet.has(group + "\u0001" + name);
+  const playerNames = (roster || []).map(p => p.name);
+  const onCourtSelected = new Set(instance.labels.filter(l => l.group === "Sur le terrain").map(l => l.name));
+  return (
+    <div>
+      <div style={{ marginBottom: 10 }}>
+        <div style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470", marginBottom: 5 }}>Player(s) on this action</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+          {playerNames.map(n => {
+            const on = has("Players", n);
+            return (
+              <button key={n} type="button" onClick={() => onToggle("Players", n)} style={{
+                padding: "5px 10px", borderRadius: 7, fontSize: 11.5, cursor: "pointer",
+                background: on ? AMBER : PANEL2, color: on ? "#1A1300" : "#AEB5BF", border: `1px solid ${on ? AMBER : LINE}`, fontWeight: on ? 700 : 500,
+              }}>{n}</button>
+            );
+          })}
+        </div>
+      </div>
+      <div style={{ marginBottom: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 5 }}>
+          <div style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.06em", color: "#5C6470" }}>On court (5 players)</div>
+          {!!lastOnCourt.size && (
+            <button type="button" onClick={() => onSetLastOnCourt(instance, playerNames)} style={{ background: "none", border: "none", color: TEAL, fontSize: 10.5, cursor: "pointer", textDecoration: "underline", padding: 0 }}>
+              Reuse last selection
+            </button>
+          )}
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+          {playerNames.map(n => {
+            const on = onCourtSelected.has(n);
+            return (
+              <button key={n} type="button" onClick={() => onToggle("Sur le terrain", n)} style={{
+                padding: "5px 10px", borderRadius: 7, fontSize: 11.5, cursor: "pointer",
+                background: on ? "#7C9CF2" : PANEL2, color: on ? "#0E1230" : "#AEB5BF", border: `1px solid ${on ? "#7C9CF2" : LINE}`, fontWeight: on ? 700 : 500,
+              }}>{n}</button>
+            );
+          })}
+        </div>
+      </div>
+      {Object.entries(cats).filter(([name]) => name !== "Player").map(([name, values]) => (
+        <CodingTagGrid key={name} title={name} values={values} selected={new Set(instance.labels.filter(l => l.group === name).map(l => l.name))} onToggle={(v) => onToggle(name, v)} />
+      ))}
+      <div style={{ marginTop: 6 }}>
+        <button type="button" onClick={() => setRolesOpen(o => !o)} style={{ background: "none", border: "none", color: "#8B93A1", fontSize: 11, cursor: "pointer", padding: 0, display: "flex", alignItems: "center", gap: 4 }}>
+          {rolesOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />} Assist / Rebound / Steal / Turnover / Block / Defender
+        </button>
+        {rolesOpen && (
+          <div style={{ marginTop: 8 }}>
+            {[...CODING_ROLE_GROUPS, "Defender"].map(group => (
+              <CodingTagGrid key={group} title={group} values={playerNames} selected={new Set(instance.labels.filter(l => l.group === group).map(l => l.name))} onToggle={(v) => onToggle(group, v)} />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Panneau de score pour une instance Rebound Contest / Screen Contest : un joueur + un score
+// (0/1/2) par pression — plusieurs joueurs possibles sur la même instance (ex. action collective),
+// chacun affiché en "puce" avec son score et une croix pour le retirer.
+function CodingContestLabelPanel({ instance, roster, onSetScore }) {
+  const [pendingPlayer, setPendingPlayer] = useState("");
+  const scored = instance.labels.filter(l => l.group === "Score").map(l => {
+    const m = l.name.match(/^(.+?)\s+([012])$/);
+    return m ? { name: m[1], score: Number(m[2]) } : null;
+  }).filter(Boolean);
+  const scoredNames = new Set(scored.map(s => s.name));
+  const available = (roster || []).filter(p => !scoredNames.has(p.name));
+  return (
+    <div>
+      {scored.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+          {scored.map(s => (
+            <span key={s.name} style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 9px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, fontSize: 11.5, color: PAPER }}>
+              {s.name} — {s.score}
+              <button type="button" onClick={() => onSetScore(s.name, null)} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer", padding: 0, display: "flex" }}><X size={12} /></button>
+            </span>
+          ))}
+        </div>
+      )}
+      {available.length > 0 && (
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <select value={pendingPlayer} onChange={e => setPendingPlayer(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12, padding: "6px 8px", flex: 1 }}>
+            <option value="">Player…</option>
+            {available.map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
+          </select>
+          {[0, 1, 2].map(s => (
+            <button key={s} type="button" disabled={!pendingPlayer} onClick={() => { onSetScore(pendingPlayer, s); setPendingPlayer(""); }} style={{
+              width: 30, height: 30, borderRadius: 7, border: `1px solid ${LINE}`, background: PANEL2, color: PAPER, fontSize: 13, fontWeight: 700, cursor: pendingPlayer ? "pointer" : "default", opacity: pendingPlayer ? 1 : 0.4,
+            }}>{s}</button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CodingRowButton({ row, isOpen, shortcut, onClick }) {
+  return (
+    <button type="button" onClick={onClick} style={{
+      display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2, padding: "8px 12px", borderRadius: 9,
+      background: isOpen ? RED : PANEL2, color: isOpen ? "#2A0B08" : PAPER, border: `1px solid ${isOpen ? RED : LINE}`, cursor: "pointer", minWidth: 118,
+    }}>
+      <span style={{ fontSize: 12, fontWeight: 700 }}>{row.name}</span>
+      <span style={{ fontSize: 10, opacity: 0.8 }}>{shortcut ? `[${shortcut}] ` : ""}{isOpen ? "recording…" : `${row.instances.length} instance${row.instances.length !== 1 ? "s" : ""}`}</span>
+    </button>
+  );
+}
+
+function CodingRowTimeline({ row, openStart, currentTime, duration, selected, onSelect, pxPerSec }) {
+  const width = Math.max(300, (duration || 60) * pxPerSec);
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <div style={{ fontSize: 11, color: "#8B93A1", marginBottom: 3 }}>{row.name}</div>
+      <div style={{ position: "relative", height: 26, background: PANEL2, borderRadius: 6, overflowX: "auto", border: `1px solid ${LINE}` }}>
+        <div style={{ position: "relative", height: "100%", width }}>
+          {row.instances.map(inst => {
+            const isSel = selected && selected.rowId === row.id && selected.instanceId === inst.id;
+            return (
+              <div key={inst.id} onClick={() => onSelect(row.id, inst.id)} title={`${fmtClock(inst.start)} → ${fmtClock(inst.end)}`} style={{
+                position: "absolute", left: inst.start * pxPerSec, width: Math.max(3, (inst.end - inst.start) * pxPerSec), top: 3, bottom: 3,
+                background: isSel ? AMBER : TEAL, borderRadius: 4, cursor: "pointer", border: isSel ? `1px solid ${PAPER}` : "none",
+              }} />
+            );
+          })}
+          {openStart !== undefined && (
+            <div style={{ position: "absolute", left: openStart * pxPerSec, width: Math.max(3, (currentTime - openStart) * pxPerSec), top: 3, bottom: 3, background: RED, borderRadius: 4, opacity: 0.75 }} />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Demandé par l'utilisateur : coder en direct depuis un flux TV/un lien YouTube live, pas
+// seulement un fichier vidéo local. Les deux bibliothèques nécessaires (API IFrame YouTube,
+// hls.js pour les flux .m3u8) sont chargées à l'exécution depuis un CDN — EXACTEMENT comme
+// sql.js/ffmpeg.wasm ailleurs dans ce fichier — plutôt qu'ajoutées comme dépendance npm : ce
+// projet (package.json de Melvin) ne les a pas, et une dépendance npm manquante casserait tout
+// le build Netlify, pas seulement cet onglet. Chargées une seule fois (promesse mémorisée au
+// niveau module), réutilisées à chaque ouverture de l'éditeur.
+let YT_API_PROMISE = null;
+function loadYouTubeIframeAPI() {
+  if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
+  if (YT_API_PROMISE) return YT_API_PROMISE;
+  YT_API_PROMISE = new Promise((resolve, reject) => {
+    const prevCallback = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => { if (prevCallback) { try { prevCallback(); } catch (e) {} } resolve(window.YT); };
+    const script = document.createElement("script");
+    script.src = "https://www.youtube.com/iframe_api";
+    script.onerror = () => reject(new Error("Unable to load the YouTube player."));
+    document.head.appendChild(script);
+    setTimeout(() => { if (!(window.YT && window.YT.Player)) reject(new Error("The YouTube player took too long to load.")); }, 15000);
+  });
+  return YT_API_PROMISE;
+}
+// Accepte un lien complet (watch?v=, youtu.be/, /live/, /embed/, /shorts/) ou un ID brut.
+function extractYouTubeVideoId(input) {
+  const s = String(input || "").trim();
+  if (!s) return null;
+  let m = s.match(/[?&]v=([a-zA-Z0-9_-]{6,})/); if (m) return m[1];
+  m = s.match(/youtu\.be\/([a-zA-Z0-9_-]{6,})/); if (m) return m[1];
+  m = s.match(/youtube\.com\/(?:live|embed|shorts)\/([a-zA-Z0-9_-]{6,})/); if (m) return m[1];
+  if (/^[a-zA-Z0-9_-]{8,}$/.test(s) && !/[.\/]/.test(s)) return s;
+  return null;
+}
+let HLS_LIB_PROMISE = null;
+function loadHlsLib() {
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (HLS_LIB_PROMISE) return HLS_LIB_PROMISE;
+  HLS_LIB_PROMISE = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js";
+    script.onload = () => resolve(window.Hls);
+    script.onerror = () => reject(new Error("Unable to load the HLS playback library."));
+    document.head.appendChild(script);
+  });
+  return HLS_LIB_PROMISE;
+}
+// Mémorise (le temps de la session navigateur, jamais persisté) la dernière source live utilisée
+// par projet — même principe que CLIP_VIDEO_CACHE pour les fichiers locaux.
+const CODING_SOURCE_CACHE = new Map();
+
+// Éditeur principal — lecteur vidéo + moteur de live tagging + timeline multi-lignes + panneau de
+// labels de l'instance sélectionnée. Toutes les lignes (Offense/Defense/Rebound Contest/Screen
+// Contest/Terrain joueur/lignes importées telles quelles) partagent le même mécanisme : un
+// "press" démarre une instance au temps vidéo courant, un second "press" sur la MÊME ligne la
+// termine — exactement le principe de Sportscode, en parallèle sur autant de lignes qu'on veut.
+// Demandé par l'utilisateur : lister dans l'onglet lui-même (pas seulement dans la conversation)
+// ce qui diffère volontairement de Sportscode — honnête, visible, repliable.
+function CodingDifferencesNote() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 14 }}>
+      <button type="button" onClick={() => setOpen(o => !o)} style={{ background: "none", border: "none", color: "#8B93A1", fontSize: 12, cursor: "pointer", padding: 0, display: "flex", alignItems: "center", gap: 6 }}>
+        {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />} How this differs from Sportscode
+      </button>
+      {open && (
+        <ul style={{ margin: "10px 0 0", paddingLeft: 18, fontSize: 11.5, color: "#8B93A1", lineHeight: 1.7 }}>
+          <li>No visual drag-and-drop button/panel designer — rows are generated from your existing Settings categories.</li>
+          <li>No mouse drag-to-resize on the timeline — only ±0.5s buttons and "set = now" snapping.</li>
+          <li>No undo/redo history — a mistake is corrected by editing/deleting the instance by hand.</li>
+          <li>Timing precision follows the browser's video playback clock (a fraction of a second), not an exact frame number.</li>
+          <li>Keyboard shortcuts are fixed (O / D / 1-9), not customizable per button.</li>
+          <li>No multi-camera angles, no support for external jog/shuttle wheels or programmable keypads.</li>
+          <li>No true "deferred live" capture buffer like a professional capture system — a live YouTube/HLS source only lets you rewind as far as that source's own buffer allows.</li>
+          <li>One shot per instance — a multi-shot sequence (offensive rebound → putback) is coded as two separate instances rather than split automatically.</li>
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishNewMatch, onFinishUpdateMatch }) {
+  const videoRef = useRef(null);
+  const cacheKey = "coding::" + project.id;
+  const [videoFile, setVideoFile] = useState(() => CLIP_VIDEO_CACHE.get(cacheKey) || null);
+  const videoUrl = useMemo(() => (videoFile ? URL.createObjectURL(videoFile) : null), [videoFile]);
+  useEffect(() => () => { if (videoUrl) URL.revokeObjectURL(videoUrl); }, [videoUrl]);
+
+  // Demandé par l'utilisateur : coder en direct depuis un flux TV/un lien YouTube live, pas
+  // seulement un fichier local. "source" détermine QUI pilote currentTime/seek/lecture : le
+  // fichier local et un flux HLS passent tous les deux par le même élément <video> (videoRef),
+  // YouTube passe par son propre lecteur iframe (ytPlayerRef) — voir getPlayerTime/seekTo/
+  // togglePlay plus bas, seul point de contact entre ces 3 sources et tout le reste (toggleRow,
+  // raccourcis clavier, timeline…), qui ne connaît QUE "currentTime"/"duration"/"playing".
+  // Volontairement toujours "file"/"" au montage, même si une source live a été utilisée la
+  // dernière fois : seul le TEXTE tapé (sourceDraft) est redonné en pré-remplissage, jamais la
+  // source elle-même, pour ne jamais afficher des contrôles de lecture sur un flux pas encore
+  // réellement attaché à un lecteur (le lecteur YouTube/HLS ne survit pas d'un démontage à l'autre).
+  const [source, setSource] = useState("file");
+  const [sourceDraft, setSourceDraft] = useState(() => (CODING_SOURCE_CACHE.get(project.id) || {}).url || "");
+  const [sourceUrl, setSourceUrl] = useState("");
+  const [sourceError, setSourceError] = useState("");
+  const [sourceLoading, setSourceLoading] = useState(false);
+  const ytContainerRef = useRef(null);
+  const ytPlayerRef = useRef(null);
+  const hlsInstanceRef = useRef(null);
+
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [rate, setRate] = useState(1);
+  const [openStarts, setOpenStarts] = useState({});
+  const [selected, setSelected] = useState(null);
+  const [lastOnCourt, setLastOnCourt] = useState(new Set());
+  const [pxPerSec, setPxPerSec] = useState(15);
+  const [saveStatus, setSaveStatus] = useState("saved");
+  const [finishMsg, setFinishMsg] = useState("");
+  const [finishBusy, setFinishBusy] = useState(false);
+  const [meta, setMeta] = useState({ date: project.date || "", opponent: project.opponent || "", matchType: project.matchType || "" });
+  const [addPlayerRow, setAddPlayerRow] = useState("");
+  const [clipExportBusy, setClipExportBusy] = useState(false);
+  const [clipExportError, setClipExportError] = useState("");
+  const [manualRowId, setManualRowId] = useState("");
+  const [manualStart, setManualStart] = useState("");
+  const [manualEnd, setManualEnd] = useState("");
+  const [manualError, setManualError] = useState("");
+  const cats = currentTagCategories();
+
+  const saveTimerRef = useRef(null);
+  const firstRunRef = useRef(true);
+  useEffect(() => {
+    if (firstRunRef.current) { firstRunRef.current = false; return; } // jamais de sauvegarde au tout premier rendu (projet déjà sauvegardé à sa création)
+    setSaveStatus("pending");
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(async () => {
+      setSaveStatus("saving");
+      await saveCodingProject(project);
+      setSaveStatus("saved");
+    }, 700);
+    return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
+  }, [project]);
+
+  function updateRows(updater) { setProject(p => ({ ...p, rows: updater(p.rows) })); }
+  function handleVideoFile(f) {
+    if (f) CLIP_VIDEO_CACHE.set(cacheKey, f); else CLIP_VIDEO_CACHE.delete(cacheKey);
+    setVideoFile(f || null);
+  }
+
+  // Point de contact UNIQUE entre les 3 sources possibles (fichier local, flux HLS — toutes deux
+  // via le même <video> natif — et YouTube, via son lecteur iframe propre) et tout le reste de
+  // l'éditeur (toggleRow, raccourcis clavier, timeline) : eux ne connaissent que ces 4 fonctions.
+  function hasPlayer() { return source === "youtube" ? !!ytPlayerRef.current : !!videoRef.current; }
+  function getPlayerTime() {
+    if (source === "youtube") { const p = ytPlayerRef.current; if (p && p.getCurrentTime) { try { return p.getCurrentTime() || 0; } catch (e) { return currentTime; } } return currentTime; }
+    return videoRef.current ? videoRef.current.currentTime : currentTime;
+  }
+  function togglePlay() {
+    if (source === "youtube") {
+      const p = ytPlayerRef.current; if (!p) return;
+      try { if (p.getPlayerState() === 1) p.pauseVideo(); else p.playVideo(); } catch (e) {}
+      return;
+    }
+    const v = videoRef.current; if (!v) return; if (v.paused) v.play(); else v.pause();
+  }
+  function seekTo(t) {
+    const clamped = Math.max(0, t);
+    if (source === "youtube") { const p = ytPlayerRef.current; if (!p || !p.seekTo) return; try { p.seekTo(clamped, true); setCurrentTime(clamped); } catch (e) {} return; }
+    const v = videoRef.current; if (!v) return; v.currentTime = clamped;
+  }
+  function seekBy(delta) { seekTo(getPlayerTime() + delta); }
+  function setPlaybackRate(r) {
+    setRate(r);
+    if (source === "youtube") { const p = ytPlayerRef.current; if (p && p.setPlaybackRate) { try { p.setPlaybackRate(r); } catch (e) {} } return; }
+    if (videoRef.current) videoRef.current.playbackRate = r;
+  }
+
+  function switchToFileSource() {
+    if (ytPlayerRef.current) { try { ytPlayerRef.current.destroy(); } catch (e) {} ytPlayerRef.current = null; }
+    if (hlsInstanceRef.current) { try { hlsInstanceRef.current.destroy(); } catch (e) {} hlsInstanceRef.current = null; }
+    CODING_SOURCE_CACHE.delete(project.id);
+    setSource("file"); setSourceUrl(""); setSourceError(""); setCurrentTime(0); setDuration(0); setPlaying(false);
+  }
+  async function loadYouTubeSource(input) {
+    setSourceError(""); setSourceLoading(true);
+    try {
+      const videoId = extractYouTubeVideoId(input);
+      if (!videoId) throw new Error("Unrecognized YouTube link — paste the full video/live URL, or the video ID.");
+      const YT = await loadYouTubeIframeAPI();
+      if (ytPlayerRef.current) { try { ytPlayerRef.current.destroy(); } catch (e) {} ytPlayerRef.current = null; }
+      if (hlsInstanceRef.current) { try { hlsInstanceRef.current.destroy(); } catch (e) {} hlsInstanceRef.current = null; }
+      await new Promise((resolve, reject) => {
+        try {
+          ytPlayerRef.current = new YT.Player(ytContainerRef.current, {
+            videoId, width: "100%", height: "380", playerVars: { playsinline: 1 },
+            events: {
+              onReady: () => resolve(),
+              onStateChange: (e) => setPlaying(e.data === 1),
+              onError: () => reject(new Error("YouTube refused to load this video (private, restricted, or unavailable for embedding).")),
+            },
+          });
+        } catch (e) { reject(e); }
+      });
+      setSource("youtube"); setSourceUrl(input); setCurrentTime(0); setDuration(0);
+      CODING_SOURCE_CACHE.set(project.id, { source: "youtube", url: input });
+    } catch (err) {
+      setSourceError(err.message || "Unable to load this YouTube video.");
+    }
+    setSourceLoading(false);
+  }
+  async function loadHlsSource(url) {
+    setSourceError(""); setSourceLoading(true);
+    try {
+      if (ytPlayerRef.current) { try { ytPlayerRef.current.destroy(); } catch (e) {} ytPlayerRef.current = null; }
+      // "source" bascule d'abord sur "hls" pour que le <video> natif (pas l'iframe YouTube) soit
+      // bien monté dans le DOM avant qu'on essaie de lui attribuer un flux.
+      setSource("hls");
+      await new Promise(r => setTimeout(r, 0));
+      const v = videoRef.current;
+      if (!v) throw new Error("Player not ready yet — try again.");
+      if (hlsInstanceRef.current) { try { hlsInstanceRef.current.destroy(); } catch (e) {} hlsInstanceRef.current = null; }
+      if (v.canPlayType("application/vnd.apple.mpegurl")) {
+        v.src = url;
+      } else {
+        const Hls = await loadHlsLib();
+        if (!Hls || !Hls.isSupported || !Hls.isSupported()) throw new Error("HLS playback isn't supported in this browser.");
+        const hls = new Hls();
+        hls.loadSource(url);
+        hls.attachMedia(v);
+        hlsInstanceRef.current = hls;
+      }
+      setSourceUrl(url);
+      CODING_SOURCE_CACHE.set(project.id, { source: "hls", url });
+    } catch (err) {
+      setSourceError(err.message || "Unable to load this stream.");
+    }
+    setSourceLoading(false);
+  }
+  // YouTube ne déclenche aucun événement DOM (ce n'est pas un <video>) — on interroge son API à
+  // intervalle régulier pour garder currentTime/duration à jour, seule façon de la faire
+  // apparaître dans la timeline exactement comme les deux autres sources.
+  useEffect(() => {
+    if (source !== "youtube") return;
+    const id = setInterval(() => {
+      const p = ytPlayerRef.current;
+      if (!p || !p.getCurrentTime) return;
+      try {
+        setCurrentTime(p.getCurrentTime() || 0);
+        const d = p.getDuration ? p.getDuration() : 0;
+        setDuration(isFinite(d) && d > 0 ? d : 0);
+      } catch (e) {}
+    }, 200);
+    return () => clearInterval(id);
+  }, [source]);
+  useEffect(() => () => {
+    if (ytPlayerRef.current) { try { ytPlayerRef.current.destroy(); } catch (e) {} }
+    if (hlsInstanceRef.current) { try { hlsInstanceRef.current.destroy(); } catch (e) {} }
+  }, []);
+
+  const offenseRow = project.rows.find(r => r.kind === "offense");
+  const defenseRow = project.rows.find(r => r.kind === "defense");
+  const otherRows = project.rows.filter(r => r.kind !== "offense" && r.kind !== "defense");
+
+  function toggleRow(rowId) {
+    if (!hasPlayer()) return;
+    const t = getPlayerTime();
+    setOpenStarts(prev => {
+      if (prev[rowId] !== undefined) {
+        const start = Math.min(prev[rowId], t), end = Math.max(prev[rowId], t);
+        const instanceId = uid();
+        const row = project.rows.find(r => r.id === rowId);
+        updateRows(rows => rows.map(r => r.id === rowId ? { ...r, instances: [...r.instances, { id: instanceId, start, end, labels: [] }] } : r));
+        if (row && (row.kind === "offense" || row.kind === "defense" || row.kind === "rebound" || row.kind === "screen")) setSelected({ rowId, instanceId });
+        const { [rowId]: _drop, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [rowId]: t };
+    });
+  }
+
+  // Raccourcis clavier — volontairement recréé à chaque rendu (jamais de dépendances obsolètes) :
+  // le coût est négligeable face au confort d'avoir toujours les bonnes lignes/temps sous la main.
+  useEffect(() => {
+    function onKey(e) {
+      const tag = (e.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (e.key === " ") { e.preventDefault(); togglePlay(); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(e.shiftKey ? -1 : -5); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); seekBy(e.shiftKey ? 1 : 5); }
+      else if (e.key === "o" || e.key === "O") { if (offenseRow) toggleRow(offenseRow.id); }
+      else if (e.key === "d" || e.key === "D") { if (defenseRow) toggleRow(defenseRow.id); }
+      else if (e.key === "Escape") { setSelected(null); }
+      else if (/^[1-9]$/.test(e.key)) { const idx = parseInt(e.key, 10) - 1; if (otherRows[idx]) toggleRow(otherRows[idx].id); }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  function selectInstance(rowId, instanceId) {
+    setSelected({ rowId, instanceId });
+    const row = project.rows.find(r => r.id === rowId);
+    const inst = row && row.instances.find(i => i.id === instanceId);
+    if (inst) seekTo(inst.start);
+  }
+  function deleteInstance(rowId, instanceId) {
+    updateRows(rows => rows.map(r => r.id === rowId ? { ...r, instances: r.instances.filter(i => i.id !== instanceId) } : r));
+    setSelected(sel => (sel && sel.rowId === rowId && sel.instanceId === instanceId) ? null : sel);
+  }
+  function adjustTime(rowId, instanceId, field, delta) {
+    updateRows(rows => rows.map(r => r.id !== rowId ? r : {
+      ...r, instances: r.instances.map(i => {
+        if (i.id !== instanceId) return i;
+        if (field === "start") return { ...i, start: Math.max(0, Math.min(i.end - 0.1, i.start + delta)) };
+        return { ...i, end: Math.max(i.start + 0.1, i.end + delta) };
+      }),
+    }));
+  }
+  function snapTimeToNow(rowId, instanceId, field) {
+    const t = getPlayerTime();
+    updateRows(rows => rows.map(r => r.id !== rowId ? r : {
+      ...r, instances: r.instances.map(i => {
+        if (i.id !== instanceId) return i;
+        if (field === "start") return { ...i, start: Math.min(t, i.end - 0.1) };
+        return { ...i, end: Math.max(t, i.start + 0.1) };
+      }),
+    }));
+  }
+  function toggleLabel(rowId, instanceId, group, name) {
+    updateRows(rows => toggleCodingLabel(rows, rowId, instanceId, group, name));
+    if (group === "Sur le terrain") setLastOnCourt(prev => { const next = new Set(prev); if (next.has(name)) next.delete(name); else next.add(name); return next; });
+  }
+  function setContestScore(rowId, instanceId, playerName, score) {
+    updateRows(rows => setCodingContestScore(rows, rowId, instanceId, playerName, score));
+  }
+  function reuseLastOnCourt() {
+    if (!selected) return;
+    const row = project.rows.find(r => r.id === selected.rowId);
+    const inst = row && row.instances.find(i => i.id === selected.instanceId);
+    if (!inst) return;
+    const playerNames = (roster || []).map(p => p.name);
+    updateRows(rows => {
+      let next = rows;
+      for (const n of playerNames) {
+        const already = inst.labels.some(l => l.group === "Sur le terrain" && l.name === n);
+        const shouldBe = lastOnCourt.has(n);
+        if (already !== shouldBe) next = toggleCodingLabel(next, selected.rowId, selected.instanceId, "Sur le terrain", n);
+      }
+      return next;
+    });
+  }
+  function addOnCourtRow() {
+    if (!addPlayerRow) return;
+    updateRows(rows => [...rows, { id: uid(), name: "Terrain " + addPlayerRow, kind: "oncourt", playerName: addPlayerRow, instances: [] }]);
+    setAddPlayerRow("");
+  }
+
+  // Demandé par l'utilisateur : "l'intérêt du Coding en direct, c'est de sortir des clips très
+  // rapidement, je dois pouvoir en sortir même en codant en direct" — découpe immédiate d'une
+  // instance, sans attendre la fin du match ni l'envoi vers Import Match. Ne fonctionne qu'avec
+  // un fichier local (un flux YouTube/HLS distant ne peut pas être "coupé", seulement rejoué) —
+  // message clair plutôt qu'un échec silencieux dans ce cas.
+  async function exportInstanceClip(inst, rowName) {
+    if (source !== "file" || !videoFile) {
+      setClipExportError("Clip export only works with a local video file for now — not with a YouTube link or a stream URL (there is no local file to cut from).");
+      return;
+    }
+    setClipExportBusy(true); setClipExportError("");
+    try {
+      const blob = await cutSingleClipBlob(videoFile, inst.start, inst.end);
+      const url = URL.createObjectURL(blob);
+      const safeName = String(rowName).replace(/[\\/:*?"<>|]/g, "_");
+      const a = document.createElement("a"); a.href = url; a.download = `${safeName}_${fmtClock(inst.start).replace(/[:.]/g, "-")}.mp4`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch (err) {
+      setClipExportError(err.message || "Unable to export this clip.");
+    }
+    setClipExportBusy(false);
+  }
+
+  // Demandé par l'utilisateur : pouvoir ajouter une instance sur la timeline SANS passer par le
+  // mécanisme live (presser/presser pendant la lecture) — utile pour compléter après coup, ou
+  // pour toute ligne qu'on préfère remplir à la main. Accepte "90" (secondes) ou "1:30" (mm:ss).
+  function parseClockInput(s) {
+    const str = String(s || "").trim();
+    if (!str) return null;
+    if (/^\d+(\.\d+)?$/.test(str)) return parseFloat(str);
+    const m = str.match(/^(\d+):(\d{1,2})(?:\.(\d+))?$/);
+    if (m) return parseInt(m[1], 10) * 60 + parseInt(m[2], 10) + (m[3] ? parseFloat("0." + m[3]) : 0);
+    return null;
+  }
+  function addManualInstance() {
+    setManualError("");
+    if (!manualRowId) { setManualError("Choose a row first."); return; }
+    const start = parseClockInput(manualStart), end = parseClockInput(manualEnd);
+    if (start === null || end === null) { setManualError("Use seconds (90) or mm:ss (1:30) for both start and end."); return; }
+    if (end <= start) { setManualError("End must be after start."); return; }
+    const instanceId = uid();
+    updateRows(rows => rows.map(r => r.id === manualRowId ? { ...r, instances: [...r.instances, { id: instanceId, start, end, labels: [] }] } : r));
+    const row = project.rows.find(r => r.id === manualRowId);
+    if (row && (row.kind === "offense" || row.kind === "defense" || row.kind === "rebound" || row.kind === "screen")) setSelected({ rowId: manualRowId, instanceId });
+    setManualStart(""); setManualEnd("");
+  }
+
+  async function exportSCTimelineFile() {
+    const blob = new Blob([JSON.stringify(buildSCTimelineJsonObject(project))], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = url; a.download = `${(project.name || "coding").replace(/[\\/:*?"<>|]/g, "_")}.SCTimeline`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  async function exportDnkFile() {
+    const blob = await buildDnkFileBlob(project);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = url; a.download = `${(project.name || "coding").replace(/[\\/:*?"<>|]/g, "_")}.dnk`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  async function finishAndImport() {
+    setFinishBusy(true); setFinishMsg("");
+    try {
+      const buf = codingProjectToArrayBuffer(project);
+      const parsed = await parseCodingFile(buf, currentTagCategories(), "player", teamName);
+      if (project.linkedMatchId) {
+        await onFinishUpdateMatch(project.linkedMatchId, parsed);
+        setFinishMsg("The linked match has been updated with the latest coding.");
+      } else {
+        const id = await onFinishNewMatch(parsed, { date: meta.date, opponent: meta.opponent, matchType: meta.matchType });
+        setProject(p => ({ ...p, linkedMatchId: id, date: meta.date, opponent: meta.opponent, matchType: meta.matchType }));
+        setFinishMsg("A new match has been created from this coding — find it in Players/Team/Scouting.");
+      }
+    } catch (err) {
+      setFinishMsg(err.message || "Unable to send this coding to Import Match.");
+    }
+    setFinishBusy(false);
+  }
+
+  const selectedRow = selected && project.rows.find(r => r.id === selected.rowId);
+  const selectedInstance = selectedRow && selectedRow.instances.find(i => i.id === selected.instanceId);
+  const existingOnCourtPlayers = new Set(project.rows.filter(r => r.kind === "oncourt").map(r => r.playerName));
+  const missingPlayers = (roster || []).filter(p => !existingOnCourtPlayers.has(p.name));
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <button type="button" onClick={onBack} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer", display: "flex", alignItems: "center", gap: 4, fontSize: 13 }}>
+            <ChevronLeft size={16} /> Projects
+          </button>
+          <h2 style={{ margin: 0, fontSize: 18, color: PAPER }}>{project.name}</h2>
+          <span style={{ fontSize: 11, color: "#5C6470" }}>{saveStatus === "saved" ? "Saved" : saveStatus === "saving" ? "Saving…" : "Unsaved changes…"}</span>
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button type="button" onClick={exportSCTimelineFile} style={{ ...btnSecondary, padding: "7px 12px", fontSize: 12 }}>Export .SCTimeline</button>
+          <button type="button" onClick={exportDnkFile} style={{ ...btnSecondary, padding: "7px 12px", fontSize: 12 }}>Export .dnk</button>
+        </div>
+      </div>
+
+      <CodingDifferencesNote />
+
+      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+        <div style={{ display: "flex", gap: 6, marginBottom: 10, flexWrap: "wrap" }}>
+          {[{ k: "file", label: "Local file" }, { k: "youtube", label: "YouTube link" }, { k: "hls", label: "Stream URL (HLS)" }].map(opt => (
+            <button key={opt.k} type="button" onClick={() => { if (opt.k === "file") switchToFileSource(); else { setSource(opt.k); setSourceError(""); } }} style={{
+              ...btnSecondary, padding: "5px 10px", fontSize: 11.5,
+              background: source === opt.k ? PANEL2 : "transparent", borderColor: source === opt.k ? TEAL : LINE, color: source === opt.k ? TEAL : "#8B93A1",
+            }}>{opt.label}</button>
+          ))}
+        </div>
+        {source === "youtube" && !ytPlayerRef.current && (
+          <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+            <input placeholder="YouTube video or live link" value={sourceDraft} onChange={e => setSourceDraft(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1 }} />
+            <button type="button" disabled={sourceLoading || !sourceDraft} onClick={() => loadYouTubeSource(sourceDraft)} style={{ ...btnSecondary, opacity: (sourceLoading || !sourceDraft) ? 0.5 : 1 }}>{sourceLoading ? "Loading…" : "Load"}</button>
+          </div>
+        )}
+        {source === "hls" && !sourceUrl && (
+          <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+            <input placeholder="Stream URL (.m3u8 or direct video URL)" value={sourceDraft} onChange={e => setSourceDraft(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1 }} />
+            <button type="button" disabled={sourceLoading || !sourceDraft} onClick={() => loadHlsSource(sourceDraft)} style={{ ...btnSecondary, opacity: (sourceLoading || !sourceDraft) ? 0.5 : 1 }}>{sourceLoading ? "Loading…" : "Load"}</button>
+          </div>
+        )}
+        {sourceError && <div style={{ color: RED, fontSize: 12, marginBottom: 10 }}>{sourceError}</div>}
+        {(source === "youtube" || source === "hls") && (
+          <div style={{ fontSize: 10.5, color: "#5C6470", marginBottom: 10, lineHeight: 1.5 }}>
+            Live source note: timestamps follow this source's own playback position, not the wall clock. On a replay/VOD this is as precise as a local file. On a genuine live broadcast, pausing/rewinding depends on what the source itself allows (YouTube live usually lets you rewind within its own buffer — a plain HLS stream may not) — this is not a frame-accurate recording buffer like a professional capture system. When precision matters most, prefer coding from the replay once it's available.
+          </div>
+        )}
+        {source === "file" && !videoFile ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ fontSize: 12.5, color: "#8B93A1" }}>Insert the match video to start live tagging — nothing is uploaded, your timeline data is saved in your browser either way.</div>
+            <input type="file" accept="video/*" onChange={e => handleVideoFile(e.target.files[0])} style={{ color: "#8B93A1", fontSize: 12.5 }} />
+          </div>
+        ) : (
+          <div>
+            {source === "youtube" ? (
+              <div ref={ytContainerRef} style={{ width: "100%", minHeight: 220, background: "#000", borderRadius: 8 }} />
+            ) : (
+              <video ref={videoRef} key={source} src={source === "file" ? videoUrl : undefined} style={{ width: "100%", maxHeight: 380, background: "#000", borderRadius: 8, display: "block" }}
+                onTimeUpdate={e => setCurrentTime(e.currentTarget.currentTime)}
+                onLoadedMetadata={e => setDuration(e.currentTarget.duration || 0)}
+                onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />
+            )}
+            {(source === "file" ? !!videoFile : (source === "youtube" ? !!ytPlayerRef.current : !!sourceUrl)) && (
+              <>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 8, flexWrap: "wrap" }}>
+                  <button type="button" onClick={togglePlay} style={{ width: 34, height: 34, borderRadius: "50%", background: AMBER, border: "none", color: "#1A1300", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}>
+                    {playing ? <Pause size={16} /> : <Play size={16} />}
+                  </button>
+                  <button type="button" onClick={() => seekBy(-5)} style={{ ...btnSecondary, padding: "6px 10px", fontSize: 11.5 }}>-5s</button>
+                  <button type="button" onClick={() => seekBy(5)} style={{ ...btnSecondary, padding: "6px 10px", fontSize: 11.5 }}>+5s</button>
+                  <span style={{ fontSize: 12, color: "#8B93A1", fontVariantNumeric: "tabular-nums" }}>{fmtClock(currentTime)}{duration > 0 ? ` / ${fmtClock(duration)}` : ""}</span>
+                  <select value={rate} onChange={e => setPlaybackRate(parseFloat(e.target.value))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "5px 7px" }}>
+                    {[0.5, 1, 1.5, 2].map(r => <option key={r} value={r}>{r}×</option>)}
+                  </select>
+                  <span style={{ fontSize: 11, color: "#5C6470" }}>Zoom</span>
+                  <input type="range" min={5} max={40} value={pxPerSec} onChange={e => setPxPerSec(parseInt(e.target.value, 10))} style={{ width: 90 }} />
+                  {duration > 0 && <input type="range" min={0} max={duration} step={0.05} value={currentTime} onChange={e => seekTo(parseFloat(e.target.value))} style={{ flex: 1, minWidth: 180 }} />}
+                </div>
+                <div style={{ fontSize: 10.5, color: "#5C6470", marginTop: 6 }}>Shortcuts: Space = play/pause · ←/→ = -5s/+5s (Shift = 1s) · O/D = Offense/Defense · 1-9 = other rows · Esc = deselect</div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Rows — click (or shortcut) to start/stop an instance</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
+          {offenseRow && <CodingRowButton row={offenseRow} isOpen={openStarts[offenseRow.id] !== undefined} shortcut="O" onClick={() => toggleRow(offenseRow.id)} />}
+          {defenseRow && <CodingRowButton row={defenseRow} isOpen={openStarts[defenseRow.id] !== undefined} shortcut="D" onClick={() => toggleRow(defenseRow.id)} />}
+          {otherRows.map((r, i) => <CodingRowButton key={r.id} row={r} isOpen={openStarts[r.id] !== undefined} shortcut={i < 9 ? String(i + 1) : null} onClick={() => toggleRow(r.id)} />)}
+        </div>
+        {missingPlayers.length > 0 && (
+          <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10 }}>
+            <select value={addPlayerRow} onChange={e => setAddPlayerRow(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "5px 7px" }}>
+              <option value="">Add on-court row for…</option>
+              {missingPlayers.map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
+            </select>
+            <button type="button" disabled={!addPlayerRow} onClick={addOnCourtRow} style={{ ...btnSecondary, padding: "5px 10px", fontSize: 11.5, opacity: addPlayerRow ? 1 : 0.5 }}>+ Add</button>
+          </div>
+        )}
+        {/* Demandé par l'utilisateur : ajouter une instance sur la timeline sans passer par le
+            mécanisme live (presser/presser pendant la lecture) — en tapant un temps début/fin. */}
+        <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 11, color: "#5C6470" }}>+ Add instance manually:</span>
+          <select value={manualRowId} onChange={e => setManualRowId(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "5px 7px" }}>
+            <option value="">Row…</option>
+            {project.rows.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+          <input placeholder="Start (90 or 1:30)" value={manualStart} onChange={e => setManualStart(e.target.value)} style={{ width: 110, background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "5px 7px" }} />
+          <input placeholder="End" value={manualEnd} onChange={e => setManualEnd(e.target.value)} style={{ width: 90, background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "5px 7px" }} />
+          <button type="button" onClick={addManualInstance} style={{ ...btnSecondary, padding: "5px 10px", fontSize: 11.5 }}>+ Add</button>
+        </div>
+        {manualError && <div style={{ color: RED, fontSize: 11.5, marginBottom: 10 }}>{manualError}</div>}
+        <div>
+          {project.rows.map(r => (
+            <CodingRowTimeline key={r.id} row={r} openStart={openStarts[r.id]} currentTime={currentTime} duration={duration} selected={selected} onSelect={selectInstance} pxPerSec={pxPerSec} />
+          ))}
+        </div>
+      </div>
+
+      {selectedInstance && selectedRow && (
+        <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: PAPER }}>{selectedRow.name} — {fmtClock(selectedInstance.start)} → {fmtClock(selectedInstance.end)}</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <button type="button" disabled={clipExportBusy} onClick={() => exportInstanceClip(selectedInstance, selectedRow.name)} style={{ ...btnSecondary, padding: "5px 10px", fontSize: 11.5, opacity: clipExportBusy ? 0.6 : 1 }}>
+                {clipExportBusy ? "Cutting…" : "Export clip"}
+              </button>
+              <button type="button" onClick={() => deleteInstance(selectedRow.id, selectedInstance.id)} style={{ background: "none", border: "none", color: RED, cursor: "pointer", display: "flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+                <Trash2 size={14} /> Delete
+              </button>
+            </div>
+          </div>
+          {clipExportError && <div style={{ color: RED, fontSize: 11.5, marginBottom: 10 }}>{clipExportError}</div>}
+          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+              <span style={{ fontSize: 11, color: "#5C6470" }}>Start</span>
+              <button type="button" onClick={() => adjustTime(selectedRow.id, selectedInstance.id, "start", -0.5)} style={{ ...btnSecondary, padding: "3px 7px", fontSize: 11 }}>-0.5s</button>
+              <button type="button" onClick={() => adjustTime(selectedRow.id, selectedInstance.id, "start", 0.5)} style={{ ...btnSecondary, padding: "3px 7px", fontSize: 11 }}>+0.5s</button>
+              <button type="button" onClick={() => snapTimeToNow(selectedRow.id, selectedInstance.id, "start")} style={{ ...btnSecondary, padding: "3px 7px", fontSize: 11 }}>Set = now</button>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+              <span style={{ fontSize: 11, color: "#5C6470" }}>End</span>
+              <button type="button" onClick={() => adjustTime(selectedRow.id, selectedInstance.id, "end", -0.5)} style={{ ...btnSecondary, padding: "3px 7px", fontSize: 11 }}>-0.5s</button>
+              <button type="button" onClick={() => adjustTime(selectedRow.id, selectedInstance.id, "end", 0.5)} style={{ ...btnSecondary, padding: "3px 7px", fontSize: 11 }}>+0.5s</button>
+              <button type="button" onClick={() => snapTimeToNow(selectedRow.id, selectedInstance.id, "end")} style={{ ...btnSecondary, padding: "3px 7px", fontSize: 11 }}>Set = now</button>
+            </div>
+          </div>
+          {(selectedRow.kind === "offense" || selectedRow.kind === "defense") && (
+            <CodingPossessionLabelPanel instance={selectedInstance} cats={cats} roster={roster}
+              onToggle={(group, name) => toggleLabel(selectedRow.id, selectedInstance.id, group, name)}
+              lastOnCourt={lastOnCourt} onSetLastOnCourt={reuseLastOnCourt} />
+          )}
+          {(selectedRow.kind === "rebound" || selectedRow.kind === "screen") && (
+            <CodingContestLabelPanel instance={selectedInstance} roster={roster}
+              onSetScore={(playerName, score) => setContestScore(selectedRow.id, selectedInstance.id, playerName, score)} />
+          )}
+          {(selectedRow.kind === "oncourt" || selectedRow.kind === "custom") && (
+            <div style={{ fontSize: 12, color: "#5C6470" }}>No tags needed for this row — only the start/end time matters.</div>
+          )}
+        </div>
+      )}
+
+      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Send to Import Match</div>
+        <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 10, lineHeight: 1.5 }}>
+          This never locks the project — you can keep adding, editing or correcting instances at any time, live or manually, and click the button below again whenever you want HoopTrack's stats to reflect your latest changes.
+        </div>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+          <input placeholder="Date (YYYY-MM-DD)" value={meta.date} onChange={e => setMeta(m => ({ ...m, date: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+          <input placeholder="Opponent" value={meta.opponent} onChange={e => setMeta(m => ({ ...m, opponent: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+          <input placeholder="Match type (optional)" value={meta.matchType} onChange={e => setMeta(m => ({ ...m, matchType: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+        </div>
+        <button type="button" disabled={finishBusy || (!project.linkedMatchId && !meta.date)} onClick={finishAndImport} style={{ ...btnPrimary, opacity: (finishBusy || (!project.linkedMatchId && !meta.date)) ? 0.5 : 1 }}>
+          {finishBusy ? "Processing…" : project.linkedMatchId ? "Update the linked match with this coding" : "Create the match from this coding"}
+        </button>
+        {finishMsg && <div style={{ fontSize: 12, color: TEAL, marginTop: 8 }}>{finishMsg}</div>}
+      </div>
+    </div>
+  );
+}
+
+function CodingProjectList({ projectsIndex, onOpen, onCreate, onImportFile, onDelete, loadError }) {
+  const [showNew, setShowNew] = useState(false);
+  const [form, setForm] = useState({ name: "", date: "", opponent: "" });
+  const [importBusy, setImportBusy] = useState(false);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+        <button type="button" onClick={() => setShowNew(o => !o)} style={{ ...btnPrimary, flex: "none", padding: "10px 16px" }}>+ New coding project</button>
+        <label style={{ ...btnSecondary, display: "inline-flex", alignItems: "center", cursor: importBusy ? "default" : "pointer", opacity: importBusy ? 0.6 : 1 }}>
+          {importBusy ? "Reading…" : "Continue editing a .dnk/.SCTimeline file"}
+          <input type="file" accept=".dnk,.SCTimeline,.sctimeline,application/json" style={{ display: "none" }} disabled={importBusy}
+            onChange={async e => { const f = e.target.files[0]; if (!f) return; setImportBusy(true); await onImportFile(f); setImportBusy(false); e.target.value = ""; }} />
+        </label>
+      </div>
+      {loadError && <div style={{ color: RED, fontSize: 12.5 }}>{loadError}</div>}
+      {showNew && (
+        <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <input placeholder="Project name" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 160 }} />
+            <input placeholder="Date (YYYY-MM-DD)" value={form.date} onChange={e => setForm(f => ({ ...f, date: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} />
+            <input placeholder="Opponent" value={form.opponent} onChange={e => setForm(f => ({ ...f, opponent: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} />
+          </div>
+          <button type="button" onClick={() => { onCreate(form); setShowNew(false); setForm({ name: "", date: "", opponent: "" }); }} style={{ ...btnPrimary, alignSelf: "flex-start", padding: "8px 16px" }}>Create</button>
+        </div>
+      )}
+      {projectsIndex.length === 0 ? (
+        <EmptyState text="No coding project yet — create one, or load an existing .dnk/.SCTimeline file to continue editing it here." />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {projectsIndex.map(p => (
+            <div key={p.id} onClick={() => onOpen(p.id)} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 14px", background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, cursor: "pointer" }}>
+              <div>
+                <div style={{ fontSize: 13.5, fontWeight: 700, color: PAPER }}>{p.name}{p.linkedMatchId && <span style={{ marginLeft: 8, fontSize: 10, color: TEAL, border: `1px solid ${TEAL}`, borderRadius: 5, padding: "1px 6px" }}>linked to a match</span>}</div>
+                <div style={{ fontSize: 11.5, color: "#8B93A1" }}>{[p.date, p.opponent].filter(Boolean).join(" — ")} · {p.rowsCount} rows · {p.instancesCount} instances</div>
+              </div>
+              <button type="button" onClick={e => { e.stopPropagation(); onDelete(p.id); }} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer", display: "flex" }}><Trash2 size={15} /></button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) {
+  const [view, setView] = useState("list");
+  const [projectsIndex, setProjectsIndex] = useState([]);
+  const [project, setProject] = useState(null);
+  const [loadError, setLoadError] = useState("");
+
+  async function refreshIndex() { setProjectsIndex(await loadCodingProjectsIndex()); }
+  useEffect(() => { refreshIndex(); }, []);
+
+  async function openProject(id) {
+    const p = await loadCodingProject(id);
+    if (p) { setProject(p); setView("editor"); }
+  }
+  async function createProject(form) {
+    const reboundCats = await loadReboundContestCategoriesForImport();
+    const screenCats = await loadScreenContestCategoriesForImport();
+    const p = { id: uid(), name: form.name || "New project", date: form.date || "", opponent: form.opponent || "", linkedMatchId: null, rows: newCodingRows(roster, reboundCats, screenCats) };
+    await saveCodingProject(p);
+    await refreshIndex();
+    setProject(p); setView("editor");
+  }
+  async function importExistingFile(file) {
+    setLoadError("");
+    try {
+      const buf = await file.arrayBuffer();
+      const head = new Uint8Array(buf, 0, Math.min(15, buf.byteLength));
+      const isSqlite = String.fromCharCode(...head) === "SQLite format 3";
+      const loaded = isSqlite
+        ? await loadFullDnkProject(buf, file.name)
+        : loadFullSCTimelineProject(JSON.parse(new TextDecoder("utf-8").decode(buf).replace(/^\uFEFF/, "")), file.name);
+      const p = { id: uid(), name: loaded.name, date: "", opponent: "", linkedMatchId: null, rows: loaded.rows };
+      await saveCodingProject(p);
+      await refreshIndex();
+      setProject(p); setView("editor");
+    } catch (err) {
+      setLoadError(err.message || "Unable to read this file.");
+    }
+  }
+  async function removeProject(id) { await deleteCodingProject(id); await refreshIndex(); }
+
+  if (view === "editor" && project) {
+    return (
+      <CodingEditor project={project} setProject={setProject} roster={roster} teamName={teamName}
+        onBack={async () => { await refreshIndex(); setView("list"); }}
+        onFinishNewMatch={onFinishNewMatch} onFinishUpdateMatch={onFinishUpdateMatch} />
+    );
+  }
+  return <CodingProjectList projectsIndex={projectsIndex} onOpen={openProject} onCreate={createProject} onImportFile={importExistingFile} onDelete={removeProject} loadError={loadError} />;
+}
+
 export default function App() {
   const [loading, setLoading] = useState(true);
   const [team, setTeam] = useState(null); // {id, name, logo, ...} — équipe active
@@ -9403,6 +10649,7 @@ export default function App() {
   return (
     <div style={{ minHeight: "100vh", width: "100%", overflowX: "hidden", background: INK, color: PAPER, fontFamily: "'Inter', -apple-system, Segoe UI, sans-serif" }}>
       <BadgeDefs />
+      <OnCourtJobsIndicator />
       <style>{`
         html, body { overflow-x: hidden; max-width: 100%; background: ${INK}; margin: 0; padding: 0; height: 100%; }
         #root { background: ${INK}; min-height: 100vh; min-height: 100dvh; }
@@ -9493,6 +10740,13 @@ export default function App() {
               const id = uid();
               const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
               await storeSet("match:" + id, record);
+              // Demandé par l'utilisateur : une seule import (Coding) doit aussi alimenter
+              // Rebound Contest et Screen Contest si le même fichier .SCTimeline contient ces
+              // données (voir parseCodingFile/syncContestSessionFromMatch) — pas besoin de les
+              // réimporter séparément dans leurs onglets respectifs.
+              const contestLabel = [meta.date, meta.opponent].filter(Boolean).join(" — ") || id;
+              await syncContestSessionFromMatch("rebound_contest:", "rebound_contest_index", id, contestLabel, meta.date, parsed.reboundContestEvents);
+              await syncContestSessionFromMatch("screen_contest:", "screen_contest_index", id, contestLabel, meta.date, parsed.screenContestEvents);
               if (parsed.fileDataUrl) await storeSet("match_file:" + id, { name: parsed.fileName || "match.xlsx", dataUrl: parsed.fileDataUrl });
               const newIdx = [...matchesIndex, { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", playsCount: parsed.plays.length }]
                 .sort((a, b) => a.date.localeCompare(b.date));
@@ -9559,12 +10813,87 @@ export default function App() {
               const updatedRecord = { ...record, plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
               await storeSet("match:" + id, updatedRecord);
               setMatches(m => ({ ...m, [id]: updatedRecord }));
+              // Même synchronisation Rebound Contest / Screen Contest qu'à l'import initial.
+              const contestLabel = [record.date, record.opponent].filter(Boolean).join(" — ") || id;
+              await syncContestSessionFromMatch("rebound_contest:", "rebound_contest_index", id, contestLabel, record.date, parsed.reboundContestEvents);
+              await syncContestSessionFromMatch("screen_contest:", "screen_contest_index", id, contestLabel, record.date, parsed.screenContestEvents);
               if (parsed.fileDataUrl) await storeSet("match_file:" + id, { name: parsed.fileName || "match.dnk", dataUrl: parsed.fileDataUrl });
               const newIdx = matchesIndex.map(m => m.id === id ? { ...m, playsCount: parsed.plays.length } : m);
               await storeSet("match_index", newIdx);
               setMatchesIndex(newIdx);
               // Même synchronisation du roster qu'à l'import initial (voir onImported
               // ci-dessus), au cas où le nouveau fichier détecte un joueur absent du roster.
+              const known = new Set(roster.map(p => p.first.toLowerCase()));
+              const newPlayers = (parsed.detectedPlayers || []).filter(n => !known.has(String(n).trim().toLowerCase()));
+              if (newPlayers.length) {
+                const additions = newPlayers.map(n => ({ id: uid(), name: n.trim(), first: n.trim(), position: positionOf(n.trim()) }));
+                const newRoster = [...roster, ...additions];
+                await storeSet("roster", newRoster);
+                setRoster(newRoster);
+                const cats = currentTagCategories();
+                const playerList = new Set((cats["Player"] || []).map(t => t.toLowerCase()));
+                const toAdd = newPlayers.filter(n => !playerList.has(String(n).trim().toLowerCase()));
+                if (toAdd.length) await saveTagCategories({ ...cats, "Player": [...(cats["Player"] || []), ...toAdd.map(n => n.trim())] });
+              }
+            }}
+          />
+        )}
+        {tab === "coding" && session.role === "coach" && (
+          // Demandé par l'utilisateur : créer/éditer des timelines complètes façon Sportscode,
+          // le but étant de ne plus utiliser Sportscode du tout. "Send to Import Match" réutilise
+          // TEL QUEL le même scénario que onImported/onReplaceFile ci-dessus (jamais dupliqué dans
+          // la logique métier elle-même — voir finishAndImport dans CodingEditor, qui construit une
+          // vraie .SCTimeline et la fait lire par parseCodingFile, exactement comme un vrai fichier
+          // uploadé) : seule la création/mise à jour du match lui-même est reprise ici, à côté
+          // plutôt que dans le code existant, pour ne jamais risquer d'y introduire une régression.
+          <CodingTab
+            roster={roster}
+            teamName={team.name}
+            onFinishNewMatch={async (parsed, meta) => {
+              const id = uid();
+              const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
+              await storeSet("match:" + id, record);
+              const contestLabel = [meta.date, meta.opponent].filter(Boolean).join(" — ") || id;
+              await syncContestSessionFromMatch("rebound_contest:", "rebound_contest_index", id, contestLabel, meta.date, parsed.reboundContestEvents);
+              await syncContestSessionFromMatch("screen_contest:", "screen_contest_index", id, contestLabel, meta.date, parsed.screenContestEvents);
+              const newIdx = [...matchesIndex, { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", playsCount: parsed.plays.length }]
+                .sort((a, b) => a.date.localeCompare(b.date));
+              await storeSet("match_index", newIdx);
+              setMatchesIndex(newIdx);
+              setMatches(m => ({ ...m, [id]: record }));
+              if (meta.matchType) {
+                await storeSet("active_match_type_filter", meta.matchType);
+                setActiveMatchType(meta.matchType);
+                userTouchedSelectionRef.current = false;
+              }
+              const known = new Set(roster.map(p => p.first.toLowerCase()));
+              const newPlayers = (parsed.detectedPlayers || []).filter(n => !known.has(String(n).trim().toLowerCase()));
+              if (newPlayers.length) {
+                const additions = newPlayers.map(n => ({ id: uid(), name: n.trim(), first: n.trim(), position: positionOf(n.trim()) }));
+                const newRoster = [...roster, ...additions];
+                await storeSet("roster", newRoster);
+                setRoster(newRoster);
+                const cats = currentTagCategories();
+                const playerList = new Set((cats["Player"] || []).map(t => t.toLowerCase()));
+                const toAdd = newPlayers.filter(n => !playerList.has(String(n).trim().toLowerCase()));
+                if (toAdd.length) await saveTagCategories({ ...cats, "Player": [...(cats["Player"] || []), ...toAdd.map(n => n.trim())] });
+              }
+              notifyTeam(team.id, "New match imported", `${meta.opponent} · ${meta.date}`);
+              logActivity("match", `${meta.opponent} · ${meta.date} (Coding tab)`);
+              return id;
+            }}
+            onFinishUpdateMatch={async (id, parsed) => {
+              const record = matches[id] || (await storeGet("match:" + id));
+              if (!record) return;
+              const updatedRecord = { ...record, plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
+              await storeSet("match:" + id, updatedRecord);
+              setMatches(m => ({ ...m, [id]: updatedRecord }));
+              const contestLabel = [record.date, record.opponent].filter(Boolean).join(" — ") || id;
+              await syncContestSessionFromMatch("rebound_contest:", "rebound_contest_index", id, contestLabel, record.date, parsed.reboundContestEvents);
+              await syncContestSessionFromMatch("screen_contest:", "screen_contest_index", id, contestLabel, record.date, parsed.screenContestEvents);
+              const newIdx = matchesIndex.map(m => m.id === id ? { ...m, playsCount: parsed.plays.length } : m);
+              await storeSet("match_index", newIdx);
+              setMatchesIndex(newIdx);
               const known = new Set(roster.map(p => p.first.toLowerCase()));
               const newPlayers = (parsed.detectedPlayers || []).filter(n => !known.has(String(n).trim().toLowerCase()));
               if (newPlayers.length) {
@@ -11213,6 +12542,9 @@ function BottomTabBar({ tab, setTab, isCoach, visibility }) {
     { id: "home", label: "Home", icon: Home },
     ...(isCoach || v.tabs.planning ? [{ id: "planning", label: "Planning", icon: Calendar }] : []),
     ...(isCoach ? [{ id: "import", label: "Import", icon: Upload }] : []),
+    // Demandé par l'utilisateur : onglet "Coding" façon Sportscode (créer/éditer des timelines
+    // complètes, live pendant la vidéo) — coach uniquement, comme Import/Backup.
+    ...(isCoach ? [{ id: "coding", label: "Coding", icon: Video }] : []),
     ...(isCoach || v.tabs.players ? [{ id: "players", label: "Players", icon: Users }] : []),
     ...(isCoach || v.tabs.team ? [{ id: "team", label: "Team", icon: LayoutGrid }] : []),
     ...(isCoach || v.tabs.scouting ? [{ id: "scouting", label: "Scouting", icon: Search }] : []),
