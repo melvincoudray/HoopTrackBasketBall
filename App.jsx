@@ -9204,17 +9204,41 @@ function newCodingRows(roster, reboundCats, screenCats) {
 // telles quelles, sans aucune extraction/filtrage (contrairement à parseSCTimelineCodingFile, qui
 // n'en tire QUE les statistiques). Permet de reprendre l'édition d'un match déjà codé sous
 // Sportscode directement dans cet onglet.
-function loadFullSCTimelineProject(parsedJson, fallbackName) {
+// Demandé par l'utilisateur ("je ne peux pas ajouter des tags aux instances" après avoir importé
+// un projet) : BUG RÉEL — un projet importé (.dnk / .SCTimeline) marquait TOUTES ses lignes
+// "custom", qui n'affiche volontairement aucun panneau de tags ("No tags needed for this row").
+// Ses possessions Offense/Defense (et Rebound/Screen Contest) importées — avec leurs labels déjà
+// posés — devenaient donc intaguables, alors que le but de l'onglet est justement de pouvoir
+// reprendre un codage existant. On redétecte le vrai "kind" de chaque ligne à l'import, avec
+// EXACTEMENT la même logique que l'extraction de stats déjà en place et éprouvée (nom "Offense"/
+// "Defense", mots reconnus des catégories Rebound/Screen Contest, préfixe "Terrain ") — jamais une
+// nouvelle heuristique inventée pour l'occasion.
+function inferImportedRowKind(name, ctx) {
+  const n = normTag(name || "");
+  if (n === normTag("Offense")) return { kind: "offense" };
+  if (n === normTag("Defense")) return { kind: "defense" };
+  const onCourtPlayer = matchOnCourtPrefix(name, ctx.onCourtPrefixes);
+  if (onCourtPlayer) return { kind: "oncourt", playerName: onCourtPlayer };
+  const upper = String(name || "").trim().toUpperCase();
+  if (ctx.reboundMatchSet.has(upper)) return { kind: "rebound" };
+  if (ctx.screenMatchSet.has(upper)) return { kind: "screen" };
+  return { kind: "custom" };
+}
+function loadFullSCTimelineProject(parsedJson, fallbackName, ctx) {
   const timeline = parsedJson && parsedJson.timeline;
   if (!timeline || !Array.isArray(timeline.rows)) throw new Error("Unrecognized .SCTimeline file (no timeline found).");
-  const rows = timeline.rows.map(row => ({
-    id: uid(),
-    name: String(row.name || "").trim() || "Row",
-    kind: "custom",
-    instances: (row.instances || []).filter(i => i.startTime !== undefined && i.startTime !== null && i.endTime !== undefined && i.endTime !== null).map(i => ({
-      id: uid(), start: i.startTime, end: i.endTime, labels: (i.labels || []).map(l => ({ group: String(l.group || ""), name: String(l.name ?? "") })),
-    })),
-  }));
+  const rows = timeline.rows.map(row => {
+    const inferred = inferImportedRowKind(row.name, ctx);
+    return {
+      id: uid(),
+      name: String(row.name || "").trim() || "Row",
+      kind: inferred.kind,
+      ...(inferred.playerName ? { playerName: inferred.playerName } : {}),
+      instances: (row.instances || []).filter(i => i.startTime !== undefined && i.startTime !== null && i.endTime !== undefined && i.endTime !== null).map(i => ({
+        id: uid(), start: i.startTime, end: i.endTime, labels: (i.labels || []).map(l => ({ group: String(l.group || ""), name: String(l.name ?? "") })),
+      })),
+    };
+  });
   const pathHint = timeline.packagePath ? String(timeline.packagePath).split(/[\\/]/).pop() : null;
   return { name: (pathHint || fallbackName || "Imported project").replace(/\.\w+$/, ""), rows };
 }
@@ -9222,7 +9246,7 @@ function loadFullSCTimelineProject(parsedJson, fallbackName) {
 // --- Lecture complète (round-trip) d'un .dnk existant — même principe, mais depuis le schéma
 // SQLite (category/tag/button/timeline_entry/timeline_entry_tag) : chaque "button" devient une
 // ligne, chaque timeline_entry une instance, chaque tag (avec sa catégorie) un label {group, name}.
-async function loadFullDnkProject(arrayBuffer, fallbackName) {
+async function loadFullDnkProject(arrayBuffer, fallbackName, ctx) {
   const SQL = await getSqlJs();
   let db;
   try { db = new SQL.Database(new Uint8Array(arrayBuffer)); } catch (e) { throw new Error("Unreadable .dnk file (not a valid project database)."); }
@@ -9243,7 +9267,11 @@ async function loadFullDnkProject(arrayBuffer, fallbackName) {
     }
     const rowsByButton = new Map(); // buttonId -> row
     for (const [entryId, buttonId, tStart, tEnd] of (db.exec("SELECT id, button_id, timestamp_start, timestamp_end FROM timeline_entry ORDER BY timestamp_start")[0]?.values || [])) {
-      if (!rowsByButton.has(buttonId)) rowsByButton.set(buttonId, { id: uid(), name: buttonNameById.get(buttonId) || "Row", kind: "custom", instances: [] });
+      if (!rowsByButton.has(buttonId)) {
+        const rowName = buttonNameById.get(buttonId) || "Row";
+        const inferred = inferImportedRowKind(rowName, ctx);
+        rowsByButton.set(buttonId, { id: uid(), name: rowName, kind: inferred.kind, ...(inferred.playerName ? { playerName: inferred.playerName } : {}), instances: [] });
+      }
       rowsByButton.get(buttonId).instances.push({ id: uid(), start: tStart, end: tEnd, labels: labelsByEntry.get(entryId) || [] });
     }
     let videoPathHint = null;
@@ -9513,8 +9541,41 @@ function CodingRowButton({ row, isOpen, shortcut, onClick }) {
   );
 }
 
-function CodingRowTimeline({ row, openStart, currentTime, duration, selected, onSelect, pxPerSec }) {
+// Demandé par l'utilisateur : pouvoir étirer les bords ET déplacer un bloc entier à la souris sur
+// la timeline (comme Sportscode), plutôt que seulement les boutons ±0,5s. Le suivi de la souris
+// se fait en état LOCAL (live) pendant le glisser — un seul commit (via onAdjustInstance, qui
+// passe par updateRows donc par l'historique undo/redo) a lieu au relâchement, pour ne pas
+// empiler des dizaines d'étapes d'annulation pour un seul geste.
+function CodingRowTimeline({ row, openStart, currentTime, duration, selected, onSelect, pxPerSec, onAdjustInstance }) {
   const width = Math.max(300, (duration || 60) * pxPerSec);
+  const [drag, setDrag] = useState(null); // { instanceId, mode: "move"|"start"|"end", startX, origStart, origEnd, dt }
+
+  function beginDrag(e, inst, mode) {
+    e.preventDefault(); e.stopPropagation();
+    const startX = e.clientX;
+    setDrag({ instanceId: inst.id, mode, startX, origStart: inst.start, origEnd: inst.end, dt: 0 });
+    function onMove(ev) {
+      const dt = (ev.clientX - startX) / pxPerSec;
+      setDrag(d => (d ? { ...d, dt } : d));
+    }
+    function onUp() {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setDrag(d => {
+        if (d && Math.abs(d.dt) > 0.05) {
+          let ns = d.origStart, ne = d.origEnd;
+          if (d.mode === "move") { ns = Math.max(0, d.origStart + d.dt); ne = ns + (d.origEnd - d.origStart); }
+          else if (d.mode === "start") { ns = Math.max(0, Math.min(d.origEnd - 0.1, d.origStart + d.dt)); ne = d.origEnd; }
+          else { ne = Math.max(d.origStart + 0.1, d.origEnd + d.dt); ns = d.origStart; }
+          onAdjustInstance(row.id, d.instanceId, ns, ne);
+        }
+        return null;
+      });
+    }
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
   return (
     <div style={{ marginBottom: 8 }}>
       <div style={{ fontSize: 11, color: "#8B93A1", marginBottom: 3 }}>{row.name}</div>
@@ -9522,11 +9583,21 @@ function CodingRowTimeline({ row, openStart, currentTime, duration, selected, on
         <div style={{ position: "relative", height: "100%", width }}>
           {row.instances.map(inst => {
             const isSel = selected && selected.rowId === row.id && selected.instanceId === inst.id;
+            const live = drag && drag.instanceId === inst.id ? drag : null;
+            let start = inst.start, end = inst.end;
+            if (live) {
+              if (live.mode === "move") { start = Math.max(0, live.origStart + live.dt); end = start + (live.origEnd - live.origStart); }
+              else if (live.mode === "start") { start = Math.max(0, Math.min(live.origEnd - 0.1, live.origStart + live.dt)); end = live.origEnd; }
+              else { end = Math.max(live.origStart + 0.1, live.origEnd + live.dt); start = live.origStart; }
+            }
             return (
-              <div key={inst.id} onClick={() => onSelect(row.id, inst.id)} title={`${fmtClock(inst.start)} → ${fmtClock(inst.end)}`} style={{
-                position: "absolute", left: inst.start * pxPerSec, width: Math.max(3, (inst.end - inst.start) * pxPerSec), top: 3, bottom: 3,
-                background: isSel ? AMBER : TEAL, borderRadius: 4, cursor: "pointer", border: isSel ? `1px solid ${PAPER}` : "none",
-              }} />
+              <div key={inst.id} onMouseDown={e => beginDrag(e, inst, "move")} onClick={() => onSelect(row.id, inst.id)} title={`${fmtClock(start)} → ${fmtClock(end)}`} style={{
+                position: "absolute", left: start * pxPerSec, width: Math.max(3, (end - start) * pxPerSec), top: 3, bottom: 3,
+                background: isSel ? AMBER : TEAL, borderRadius: 4, cursor: live ? "grabbing" : "grab", border: isSel ? `1px solid ${PAPER}` : "none",
+              }}>
+                <div onMouseDown={e => beginDrag(e, inst, "start")} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 5, cursor: "ew-resize" }} />
+                <div onMouseDown={e => beginDrag(e, inst, "end")} style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: 5, cursor: "ew-resize" }} />
+              </div>
             );
           })}
           {openStart !== undefined && (
@@ -9583,6 +9654,22 @@ function loadHlsLib() {
   });
   return HLS_LIB_PROMISE;
 }
+// Demandé par l'utilisateur : exporter PLUSIEURS clips filtrés en une fois (navigateur de clips)
+// — chargé à l'exécution depuis un CDN, comme sql.js/ffmpeg.wasm/hls.js plus haut, jamais ajouté
+// au package.json de Melvin.
+let JSZIP_LIB_PROMISE = null;
+function loadJSZipLib() {
+  if (window.JSZip) return Promise.resolve(window.JSZip);
+  if (JSZIP_LIB_PROMISE) return JSZIP_LIB_PROMISE;
+  JSZIP_LIB_PROMISE = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://cdn.jsdelivr.net/npm/jszip@3/dist/jszip.min.js";
+    script.onload = () => resolve(window.JSZip);
+    script.onerror = () => reject(new Error("Unable to load the zip library."));
+    document.head.appendChild(script);
+  });
+  return JSZIP_LIB_PROMISE;
+}
 // Mémorise (le temps de la session navigateur, jamais persisté) la dernière source live utilisée
 // par projet — même principe que CLIP_VIDEO_CACHE pour les fichiers locaux.
 const CODING_SOURCE_CACHE = new Map();
@@ -9592,6 +9679,78 @@ const CODING_SOURCE_CACHE = new Map();
 // Contest/Terrain joueur/lignes importées telles quelles) partagent le même mécanisme : un
 // "press" démarre une instance au temps vidéo courant, un second "press" sur la MÊME ligne la
 // termine — exactement le principe de Sportscode, en parallèle sur autant de lignes qu'on veut.
+// Demandé par l'utilisateur : raccourcis clavier personnalisables pour les lignes (Offense/
+// Defense/autres), une seule configuration globale réutilisée pour tous les projets — pas propre
+// à un match. Space/flèches/Echap/Ctrl+Z/Ctrl+Y restent fixes (documentés dans le panneau) pour
+// rester simple et ne jamais entrer en conflit avec les mêmes touches dans un champ de saisie.
+const DEFAULT_CODING_SHORTCUTS = {
+  toggleOffense: "o", toggleDefense: "d",
+  otherRow1: "1", otherRow2: "2", otherRow3: "3", otherRow4: "4", otherRow5: "5",
+  otherRow6: "6", otherRow7: "7", otherRow8: "8", otherRow9: "9",
+};
+function useCodingShortcuts() {
+  const [shortcuts, setShortcutsState] = useState(DEFAULT_CODING_SHORTCUTS);
+  useEffect(() => { storeGet("coding_shortcuts").then(v => setShortcutsState(v && typeof v === "object" ? { ...DEFAULT_CODING_SHORTCUTS, ...v } : DEFAULT_CODING_SHORTCUTS)); }, []);
+  async function save(next) { await storeSet("coding_shortcuts", next); setShortcutsState(next); }
+  return { shortcuts, save };
+}
+
+function CodingShortcutsPanel({ shortcuts, onSave, otherRowsCount }) {
+  const [open, setOpen] = useState(false);
+  const [recording, setRecording] = useState(null);
+  useEffect(() => {
+    if (!recording) return;
+    function onKey(e) {
+      e.preventDefault(); e.stopPropagation();
+      if (e.key === "Escape") { setRecording(null); return; }
+      const label = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      onSave({ ...shortcuts, [recording]: label });
+      setRecording(null);
+    }
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [recording, shortcuts]);
+
+  const actions = [
+    { key: "toggleOffense", label: "Offense" },
+    { key: "toggleDefense", label: "Defense" },
+    ...Array.from({ length: otherRowsCount }, (_, i) => ({ key: "otherRow" + (i + 1), label: "Other row #" + (i + 1) })),
+  ];
+  const seen = {}, dupes = new Set();
+  actions.forEach(a => { const v = shortcuts[a.key]; if (!v) return; if (seen[v]) { dupes.add(v); } seen[v] = true; });
+
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 14 }}>
+      <button type="button" onClick={() => setOpen(o => !o)} style={{ background: "none", border: "none", color: "#8B93A1", fontSize: 12, cursor: "pointer", padding: 0, display: "flex", alignItems: "center", gap: 6 }}>
+        {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />} Keyboard shortcuts
+      </button>
+      {open && (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ fontSize: 11, color: "#5C6470", marginBottom: 8 }}>
+            Fixed: Space (play/pause), ← / → (seek 5s, Shift = 1s), Esc (deselect), Ctrl+Z (undo), Ctrl+Shift+Z or Ctrl+Y (redo).
+            Click a key box below, then press the key you want for that row — applies to every project.
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+            {actions.map(a => (
+              <div key={a.key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <span style={{ fontSize: 11.5, color: PAPER }}>{a.label}</span>
+                <button type="button" onClick={() => setRecording(a.key)} style={{
+                  minWidth: 34, padding: "4px 8px", borderRadius: 6, fontSize: 11.5, fontFamily: "monospace",
+                  background: recording === a.key ? AMBER : PANEL2, color: recording === a.key ? "#2A1D00" : PAPER,
+                  border: `1px solid ${recording === a.key ? AMBER : (dupes.has(shortcuts[a.key]) ? RED : LINE)}`, cursor: "pointer",
+                }}>
+                  {recording === a.key ? "press a key…" : (shortcuts[a.key] === " " ? "Space" : (shortcuts[a.key] || "—"))}
+                </button>
+              </div>
+            ))}
+          </div>
+          {dupes.size > 0 && <div style={{ color: RED, fontSize: 11, marginTop: 8 }}>Same key used twice — those rows will toggle together.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Demandé par l'utilisateur : lister dans l'onglet lui-même (pas seulement dans la conversation)
 // ce qui diffère volontairement de Sportscode — honnête, visible, repliable.
 function CodingDifferencesNote() {
@@ -9613,6 +9772,281 @@ function CodingDifferencesNote() {
           <li>One shot per instance — a multi-shot sequence (offensive rebound → putback) is coded as two separate instances rather than split automatically.</li>
         </ul>
       )}
+    </div>
+  );
+}
+
+// Demandé par l'utilisateur : un designer visuel des boutons — repositionner/redimensionner/
+// colorer les boutons de lignes à la souris, SANS pouvoir créer de nouvelles catégories ici (ça
+// reste le rôle de Settings, comme décidé au départ). Le placement ("layout") est stocké DANS le
+// projet (project.layout, { [rowId]: {x,y,w,h,color} }) — un plan par projet, pas global, chaque
+// match/projet peut avoir son propre nombre et agencement de lignes.
+const CODING_LAYOUT_COLORS = ["#E6484B", "#2DB6A3", "#E0A72E", "#6C8CFF", "#B072E8", "#4DB24D", "#E87FB0"];
+const CODING_LAYOUT_COLS = 6, CODING_LAYOUT_CW = 118, CODING_LAYOUT_CH = 44, CODING_LAYOUT_GAP = 8;
+function codingLayoutFor(project, orderedRows) {
+  const saved = project.layout || {};
+  const layout = {};
+  orderedRows.forEach((r, i) => {
+    layout[r.id] = saved[r.id] || {
+      x: (i % CODING_LAYOUT_COLS) * (CODING_LAYOUT_CW + CODING_LAYOUT_GAP),
+      y: Math.floor(i / CODING_LAYOUT_COLS) * (CODING_LAYOUT_CH + CODING_LAYOUT_GAP),
+      w: CODING_LAYOUT_CW, h: CODING_LAYOUT_CH, color: null,
+    };
+  });
+  return layout;
+}
+function CodingButtonsBoard({ project, openStarts, onToggleRow, shortcuts, offenseRow, defenseRow, otherRows, updateLayout }) {
+  const [editing, setEditing] = useState(false);
+  const [dragRowId, setDragRowId] = useState(null);
+  const [livePos, setLivePos] = useState(null);
+  const [resizeRowId, setResizeRowId] = useState(null);
+  const [liveSize, setLiveSize] = useState(null);
+
+  const orderedRows = [offenseRow, defenseRow, ...otherRows].filter(Boolean);
+  const layout = codingLayoutFor(project, orderedRows);
+
+  function shortcutLabelFor(row) {
+    if (offenseRow && row.id === offenseRow.id) return shortcuts.toggleOffense;
+    if (defenseRow && row.id === defenseRow.id) return shortcuts.toggleDefense;
+    const oi = otherRows.findIndex(r => r.id === row.id);
+    return oi >= 0 && oi < 9 ? shortcuts["otherRow" + (oi + 1)] : null;
+  }
+
+  function onGripMouseDown(e, rowId) {
+    if (!editing) return;
+    e.preventDefault();
+    const base = layout[rowId];
+    const startX = e.clientX, startY = e.clientY;
+    setDragRowId(rowId);
+    setLivePos({ x: base.x, y: base.y });
+    function onMove(ev) {
+      const nx = Math.max(0, Math.round((base.x + (ev.clientX - startX)) / 10) * 10);
+      const ny = Math.max(0, Math.round((base.y + (ev.clientY - startY)) / 10) * 10);
+      setLivePos({ x: nx, y: ny });
+    }
+    function onUp() {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setDragRowId(null);
+      setLivePos(pos => {
+        if (pos) updateLayout(l => ({ ...l, [rowId]: { ...(l[rowId] || base), x: pos.x, y: pos.y } }));
+        return null;
+      });
+    }
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function onResizeMouseDown(e, rowId) {
+    if (!editing) return;
+    e.preventDefault(); e.stopPropagation();
+    const base = layout[rowId];
+    const startX = e.clientX, startY = e.clientY;
+    setResizeRowId(rowId);
+    setLiveSize({ w: base.w, h: base.h });
+    function onMove(ev) {
+      const nw = Math.max(70, Math.round((base.w + (ev.clientX - startX)) / 10) * 10);
+      const nh = Math.max(32, Math.round((base.h + (ev.clientY - startY)) / 10) * 10);
+      setLiveSize({ w: nw, h: nh });
+    }
+    function onUp() {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setResizeRowId(null);
+      setLiveSize(sz => {
+        if (sz) updateLayout(l => ({ ...l, [rowId]: { ...(l[rowId] || base), w: sz.w, h: sz.h } }));
+        return null;
+      });
+    }
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function setColor(rowId, color) {
+    updateLayout(l => ({ ...l, [rowId]: { ...(l[rowId] || layout[rowId]), color } }));
+  }
+
+  const maxBottom = orderedRows.length
+    ? Math.max(...orderedRows.map(r => {
+        const pos = (dragRowId === r.id && livePos) ? livePos : layout[r.id];
+        const size = (resizeRowId === r.id && liveSize) ? liveSize : layout[r.id];
+        return pos.y + size.h;
+      })) + 16
+    : 60;
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+        <button type="button" onClick={() => setEditing(e => !e)} style={{ ...btnSecondary, padding: "5px 10px", fontSize: 11.5, background: editing ? AMBER : PANEL2, color: editing ? "#2A1D00" : PAPER }}>
+          {editing ? "Done customizing" : "Customize layout"}
+        </button>
+      </div>
+      <div style={{ position: "relative", height: maxBottom, marginBottom: 10 }}>
+        {orderedRows.map(row => {
+          const pos = (dragRowId === row.id && livePos) ? livePos : layout[row.id];
+          const size = (resizeRowId === row.id && liveSize) ? liveSize : layout[row.id];
+          const color = layout[row.id].color;
+          const isOpen = openStarts[row.id] !== undefined;
+          const shortcutLabel = shortcutLabelFor(row);
+          return (
+            <div key={row.id} style={{ position: "absolute", left: pos.x, top: pos.y, width: size.w, height: size.h }}>
+              <button type="button" onClick={() => !editing && onToggleRow(row.id)} style={{
+                width: "100%", height: "100%", display: "flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: 2, padding: "6px 10px", borderRadius: 9,
+                background: isOpen ? RED : (color || PANEL2), color: isOpen ? "#2A0B08" : (color ? "#1A1A1A" : PAPER),
+                border: `1px solid ${isOpen ? RED : LINE}`, cursor: editing ? "default" : "pointer", overflow: "hidden",
+              }}>
+                <span style={{ fontSize: 12, fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%" }}>{row.name}</span>
+                <span style={{ fontSize: 10, opacity: 0.8 }}>{shortcutLabel ? `[${shortcutLabel === " " ? "Space" : shortcutLabel}] ` : ""}{isOpen ? "recording…" : `${row.instances.length} instance${row.instances.length !== 1 ? "s" : ""}`}</span>
+              </button>
+              {editing && (
+                <>
+                  <div onMouseDown={e => onGripMouseDown(e, row.id)} title="Drag to move" style={{ position: "absolute", top: -8, left: -8, width: 20, height: 20, borderRadius: 5, background: PANEL2, border: `1px solid ${LINE}`, cursor: "move", display: "flex", alignItems: "center", justifyContent: "center", color: "#8B93A1", fontSize: 10, zIndex: 2 }}>⠿</div>
+                  <div onMouseDown={e => onResizeMouseDown(e, row.id)} title="Drag to resize" style={{ position: "absolute", bottom: -6, right: -6, width: 16, height: 16, borderRadius: 4, background: PANEL2, border: `1px solid ${LINE}`, cursor: "nwse-resize", zIndex: 2 }} />
+                  <div style={{ position: "absolute", top: -8, right: -8, display: "flex", gap: 2, zIndex: 2 }}>
+                    {CODING_LAYOUT_COLORS.map(c => (
+                      <div key={c} onClick={() => setColor(row.id, c)} style={{ width: 10, height: 10, borderRadius: "50%", background: c, cursor: "pointer", border: color === c ? `2px solid ${PAPER}` : "1px solid rgba(0,0,0,0.3)" }} />
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// Demandé par l'utilisateur ("voir des stats comme sur l'appli") : un aperçu de stats SANS passer
+// par "Finish & Import" — calculé en repassant le projet dans l'EXACTE même fonction que l'import
+// final (parseCodingFile), donc les chiffres seront identiques à ceux de l'appli une fois importé.
+// Ce n'est volontairement PAS une réplique pixel-perfect des onglets Team/Box Score existants
+// (bien plus riches, calculés par match déjà enregistré) — plutôt un résumé honnête et correct,
+// pour se relire pendant le codage sans attendre.
+function computeLiveStatsSummary(plays) {
+  const perPlayer = new Map();
+  const tagCounts = new Map();
+  const rolesByShotId = new Map();
+  let fg2m = 0, fg2a = 0, fg3m = 0, fg3a = 0;
+  for (const p of plays) {
+    let pp = null;
+    if (p.player) {
+      pp = perPlayer.get(p.player) || { actions: 0, fg2m: 0, fg2a: 0, fg3m: 0, fg3a: 0 };
+      pp.actions++;
+      perPlayer.set(p.player, pp);
+    }
+    for (const t of (p.tags || [])) {
+      if (t === "2PT+" || t === "2PT-" || t === "3PT+" || t === "3PT-") {
+        const made = t.endsWith("+"), three = t.startsWith("3");
+        if (three) { fg3a++; if (made) fg3m++; if (pp) { pp.fg3a++; if (made) pp.fg3m++; } }
+        else { fg2a++; if (made) fg2m++; if (pp) { pp.fg2a++; if (made) pp.fg2m++; } }
+      } else {
+        tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+      }
+    }
+    if (p.__shotId && !rolesByShotId.has(p.__shotId)) rolesByShotId.set(p.__shotId, p.roles);
+  }
+  const roleTotals = { Assist: 0, Rebound: 0, Steal: 0, Turnover: 0, Block: 0 };
+  for (const roles of rolesByShotId.values()) {
+    for (const g of Object.keys(roleTotals)) roleTotals[g] += ((roles && roles[g]) || []).length;
+  }
+  const topTags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
+  const perPlayerSorted = [...perPlayer.entries()].sort((a, b) => b[1].actions - a[1].actions);
+  return { fg2m, fg2a, fg3m, fg3a, perPlayer: perPlayerSorted, roleTotals, topTags, totalActions: plays.length };
+}
+function pct(m, a) { return a > 0 ? Math.round((m / a) * 100) + "%" : "—"; }
+
+function CodingLiveStatsPanel({ stats, loading, error, onRefresh }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <button type="button" onClick={() => setOpen(o => !o)} style={{ background: "none", border: "none", color: "#8B93A1", fontSize: 12, cursor: "pointer", padding: 0, display: "flex", alignItems: "center", gap: 6 }}>
+          {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />} Live stats (preview)
+        </button>
+        <button type="button" onClick={onRefresh} disabled={loading} style={{ ...btnSecondary, padding: "4px 9px", fontSize: 11, opacity: loading ? 0.6 : 1 }}>{loading ? "Computing…" : "Refresh"}</button>
+      </div>
+      {open && (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ fontSize: 11, color: "#5C6470", marginBottom: 8 }}>
+            Computed by replaying this project through the exact same engine as "Finish & Import" — same numbers you'll get once imported, just visible before you commit. Not a full replacement for the Team/Box Score tabs (no free-throw breakdown here, no history across matches).
+          </div>
+          {error && <div style={{ color: RED, fontSize: 11.5 }}>{error}</div>}
+          {!error && stats && (
+            <>
+              <div style={{ display: "flex", gap: 18, flexWrap: "wrap", marginBottom: 10 }}>
+                <div><span style={{ fontSize: 10, color: "#5C6470" }}>2PT</span><div style={{ fontSize: 13, color: PAPER }}>{stats.fg2m}/{stats.fg2a} ({pct(stats.fg2m, stats.fg2a)})</div></div>
+                <div><span style={{ fontSize: 10, color: "#5C6470" }}>3PT</span><div style={{ fontSize: 13, color: PAPER }}>{stats.fg3m}/{stats.fg3a} ({pct(stats.fg3m, stats.fg3a)})</div></div>
+                {Object.entries(stats.roleTotals).map(([g, n]) => (
+                  <div key={g}><span style={{ fontSize: 10, color: "#5C6470" }}>{g}</span><div style={{ fontSize: 13, color: PAPER }}>{n}</div></div>
+                ))}
+                <div><span style={{ fontSize: 10, color: "#5C6470" }}>Total actions</span><div style={{ fontSize: 13, color: PAPER }}>{stats.totalActions}</div></div>
+              </div>
+              <div style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ fontSize: 10, color: "#5C6470", marginBottom: 4 }}>Top tags</div>
+                  {stats.topTags.map(([t, n]) => <div key={t} style={{ fontSize: 11.5, color: PAPER }}>{t} — {n}</div>)}
+                  {stats.topTags.length === 0 && <div style={{ fontSize: 11.5, color: "#5C6470" }}>None yet</div>}
+                </div>
+                <div>
+                  <div style={{ fontSize: 10, color: "#5C6470", marginBottom: 4 }}>Per player</div>
+                  {stats.perPlayer.map(([name, pp]) => <div key={name} style={{ fontSize: 11.5, color: PAPER }}>{name} — {pp.actions} actions, {pp.fg2m + pp.fg3m}/{pp.fg2a + pp.fg3a} FG</div>)}
+                  {stats.perPlayer.length === 0 && <div style={{ fontSize: 11.5, color: "#5C6470" }}>None yet</div>}
+                </div>
+              </div>
+            </>
+          )}
+          {!error && !stats && !loading && <div style={{ fontSize: 11.5, color: "#5C6470" }}>Click "Refresh" to compute.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Demandé par l'utilisateur ("ressortir des clips et trier comme sur Sportscode") : filtrer les
+// instances du projet par ligne et/ou par tag, les lire à la suite directement dans le lecteur
+// (sans attendre un export), et exporter toute la sélection filtrée d'un coup (.zip) — plutôt
+// qu'instance par instance comme le bouton "Export clip" déjà présent sur l'instance sélectionnée.
+function CodingClipBrowser({
+  rows, filterRowId, setFilterRowId, filterLabel, setFilterLabel, labelOptions, matches,
+  onJumpTo, seqActive, onStartSequential, onStopSequential,
+  canExport, exportBusy, exportProgress, exportError, onExportBatch,
+}) {
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+      <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Clip browser</div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+        <select value={filterRowId} onChange={e => setFilterRowId(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "6px 8px" }}>
+          <option value="all">All rows</option>
+          {rows.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+        </select>
+        <select value={filterLabel} onChange={e => setFilterLabel(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "6px 8px", maxWidth: 220 }}>
+          <option value="">Any tag</option>
+          {labelOptions.map(o => <option key={o.group + "||" + o.name} value={o.group + "||" + o.name}>{o.group}: {o.name} ({o.count})</option>)}
+        </select>
+        <span style={{ fontSize: 11.5, color: "#5C6470", alignSelf: "center" }}>{matches.length} clip{matches.length !== 1 ? "s" : ""}</span>
+        <button type="button" disabled={matches.length === 0} onClick={seqActive ? onStopSequential : onStartSequential} style={{ ...btnSecondary, padding: "6px 10px", fontSize: 11.5, opacity: matches.length === 0 ? 0.5 : 1, background: seqActive ? RED : PANEL2, color: seqActive ? "#2A0B08" : PAPER }}>
+          {seqActive ? "Stop playthrough" : "▶ Play through"}
+        </button>
+        <button type="button" disabled={matches.length === 0 || exportBusy || !canExport} title={!canExport ? "Only works with a local video file" : undefined} onClick={() => onExportBatch(matches)} style={{ ...btnSecondary, padding: "6px 10px", fontSize: 11.5, opacity: (matches.length === 0 || exportBusy || !canExport) ? 0.5 : 1 }}>
+          {exportBusy ? (exportProgress || "Exporting…") : `Export ${matches.length} as .zip`}
+        </button>
+      </div>
+      {exportError && <div style={{ color: RED, fontSize: 11.5, marginBottom: 8 }}>{exportError}</div>}
+      {!canExport && <div style={{ color: "#5C6470", fontSize: 11, marginBottom: 8 }}>Batch export only works with a local video file (not YouTube/HLS).</div>}
+      <div style={{ maxHeight: 220, overflowY: "auto" }}>
+        {matches.map(m => (
+          <div key={m.instance.id} onClick={() => onJumpTo(m.rowId, m.instance.id)} style={{ display: "flex", gap: 8, alignItems: "center", padding: "5px 8px", borderRadius: 6, cursor: "pointer", fontSize: 11.5 }}
+            onMouseEnter={e => e.currentTarget.style.background = PANEL2} onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+            <span style={{ color: TEAL, fontFamily: "monospace" }}>{fmtClock(m.instance.start)}</span>
+            <span style={{ color: PAPER, fontWeight: 600 }}>{m.rowName}</span>
+            <span style={{ color: "#8B93A1", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {(m.instance.labels || []).map(l => l.name).join(", ")}
+            </span>
+          </div>
+        ))}
+        {matches.length === 0 && <div style={{ fontSize: 11.5, color: "#5C6470", padding: "6px 8px" }}>No instance matches this filter.</div>}
+      </div>
     </div>
   );
 }
@@ -9662,6 +10096,16 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
   const [manualStart, setManualStart] = useState("");
   const [manualEnd, setManualEnd] = useState("");
   const [manualError, setManualError] = useState("");
+  const [liveStats, setLiveStats] = useState(null);
+  const [liveStatsLoading, setLiveStatsLoading] = useState(false);
+  const [liveStatsError, setLiveStatsError] = useState("");
+  const [clipFilterRowId, setClipFilterRowId] = useState("all");
+  const [clipFilterLabel, setClipFilterLabel] = useState("");
+  const [seqActive, setSeqActive] = useState(false);
+  const [seqIndex, setSeqIndex] = useState(0);
+  const [batchExportBusy, setBatchExportBusy] = useState(false);
+  const [batchExportProgress, setBatchExportProgress] = useState("");
+  const [batchExportError, setBatchExportError] = useState("");
   const cats = currentTagCategories();
 
   const saveTimerRef = useRef(null);
@@ -9678,7 +10122,39 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
     return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
   }, [project]);
 
-  function updateRows(updater) { setProject(p => ({ ...p, rows: updater(p.rows) })); }
+  // Demandé par l'utilisateur : undo/redo pendant la session de coding (pas besoin de survivre à
+  // une fermeture/réouverture du projet — juste un historique en mémoire). On centralise le
+  // "push" dans updateRows/updateLayout, les deux seuls points qui mutent le contenu du projet :
+  // chaque instance créée/modifiée/supprimée, chaque label posé/retiré, chaque repositionnement
+  // de bouton devient automatiquement UNE étape d'annulation, sans avoir à y penser à chaque appel.
+  const [codingHistory, setCodingHistory] = useState([]);
+  const [codingFuture, setCodingFuture] = useState([]);
+  function codingSnapshot() { return { rows: project.rows, layout: project.layout || {} }; }
+  function pushCodingHistory() {
+    setCodingHistory(h => { const next = [...h, codingSnapshot()]; return next.length > 50 ? next.slice(next.length - 50) : next; });
+    setCodingFuture([]);
+  }
+  function undoCoding() {
+    setCodingHistory(h => {
+      if (h.length === 0) return h;
+      const prev = h[h.length - 1];
+      setCodingFuture(f => [...f, codingSnapshot()]);
+      setProject(p => ({ ...p, rows: prev.rows, layout: prev.layout }));
+      return h.slice(0, -1);
+    });
+  }
+  function redoCoding() {
+    setCodingFuture(f => {
+      if (f.length === 0) return f;
+      const next = f[f.length - 1];
+      setCodingHistory(h => [...h, codingSnapshot()]);
+      setProject(p => ({ ...p, rows: next.rows, layout: next.layout }));
+      return f.slice(0, -1);
+    });
+  }
+  function updateRows(updater) { pushCodingHistory(); setProject(p => ({ ...p, rows: updater(p.rows) })); }
+  function updateLayout(updater) { pushCodingHistory(); setProject(p => ({ ...p, layout: updater(p.layout || {}) })); }
+  const { shortcuts: codingShortcuts, save: saveCodingShortcuts } = useCodingShortcuts();
   function handleVideoFile(f) {
     if (f) CLIP_VIDEO_CACHE.set(cacheKey, f); else CLIP_VIDEO_CACHE.delete(cacheKey);
     setVideoFile(f || null);
@@ -9706,6 +10182,12 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
     const v = videoRef.current; if (!v) return; v.currentTime = clamped;
   }
   function seekBy(delta) { seekTo(getPlayerTime() + delta); }
+  // Utilisé par la lecture séquentielle du navigateur de clips — démarre la lecture SANS la
+  // couper si elle tourne déjà (contrairement à togglePlay, qui bascule l'état).
+  function ensurePlaying() {
+    if (source === "youtube") { const p = ytPlayerRef.current; if (p && p.playVideo) { try { p.playVideo(); } catch (e) {} } return; }
+    const v = videoRef.current; if (v && v.paused) v.play();
+  }
   function setPlaybackRate(r) {
     setRate(r);
     if (source === "youtube") { const p = ytPlayerRef.current; if (p && p.setPlaybackRate) { try { p.setPlaybackRate(r); } catch (e) {} } return; }
@@ -9821,13 +10303,22 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
     function onKey(e) {
       const tag = (e.target.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
-      if (e.key === " ") { e.preventDefault(); togglePlay(); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(e.shiftKey ? -1 : -5); }
-      else if (e.key === "ArrowRight") { e.preventDefault(); seekBy(e.shiftKey ? 1 : 5); }
-      else if (e.key === "o" || e.key === "O") { if (offenseRow) toggleRow(offenseRow.id); }
-      else if (e.key === "d" || e.key === "D") { if (defenseRow) toggleRow(defenseRow.id); }
-      else if (e.key === "Escape") { setSelected(null); }
-      else if (/^[1-9]$/.test(e.key)) { const idx = parseInt(e.key, 10) - 1; if (otherRows[idx]) toggleRow(otherRows[idx].id); }
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && (e.key === "z" || e.key === "Z")) { e.preventDefault(); if (e.shiftKey) redoCoding(); else undoCoding(); return; }
+      if (mod && (e.key === "y" || e.key === "Y")) { e.preventDefault(); redoCoding(); return; }
+      if (e.key === " ") { e.preventDefault(); togglePlay(); return; }
+      if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(e.shiftKey ? -1 : -5); return; }
+      if (e.key === "ArrowRight") { e.preventDefault(); seekBy(e.shiftKey ? 1 : 5); return; }
+      if (e.key === "Escape") { setSelected(null); return; }
+      // Demandé par l'utilisateur : raccourcis O/D/autres lignes personnalisables (voir
+      // useCodingShortcuts) au lieu des touches fixes d'avant — comparaison insensible à la casse.
+      const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (codingShortcuts.toggleOffense && k === codingShortcuts.toggleOffense.toLowerCase() && offenseRow) { toggleRow(offenseRow.id); return; }
+      if (codingShortcuts.toggleDefense && k === codingShortcuts.toggleDefense.toLowerCase() && defenseRow) { toggleRow(defenseRow.id); return; }
+      for (let i = 0; i < otherRows.length && i < 9; i++) {
+        const key = codingShortcuts["otherRow" + (i + 1)];
+        if (key && k === key.toLowerCase()) { toggleRow(otherRows[i].id); return; }
+      }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -9842,6 +10333,12 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
   function deleteInstance(rowId, instanceId) {
     updateRows(rows => rows.map(r => r.id === rowId ? { ...r, instances: r.instances.filter(i => i.id !== instanceId) } : r));
     setSelected(sel => (sel && sel.rowId === rowId && sel.instanceId === instanceId) ? null : sel);
+  }
+  // Demandé par l'utilisateur : glisser/étirer une instance à la souris sur la timeline — reçoit
+  // le start/end final (déjà calculé par CodingRowTimeline pendant le glisser) et l'applique en
+  // un seul commit (une seule étape d'historique) au relâchement de la souris.
+  function adjustInstanceAbsolute(rowId, instanceId, newStart, newEnd) {
+    updateRows(rows => rows.map(r => r.id !== rowId ? r : { ...r, instances: r.instances.map(i => i.id === instanceId ? { ...i, start: newStart, end: newEnd } : i) }));
   }
   function adjustTime(rowId, instanceId, field, delta) {
     updateRows(rows => rows.map(r => r.id !== rowId ? r : {
@@ -9938,6 +10435,124 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
     setManualStart(""); setManualEnd("");
   }
 
+  // Demandé par l'utilisateur ("je ne peux pas ajouter des tags aux instances") : répare un
+  // projet DÉJÀ importé/enregistré avant la correction de loadFullSCTimelineProject/
+  // loadFullDnkProject ci-dessus — ses lignes sont restées marquées "custom" (donc intaguables)
+  // même après le correctif, puisque le correctif n'agit qu'au moment de l'import. Redétecte le
+  // kind de chaque ligne avec la même logique, sans toucher aux instances/labels déjà posés.
+  async function fixRowKinds() {
+    const [reboundCatsF, screenCatsF, onCourtPrefixesF] = await Promise.all([
+      loadReboundContestCategoriesForImport(), loadScreenContestCategoriesForImport(), loadOnCourtPrefixes(),
+    ]);
+    const ctx = {
+      onCourtPrefixes: onCourtPrefixesF,
+      reboundMatchSet: new Set(reboundCatsF.flatMap(c => c.matchValues.map(v => String(v).trim().toUpperCase()))),
+      screenMatchSet: new Set(screenCatsF.flatMap(c => c.matchValues.map(v => String(v).trim().toUpperCase()))),
+    };
+    updateRows(rows => rows.map(r => {
+      const inferred = inferImportedRowKind(r.name, ctx);
+      return { ...r, kind: inferred.kind, ...(inferred.playerName ? { playerName: inferred.playerName } : {}) };
+    }));
+  }
+
+  // Demandé par l'utilisateur ("voir des stats comme sur l'appli") : repasse le projet dans
+  // l'EXACTE même fonction que "Finish & Import" (parseCodingFile), sans faire l'import — juste
+  // pour lire les chiffres avant de valider. Déclenché à la demande (bouton), pas en continu, pour
+  // ne pas relancer ce calcul à chaque frappe pendant que le coach tague en direct.
+  async function refreshLiveStats() {
+    setLiveStatsLoading(true); setLiveStatsError("");
+    try {
+      const buf = codingProjectToArrayBuffer(project);
+      const parsed = await parseCodingFile(buf, cats, "player", teamName);
+      setLiveStats(computeLiveStatsSummary(parsed.plays));
+    } catch (err) {
+      setLiveStats(null);
+      setLiveStatsError(err.message || "Unable to compute stats yet.");
+    }
+    setLiveStatsLoading(false);
+  }
+
+  // Demandé par l'utilisateur ("ressortir des clips et trier comme sur Sportscode") : navigateur
+  // de clips — filtrer par ligne/tag, lire à la suite, exporter toute la sélection en .zip.
+  const clipLabelOptions = useMemo(() => {
+    const map = new Map();
+    for (const r of project.rows) for (const inst of r.instances) for (const l of (inst.labels || [])) {
+      const key = l.group + "||" + l.name;
+      const e = map.get(key) || { group: l.group, name: l.name, count: 0 };
+      e.count++; map.set(key, e);
+    }
+    return [...map.values()].sort((a, b) => a.group.localeCompare(b.group) || b.count - a.count);
+  }, [project.rows]);
+  const clipMatches = useMemo(() => {
+    const [fg, fn] = clipFilterLabel ? clipFilterLabel.split("||") : [null, null];
+    const out = [];
+    for (const r of project.rows) {
+      if (clipFilterRowId !== "all" && r.id !== clipFilterRowId) continue;
+      for (const inst of r.instances) {
+        if (clipFilterLabel && !(inst.labels || []).some(l => l.group === fg && l.name === fn)) continue;
+        out.push({ rowId: r.id, rowName: r.name, instance: inst });
+      }
+    }
+    return out.sort((a, b) => a.instance.start - b.instance.start);
+  }, [project.rows, clipFilterRowId, clipFilterLabel]);
+
+  function jumpToClip(rowId, instanceId) {
+    setSelected({ rowId, instanceId });
+    const row = project.rows.find(r => r.id === rowId);
+    const inst = row && row.instances.find(i => i.id === instanceId);
+    if (inst) seekTo(inst.start);
+  }
+  function startSequentialPlay() {
+    if (clipMatches.length === 0) return;
+    setSeqIndex(0);
+    setSeqActive(true);
+    jumpToClip(clipMatches[0].rowId, clipMatches[0].instance.id);
+    ensurePlaying();
+  }
+  function stopSequentialPlay() { setSeqActive(false); }
+  // Avance automatiquement au clip suivant du filtre dès que la lecture dépasse la fin du clip
+  // courant — volontairement recréé à chaque rendu (même choix que les raccourcis clavier
+  // ci-dessus), pour toujours lire l'index/la liste de clips à jour.
+  useEffect(() => {
+    if (!seqActive) return;
+    const m = clipMatches[seqIndex];
+    if (!m) { setSeqActive(false); return; }
+    if (currentTime >= m.instance.end - 0.05) {
+      const next = seqIndex + 1;
+      if (next >= clipMatches.length) { setSeqActive(false); return; }
+      setSeqIndex(next);
+      jumpToClip(clipMatches[next].rowId, clipMatches[next].instance.id);
+      ensurePlaying();
+    }
+  });
+
+  async function exportBatchClips(list) {
+    if (source !== "file" || !videoFile) {
+      setBatchExportError("Batch export only works with a local video file for now — not with a YouTube link or a stream URL.");
+      return;
+    }
+    setBatchExportBusy(true); setBatchExportError(""); setBatchExportProgress("");
+    try {
+      const JSZip = await loadJSZipLib();
+      const zip = new JSZip();
+      for (let i = 0; i < list.length; i++) {
+        setBatchExportProgress(`Cutting clip ${i + 1}/${list.length}…`);
+        const m = list[i];
+        const blob = await cutSingleClipBlob(videoFile, m.instance.start, m.instance.end);
+        const safeName = String(m.rowName).replace(/[\\/:*?"<>|]/g, "_");
+        zip.file(`${String(i + 1).padStart(2, "0")}_${safeName}_${fmtClock(m.instance.start).replace(/[:.]/g, "-")}.mp4`, blob);
+      }
+      setBatchExportProgress("Packing .zip…");
+      const zipBlob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement("a"); a.href = url; a.download = `${(project.name || "clips").replace(/[\\/:*?"<>|]/g, "_")}_clips.zip`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch (err) {
+      setBatchExportError(err.message || "Unable to export these clips.");
+    }
+    setBatchExportProgress(""); setBatchExportBusy(false);
+  }
+
   async function exportSCTimelineFile() {
     const blob = new Blob([JSON.stringify(buildSCTimelineJsonObject(project))], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -9984,13 +10599,18 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
           <h2 style={{ margin: 0, fontSize: 18, color: PAPER }}>{project.name}</h2>
           <span style={{ fontSize: 11, color: "#5C6470" }}>{saveStatus === "saved" ? "Saved" : saveStatus === "saving" ? "Saving…" : "Unsaved changes…"}</span>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <button type="button" disabled={codingHistory.length === 0} onClick={undoCoding} title="Undo (Ctrl+Z)" style={{ ...btnSecondary, padding: "7px 10px", fontSize: 12, opacity: codingHistory.length === 0 ? 0.4 : 1 }}>↶ Undo</button>
+          <button type="button" disabled={codingFuture.length === 0} onClick={redoCoding} title="Redo (Ctrl+Y)" style={{ ...btnSecondary, padding: "7px 10px", fontSize: 12, opacity: codingFuture.length === 0 ? 0.4 : 1 }}>↷ Redo</button>
+          <button type="button" onClick={fixRowKinds} title="Re-detect Offense/Defense/Rebound/Screen/Terrain rows on an imported project that lost its tagging" style={{ ...btnSecondary, padding: "7px 12px", fontSize: 12 }}>Fix row types</button>
           <button type="button" onClick={exportSCTimelineFile} style={{ ...btnSecondary, padding: "7px 12px", fontSize: 12 }}>Export .SCTimeline</button>
           <button type="button" onClick={exportDnkFile} style={{ ...btnSecondary, padding: "7px 12px", fontSize: 12 }}>Export .dnk</button>
         </div>
       </div>
 
       <CodingDifferencesNote />
+      <CodingShortcutsPanel shortcuts={codingShortcuts} onSave={saveCodingShortcuts} otherRowsCount={Math.min(9, otherRows.length)} />
+      <CodingLiveStatsPanel stats={liveStats} loading={liveStatsLoading} error={liveStatsError} onRefresh={refreshLiveStats} />
 
       <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
         <div style={{ display: "flex", gap: 6, marginBottom: 10, flexWrap: "wrap" }}>
@@ -10059,11 +10679,10 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
 
       <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
         <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Rows — click (or shortcut) to start/stop an instance</div>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
-          {offenseRow && <CodingRowButton row={offenseRow} isOpen={openStarts[offenseRow.id] !== undefined} shortcut="O" onClick={() => toggleRow(offenseRow.id)} />}
-          {defenseRow && <CodingRowButton row={defenseRow} isOpen={openStarts[defenseRow.id] !== undefined} shortcut="D" onClick={() => toggleRow(defenseRow.id)} />}
-          {otherRows.map((r, i) => <CodingRowButton key={r.id} row={r} isOpen={openStarts[r.id] !== undefined} shortcut={i < 9 ? String(i + 1) : null} onClick={() => toggleRow(r.id)} />)}
-        </div>
+        <CodingButtonsBoard
+          project={project} openStarts={openStarts} onToggleRow={toggleRow} shortcuts={codingShortcuts}
+          offenseRow={offenseRow} defenseRow={defenseRow} otherRows={otherRows} updateLayout={updateLayout}
+        />
         {missingPlayers.length > 0 && (
           <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10 }}>
             <select value={addPlayerRow} onChange={e => setAddPlayerRow(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 11.5, padding: "5px 7px" }}>
@@ -10088,10 +10707,18 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
         {manualError && <div style={{ color: RED, fontSize: 11.5, marginBottom: 10 }}>{manualError}</div>}
         <div>
           {project.rows.map(r => (
-            <CodingRowTimeline key={r.id} row={r} openStart={openStarts[r.id]} currentTime={currentTime} duration={duration} selected={selected} onSelect={selectInstance} pxPerSec={pxPerSec} />
+            <CodingRowTimeline key={r.id} row={r} openStart={openStarts[r.id]} currentTime={currentTime} duration={duration} selected={selected} onSelect={selectInstance} pxPerSec={pxPerSec} onAdjustInstance={adjustInstanceAbsolute} />
           ))}
         </div>
       </div>
+
+      <CodingClipBrowser
+        rows={project.rows} filterRowId={clipFilterRowId} setFilterRowId={setClipFilterRowId}
+        filterLabel={clipFilterLabel} setFilterLabel={setClipFilterLabel} labelOptions={clipLabelOptions} matches={clipMatches}
+        onJumpTo={jumpToClip} seqActive={seqActive} onStartSequential={startSequentialPlay} onStopSequential={stopSequentialPlay}
+        canExport={source === "file" && !!videoFile} exportBusy={batchExportBusy} exportProgress={batchExportProgress} exportError={batchExportError}
+        onExportBatch={exportBatchClips}
+      />
 
       {selectedInstance && selectedRow && (
         <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
@@ -10226,9 +10853,20 @@ function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) 
       const buf = await file.arrayBuffer();
       const head = new Uint8Array(buf, 0, Math.min(15, buf.byteLength));
       const isSqlite = String.fromCharCode(...head) === "SQLite format 3";
+      // Demandé par l'utilisateur : un projet importé doit retrouver le vrai "kind" de chaque
+      // ligne (Offense/Defense/Rebound/Screen/Terrain) pour pouvoir le retaguer — mêmes
+      // catégories/préfixes que ceux déjà utilisés par l'extraction de stats existante.
+      const [reboundCatsImp, screenCatsImp, onCourtPrefixesImp] = await Promise.all([
+        loadReboundContestCategoriesForImport(), loadScreenContestCategoriesForImport(), loadOnCourtPrefixes(),
+      ]);
+      const importCtx = {
+        onCourtPrefixes: onCourtPrefixesImp,
+        reboundMatchSet: new Set(reboundCatsImp.flatMap(c => c.matchValues.map(v => String(v).trim().toUpperCase()))),
+        screenMatchSet: new Set(screenCatsImp.flatMap(c => c.matchValues.map(v => String(v).trim().toUpperCase()))),
+      };
       const loaded = isSqlite
-        ? await loadFullDnkProject(buf, file.name)
-        : loadFullSCTimelineProject(JSON.parse(new TextDecoder("utf-8").decode(buf).replace(/^\uFEFF/, "")), file.name);
+        ? await loadFullDnkProject(buf, file.name, importCtx)
+        : loadFullSCTimelineProject(JSON.parse(new TextDecoder("utf-8").decode(buf).replace(/^\uFEFF/, "")), file.name, importCtx);
       const p = { id: uid(), name: loaded.name, date: "", opponent: "", linkedMatchId: null, rows: loaded.rows };
       await saveCodingProject(p);
       await refreshIndex();
