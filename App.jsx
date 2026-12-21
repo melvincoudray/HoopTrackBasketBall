@@ -735,6 +735,55 @@ async function deleteOneObservedTeam(name) {
   const names = await loadObservedIndex();
   if (names.includes(name)) await storeSet("scouting_observations_index", names.filter(n => n !== name));
 }
+// Demandé par l'utilisateur ("je sélectionne d'abord l'équipe, et le site me donne les joueurs
+// qu'il récupère en mettant à jour Scouting Individual") : pour un projet de codage "Scouting",
+// le roster utilisé pour les boutons joueur (CodingPossessionLabelPanel) vient directement de
+// Scouting Individual (scouting_players:<équipe> / scouting_player:<équipe>:<id>) — jamais une
+// liste saisie à part pour l'occasion. Un joueur sans prénom/nom distincts affiche simplement
+// l'un des deux (voir le même motif que partout ailleurs dans Scouting Individual).
+async function loadScoutingTeamRoster(teamName) {
+  if (!teamName) return [];
+  const ids = (await storeGet("scouting_players:" + teamName)) || [];
+  const out = [];
+  for (const id of ids) {
+    const p = await storeGet("scouting_player:" + teamName + ":" + id);
+    if (!p) continue;
+    const name = [p.firstName, p.lastName].filter(Boolean).join(" ").trim();
+    if (name) out.push({ id, name });
+  }
+  return out;
+}
+// Deux sens de synchronisation avec Scouting Individual : un joueur découvert pendant le codage
+// (détecté par parseCodingFile, donc déjà tagué) qui n'existe pas encore là-bas y est créé — avec
+// juste un nom, aucune note/évaluation inventée — pour que sa fiche existe et puisse être
+// complétée plus tard, exactement comme les nouveaux joueurs détectés sont déjà ajoutés au roster
+// de l'équipe lors d'un import normal dans Import Match.
+async function syncDetectedPlayersToScoutingTeam(teamName, detectedNames) {
+  if (!teamName || !detectedNames || !detectedNames.length) return 0;
+  const ids = (await storeGet("scouting_players:" + teamName)) || [];
+  const existingKeys = new Set();
+  for (const id of ids) {
+    const p = await storeGet("scouting_player:" + teamName + ":" + id);
+    if (p) existingKeys.add(normTag([p.firstName, p.lastName].filter(Boolean).join(" ")));
+  }
+  let nextIds = ids, added = 0;
+  for (const raw of detectedNames) {
+    const name = String(raw).trim();
+    if (!name || existingKeys.has(normTag(name))) continue;
+    const parts = name.split(/\s+/);
+    const record = { id: uid(), firstName: parts[0] || "", lastName: parts.slice(1).join(" "), position: "", ratings: {} };
+    await storeSet("scouting_player:" + teamName + ":" + record.id, record);
+    nextIds = [...nextIds, record.id];
+    existingKeys.add(normTag(name));
+    added++;
+  }
+  if (added) await storeSet("scouting_players:" + teamName, nextIds);
+  return added;
+}
+async function loadOneObservedTeam(name) {
+  await migrateScoutingObservationsIfNeeded();
+  return (await storeGet("scouting_observations:" + name)) || null;
+}
 
 async function storeList(prefix) {
   await supabaseInit;
@@ -9172,7 +9221,7 @@ async function saveCodingProject(project) {
   const next = { ...project, updatedAt: Date.now() };
   await storeSet("coding_project:" + project.id, next);
   const idx = await loadCodingProjectsIndex();
-  const entry = { id: project.id, name: project.name, date: project.date || "", opponent: project.opponent || "", linkedMatchId: project.linkedMatchId || null, updatedAt: next.updatedAt, rowsCount: next.rows.length, instancesCount: next.rows.reduce((s, r) => s + r.instances.length, 0) };
+  const entry = { id: project.id, name: project.name, date: project.date || "", opponent: project.opponent || "", mode: project.mode || "match", linkedMatchId: project.linkedMatchId || null, updatedAt: next.updatedAt, rowsCount: next.rows.length, instancesCount: next.rows.reduce((s, r) => s + r.instances.length, 0) };
   const withoutThis = idx.filter(e => e.id !== project.id);
   await storeSet(CODING_PROJECTS_INDEX_KEY, [...withoutThis, entry].sort((a, b) => b.updatedAt - a.updatedAt));
   return next;
@@ -9198,6 +9247,17 @@ function newCodingRows(roster, reboundCats, screenCats) {
   for (const cat of (screenCats || [])) rows.push({ id: uid(), name: (cat.matchValues && cat.matchValues[0]) || cat.label, kind: "screen", categoryLabel: cat.label, instances: [] });
   for (const p of (roster || [])) rows.push({ id: uid(), name: "Terrain " + p.name, kind: "oncourt", playerName: p.name, instances: [] });
   return rows;
+}
+// Projet de codage "Scouting" (équipe adverse observée) : juste Offense/Defense — pas de Rebound/
+// Screen Contest (ça ne compte que les contacts de TES joueurs) ni de lignes "Terrain <Joueur>"
+// par roster (le suivi du temps de jeu adverse n'est pas ce qui est demandé ici) ; l'attribution
+// par joueur se fait directement via les boutons "Players" du panneau de tags, alimentés par le
+// roster de l'équipe observée (voir loadScoutingTeamRoster), pas par ces lignes.
+function newScoutingCodingRows() {
+  return [
+    { id: uid(), name: "Offense", kind: "offense", instances: [] },
+    { id: uid(), name: "Defense", kind: "defense", instances: [] },
+  ];
 }
 
 // --- Lecture complète (round-trip) d'un .SCTimeline existant — toutes les lignes/instances/labels
@@ -9762,14 +9822,14 @@ function CodingDifferencesNote() {
       </button>
       {open && (
         <ul style={{ margin: "10px 0 0", paddingLeft: 18, fontSize: 11.5, color: "#8B93A1", lineHeight: 1.7 }}>
-          <li>No visual drag-and-drop button/panel designer — rows are generated from your existing Settings categories.</li>
-          <li>No mouse drag-to-resize on the timeline — only ±0.5s buttons and "set = now" snapping.</li>
-          <li>No undo/redo history — a mistake is corrected by editing/deleting the instance by hand.</li>
-          <li>Timing precision follows the browser's video playback clock (a fraction of a second), not an exact frame number.</li>
-          <li>Keyboard shortcuts are fixed (O / D / 1-9), not customizable per button.</li>
-          <li>No multi-camera angles, no support for external jog/shuttle wheels or programmable keypads.</li>
-          <li>No true "deferred live" capture buffer like a professional capture system — a live YouTube/HLS source only lets you rewind as far as that source's own buffer allows.</li>
+          <li>Creating a brand-new tag category still happens in Settings — the Code Window reproduces your existing Sportscode layout/hotkeys, it doesn't let you design new categories from scratch.</li>
+          <li>Timing precision follows the browser's video playback clock (a fraction of a second), not an exact frame number like a professional capture system.</li>
+          <li>No true "deferred live" capture buffer — a live YouTube/HLS source only lets you rewind as far as that source's own buffer allows.</li>
           <li>One shot per instance — a multi-shot sequence (offensive rebound → putback) is coded as two separate instances rather than split automatically.</li>
+          <li>No multi-camera angles, no external jog/shuttle wheel or programmable keypad hardware — keyboard shortcuts only.</li>
+          <li>Rebound/Screen Contest per-player scoring (0/1/2) only works on an already-closed, selected instance — not live while the row is still recording (unlike tags, which do attach live).</li>
+          <li>The detached Code Window is a second browser window on the same computer (via BroadcastChannel) — not a second physical device over the network.</li>
+          <li>No AI auto-tagging assistant.</li>
         </ul>
       )}
     </div>
@@ -10051,6 +10111,147 @@ function CodingClipBrowser({
   );
 }
 
+// Demandé par l'utilisateur : "une fenêtre de code en ayant exactement la même que celle là" —
+// données extraites DIRECTEMENT de son fichier Sportscode réel ("Fenêtre_Club_2026-2027_v2.
+// CWcode2SC", un NSKeyedArchiver/bplist Apple) : chaque bouton réel (nom, catégorie, position,
+// taille) de sa fenêtre de code club, pour reproduire l'agencement exact plutôt qu'en inventer un.
+// Boutons exclus volontairement : "Fond" (fond décoratif), "Terrain <Nom>" (déjà géré comme ligne
+// de présence sur le terrain), "<Joueur> Clip" (raccourci de navigation vers les clips de ce
+// joueur, pas un tag). kind: "r"=ligne (Offense/Defense/Rebound/Screen Contest — démarre/arrête un
+// chrono), "t"=tag normal, "s"=score joueur (Rebound/Screen Contest, "<Joueur> 0/1/2").
+// Origine Y réelle de Sportscode (bas de l'écran) retournée en haut-vers-le-bas (CSS) via
+// top = hauteur_canvas - y - hauteur_bouton, effectué une fois ici.
+const SPORTSCODE_PANEL_RAW = [["Defense","","r",138.0,578.0,116.0,74.0,"z"],["Offense","","r",16.0,578.0,116.0,74.0,"a"],["TAG","","r",1302.0,452.0,53.0,30.0,"1"],["BOX","","r",1359.0,452.0,53.0,30.0,"2"],["Screen Set","","r",1302.0,407.0,53.0,26.0,"3"],["Screen Taken","","r",1359.0,407.0,53.0,26.0,"4"],["Navigation","","r",1359.0,362.0,53.0,26.0,"6"],["Triangle","","r",1302.0,332.0,53.0,26.0,"7"],["Safety","","r",1359.0,332.0,53.0,26.0,"8"],["Coverage","","r",1302.0,362.0,53.0,26.0,"5"],["Reject","OnBall Screen Defense","t",962.0,254.0,71.0,31.0,"e"],["OBS","Erreurs défensives","t",1042.0,68.0,52.0,25.0,null],["Screener","Erreurs défensives","t",962.0,68.0,75.0,25.0,null],["Safety","Erreurs défensives","t",1330.0,98.0,76.0,25.0,null],["Goalkeeper","Erreurs défensives","t",1227.0,98.0,98.0,25.0,null],["First Pass","Erreurs défensives","t",1130.0,98.0,92.0,25.0,null],["Ball","Erreurs défensives","t",1062.0,98.0,63.0,25.0,null],["ComeBack","Erreurs défensives","t",962.0,98.0,95.0,25.0,null],["0","Plays","t",428.0,23.0,42.0,25.0,null],["Zip","Plays","t",382.0,23.0,42.0,25.0,null],["Head 5 Up","Plays","t",306.0,23.0,71.0,25.0,null],["Head 5 Down","Plays","t",217.0,23.0,84.0,25.0,null],["Fist 4","Plays","t",160.0,23.0,52.0,25.0,null],["Fist 5","Plays","t",104.0,23.0,52.0,25.0,null],["Chest Flash","Plays","t",20.0,23.0,78.0,25.0,null],["Chest Turn","Plays","t",391.0,53.0,79.0,25.0,null],["Chest","Plays","t",331.0,53.0,55.0,25.0,null],["Horn","Plays","t",276.0,53.0,51.0,25.0,null],["Double Stagger Post","Plays","t",150.0,53.0,120.0,25.0,null],["2 Turn","Plays","t",87.0,53.0,59.0,25.0,null],["3 down","Plays","t",20.0,53.0,62.0,25.0,null],["3 up","Plays","t",423.0,83.0,47.0,25.0,null],["2 Flash","Plays","t",358.0,83.0,60.0,25.0,null],["2 side","Plays","t",298.0,83.0,55.0,25.0,null],["2 Down","Plays","t",233.0,83.0,60.0,25.0,null],["2 up","Plays","t",181.0,83.0,47.0,25.0,null],["1 down","Plays","t",118.0,83.0,58.0,25.0,null],["1 up","Plays","t",68.0,83.0,45.0,25.0,null],["5","Plays","t",20.0,83.0,43.0,25.0,null],["Fist Side","Plays","t",396.0,113.0,74.0,25.0,null],["Fist down","Plays","t",312.0,113.0,78.0,25.0,null],["Fist Up","Plays","t",242.0,113.0,66.0,25.0,null],["Horn 4","Plays","t",172.0,113.0,64.0,25.0,null],["Horn 2","Plays","t",103.0,113.0,64.0,25.0,null],["Horn Side","Plays","t",20.0,113.0,78.0,25.0,null],["BOB","Plays","t",424.0,143.0,46.0,25.0,null],["SOB","Plays","t",373.0,143.0,46.0,25.0,null],["Thumb Down","Plays","t",282.0,143.0,86.0,25.0,null],["Thumb Up","Plays","t",209.0,143.0,68.0,25.0,null],["Thumb 5","Plays","t",137.0,143.0,67.0,25.0,null],["Turn 4","Plays","t",74.0,143.0,58.0,25.0,null],["Turn","Plays","t",20.0,143.0,49.0,25.0,null],["Dorian Okemba","Players","t",1169.0,354.0,122.0,135.0,"ù"],["Alexander Sobel","Players","t",1041.0,354.0,122.0,135.0,"m"],["Sylvere Mambangui","Players","t",913.0,354.0,122.0,135.0,"l"],["Sya Plaucoste","Players","t",1041.0,525.0,122.0,135.0,"f"],["Nikolas Farkas","Players","t",786.0,354.0,122.0,135.0,"k"],["Baptiste Oger","Players","t",658.0,354.0,122.0,135.0,"j"],["Kevin Comblon","Players","t",1296.0,525.0,122.0,135.0,"h"],["Togguy Alves","Players","t",1169.0,525.0,122.0,135.0,"g"],["Willan Hairabetian","Players","t",913.0,525.0,122.0,135.0,"d"],["Deshaun Wade","Players","t",786.0,525.0,122.0,135.0,"s"],["Alexandre Fanchini","Players","t",658.0,525.0,122.0,135.0,"q"],["BackDoor","Turn Situations","t",861.0,47.0,69.0,31.0,null],["Turn 3","Turn Situations","t",801.0,47.0,55.0,31.0,null],["Fake Hand-Off","Turn Situations","t",705.0,47.0,91.0,31.0,null],["Top Pick","Turn Situations","t",635.0,47.0,65.0,31.0,null],["Turn Down","Turn Situations","t",556.0,47.0,74.0,31.0,null],["Turn Side","Turn Situations","t",482.0,47.0,69.0,31.0,null],["Turn 2","Turn Situations","t",883.0,83.0,47.0,31.0,null],["Turn 4.","Turn Situations","t",828.0,83.0,50.0,31.0,null],["Next Down","Turn Situations","t",757.0,83.0,66.0,31.0,null],["Next Up","Turn Situations","t",699.0,83.0,53.0,31.0,null],["Give and Go","Turn Situations","t",623.0,83.0,71.0,31.0,null],["Double Swing Close Out 45","Turn Situations","t",482.0,83.0,136.0,31.0,null],["Double Swing Close Out Baseline","Turn Situations","t",735.0,119.0,195.0,31.0,null],["Single Swing Close Out","Turn Situations","t",579.0,119.0,151.0,31.0,null],["Early PnR","Turn Situations","t",482.0,119.0,92.0,31.0,null],["red","OnBall Screen Defense","t",1353.0,218.0,53.0,31.0,null],["Flat","OnBall Screen Defense","t",1294.0,218.0,55.0,31.0,null],["Step","OnBall Screen Defense","t",1231.0,218.0,58.0,31.0,null],["Show","OnBall Screen Defense","t",1164.0,218.0,62.0,31.0,null],["Next","OnBall Screen Defense","t",1100.0,218.0,59.0,31.0,"$"],["Green","OnBall Screen Defense","t",1031.0,218.0,64.0,31.0,"p"],["Under","OnBall Screen Defense","t",962.0,218.0,64.0,31.0,"o"],["Weak","OnBall Screen Defense","t",1338.0,254.0,68.0,31.0,"i"],["Ice","OnBall Screen Defense","t",1275.0,254.0,58.0,31.0,"u"],["Switch","OnBall Screen Defense","t",1197.0,254.0,73.0,31.0,"y"],["Protect","OnBall Screen Defense","t",1116.0,254.0,76.0,31.0,"t"],["Yellow","OnBall Screen Defense","t",1038.0,254.0,72.0,31.0,"r"],["Open","Defense Shot","t",1356.0,155.0,50.0,31.0,"x"],["Contested","Defense Shot","t",1278.0,155.0,73.0,31.0,"w"],["Corner 3","Shotmap","t",273.0,578.0,72.0,74.0,"-"],["Front 3","Shotmap","t",300.0,356.0,319.0,84.0,")"],["Midrange","Shotmap","t",346.0,453.0,228.0,54.0,"à"],["Paint","Shotmap","t",398.0,521.0,124.0,93.0,"ç"],["Close Out","Playtypes","t",395.0,200.0,75.0,25.0,null],["Spanish","Playtypes","t",322.0,200.0,68.0,25.0,null],["Cut","Playtypes","t",270.0,200.0,48.0,25.0,null],["Fastbreak","Playtypes","t",187.0,200.0,78.0,25.0,null],["Transition","Playtypes","t",103.0,200.0,79.0,25.0,null],["Offscreen","Playtypes","t",20.0,200.0,78.0,25.0,null],["Backpick","Playtypes","t",392.0,230.0,78.0,25.0,null],["Flarescreen","Playtypes","t",296.0,230.0,90.0,25.0,null],["Hand Off","Playtypes","t",216.0,230.0,75.0,25.0,null],["PNR","Playtypes","t",156.0,230.0,55.0,25.0,null],["StepUp","Playtypes","t",84.0,230.0,68.0,25.0,null],["P n P","Playtypes","t",20.0,230.0,59.0,25.0,null],["StepUp PNP","Playtypes","t",380.0,260.0,90.0,25.0,null],["Postup","Playtypes","t",307.0,260.0,68.0,25.0,null],["1v1","Playtypes","t",250.0,260.0,52.0,25.0,null],["Backdoor","Playtypes","t",165.0,260.0,80.0,25.0,null],["Rebound","Playtypes","t",84.0,260.0,76.0,25.0,null],["Zone","Playtypes","t",20.0,260.0,59.0,25.0,null],["Post Trap","Post Defense","t",1203.0,155.0,63.0,31.0,null],["Post 1v1","Post Defense","t",1144.0,155.0,54.0,31.0,null],["Ghost","OnBall Screen Spacing","t",866.0,182.0,64.0,31.0,"="],["Top 3 Baseline","OnBall Screen Spacing","t",757.0,182.0,104.0,31.0,";"],["Pick Repick","OnBall Screen Spacing","t",660.0,182.0,92.0,31.0,null],["PnP","OnBall Screen Spacing","t",599.0,182.0,56.0,31.0,"n"],["Safety Inversion","OnBall Screen Spacing","t",482.0,182.0,112.0,31.0,"b"],["Flip Screen","OnBall Screen Spacing","t",826.0,218.0,104.0,31.0,"v"],["Spain","OnBall Screen Spacing","t",743.0,218.0,78.0,31.0,"c"],["Step Up Screens","OnBall Screen Spacing","t",612.0,218.0,126.0,31.0,":"],["Top 3 men Back","OnBall Screen Spacing","t",482.0,218.0,125.0,31.0,null],["Top 2 men Back","OnBall Screen Spacing","t",824.0,254.0,106.0,31.0,"#"],["Top 1 man Back","OnBall Screen Spacing","t",714.0,254.0,104.0,31.0,"@"],["Side Full Corner","OnBall Screen Spacing","t",604.0,254.0,105.0,31.0,">"],["Side Empty Corner","OnBall Screen Spacing","t",482.0,254.0,117.0,31.0,"<"],["FC 1-2-1-1","Defense Type","t",1062.0,155.0,70.0,31.0,null],["2-3","Defense Type","t",1015.0,155.0,42.0,31.0,null],["1-3-1","Defense Type","t",962.0,155.0,48.0,31.0,null],["3FTA","Possession","t",137.0,430.0,56.0,42.0,null],["2FTA","Possession","t",76.0,430.0,56.0,42.0,null],["1FTA","Possession","t",16.0,430.0,56.0,42.0,null],["3FT+","Possession","t",198.0,478.0,56.0,42.0,null],["2FT+","Possession","t",137.0,478.0,56.0,42.0,null],["1FT+","Possession","t",76.0,478.0,56.0,42.0,"è"],["0FT+","Possession","t",16.0,478.0,56.0,42.0,null],["AND 1","Possession","t",198.0,430.0,56.0,42.0,null],["FT FOUL","Possession","t",95.0,382.0,80.0,42.0,"!"],["FOUL","Possession","t",16.0,382.0,73.0,42.0,null],["OUT OF BOUNDS","Possession","t",95.0,334.0,159.0,42.0,"§"],["TOV","Possession","t",16.0,334.0,73.0,42.0,"("],["OREB","Possession","t",181.0,382.0,73.0,42.0,null],["3PT-","Possession","t",198.0,526.0,56.0,42.0,"'"],["3PT+","Possession","t",137.0,526.0,56.0,42.0,"\""],["2PT-","Possession","t",76.0,526.0,56.0,42.0,"é"],["2PT+","Possession","t",16.0,526.0,56.0,42.0,"&"],["PlayBook","Erreurs défensives","t",1326.0,38.0,80.0,25.0,null],["TAGG","Erreurs défensives","t",1260.0,38.0,62.0,25.0,null],["X Out","Erreurs défensives","t",1193.0,38.0,62.0,25.0,null],["HO","Erreurs défensives","t",1135.0,38.0,53.0,25.0,null],["Pick Pop","Erreurs défensives","t",1052.0,38.0,78.0,25.0,null],["Spain Pick","Erreurs défensives","t",962.0,38.0,86.0,25.0,null],["Post","Erreurs défensives","t",1352.0,68.0,54.0,25.0,null],["Triangle","Erreurs défensives","t",1275.0,68.0,72.0,25.0,null],["Zone","Erreurs défensives","t",1214.0,68.0,56.0,25.0,null],["RBD","Erreurs défensives","t",1157.0,68.0,52.0,25.0,null],["RNJ","Erreurs défensives","t",1099.0,68.0,53.0,25.0,null],["Corner 3","Shotmap","t",575.0,578.0,72.0,74.0,"-"],["Alexandre Fanchini 0","Alexandre Fanchini","s",664.0,628.0,25.0,25.0,"A"],["Alexandre Fanchini 1","Alexandre Fanchini","s",664.0,600.0,25.0,25.0,"Q"],["Alexandre Fanchini 2","Alexandre Fanchini","s",664.0,572.0,25.0,25.0,"W"],["Deshaun Wade 0","Deshaun Wade","s",792.0,628.0,25.0,25.0,"Z"],["Deshaun Wade 1","Deshaun Wade","s",792.0,600.0,25.0,25.0,"S"],["Deshaun Wade 2","Deshaun Wade","s",792.0,572.0,25.0,25.0,"X"],["Willan Hairabetian 0","Willan Hairabetian","s",919.0,628.0,25.0,25.0,"E"],["Willan Hairabetian 1","Willan Hairabetian","s",919.0,600.0,25.0,25.0,"D"],["Willan Hairabetian 2","Willan Hairabetian","s",919.0,572.0,25.0,25.0,"C"],["Sya Plaucoste 0","Sya Plaucoste","s",1047.0,628.0,25.0,25.0,"R"],["Sya Plaucoste 1","Sya Plaucoste","s",1047.0,600.0,25.0,25.0,"F"],["Sya Plaucoste 2","Sya Plaucoste","s",1047.0,572.0,25.0,25.0,"V"],["Togguy Alves 0","Togguy Alves","s",1175.0,628.0,25.0,25.0,"T"],["Togguy Alves 1","Togguy Alves","s",1175.0,600.0,25.0,25.0,"G"],["Togguy Alves 2","Togguy Alves","s",1175.0,572.0,25.0,25.0,"B"],["Kevin Comblon 0","Kevin Comblon","s",1302.0,628.0,25.0,25.0,"Y"],["Kevin Comblon 1","Kevin Comblon","s",1302.0,600.0,25.0,25.0,"H"],["Kevin Comblon 2","Kevin Comblon","s",1302.0,572.0,25.0,25.0,"N"],["Baptiste Oger 0","Baptiste Oger","s",664.0,457.0,25.0,25.0,"U"],["Baptiste Oger 1","Baptiste Oger","s",664.0,429.0,25.0,25.0,"J"],["Baptiste Oger 2","Baptiste Oger","s",664.0,401.0,25.0,25.0,"?"],["Nikolas Farkas 0","Nikolas Farkas","s",792.0,457.0,25.0,25.0,"I"],["Nikolas Farkas 1","Nikolas Farkas","s",792.0,429.0,25.0,25.0,"K"],["Nikolas Farkas 2","Nikolas Farkas","s",792.0,401.0,25.0,25.0,"."],["Sylvere Mambangui 0","Sylvere Mambangui","s",919.0,457.0,25.0,25.0,"O"],["Sylvere Mambangui 1","Sylvere Mambangui","s",919.0,429.0,25.0,25.0,"L"],["Sylvere Mambangui 2","Sylvere Mambangui","s",919.0,401.0,25.0,25.0,"/"],["Alexander Sobel 0","Alexander Sobel","s",1047.0,457.0,25.0,25.0,"P"],["Alexander Sobel 1","Alexander Sobel","s",1047.0,429.0,25.0,25.0,"M"],["Alexander Sobel 2","Alexander Sobel","s",1047.0,401.0,25.0,25.0,"+"],["Dorian Okemba 0","Dorian Okemba","s",1175.0,457.0,25.0,25.0,"*"],["Dorian Okemba 1","Dorian Okemba","s",1175.0,429.0,25.0,25.0,"%"],["Dorian Okemba 2","Dorian Okemba","s",1175.0,401.0,25.0,25.0,"£"]];
+const SPORTSCODE_PANEL_CANVAS = { w: 1426, h: 668 };
+// Bordure réelle extraite de son fichier Sportscode (m_borderCGColor, strictement identique sur
+// les 217 boutons extraits — un accent de thème partagé par toute la fenêtre, pas une couleur par
+// catégorie : son fichier ne stocke PAS de couleur de fond propre à chaque catégorie, les fonds
+// enregistrés sont quasiment tous noir/transparent). On reprend cette teinte-là comme bordure par
+// défaut (fidèle à son fichier), et on garde en plus une couleur de remplissage par catégorie
+// (choisie ici, pas extraite — rien d'équivalent n'existe dans son fichier) pour s'y retrouver.
+const SPORTSCODE_REAL_BORDER = "#99914D";
+const SPORTSCODE_PANEL = SPORTSCODE_PANEL_RAW.map(([name, group, kind, x, y, w, h, key]) => ({
+  name, group, kind: kind === "r" ? "row" : kind === "s" ? "score" : "tag",
+  left: x, top: SPORTSCODE_PANEL_CANVAS.h - y - h, width: w, height: h, key: key || null,
+}));
+function sportscodeGroupColor(group) {
+  if (!group) return PANEL2;
+  let h = 0; for (let i = 0; i < group.length; i++) h = (h * 31 + group.charCodeAt(i)) >>> 0;
+  return CODING_LAYOUT_COLORS[h % CODING_LAYOUT_COLORS.length];
+}
+// Canal de communication pour la fenêtre de code "à part" (demandé explicitement : "la fenêtre de
+// code à part") — une vraie fenêtre de navigateur détachée (window.open), pas juste un panneau
+// dans la même page. Toute la logique (quelle ligne est en cours, quels tags sont actifs, etc.)
+// reste dans CodingEditor ; la fenêtre détachée n'est qu'un afficheur + télécommande qui envoie
+// les clics (et les appuis clavier) par BroadcastChannel et reçoit en retour l'état à afficher.
+function codingPanelChannelName(projectId) { return "hooptrack_coding_panel_" + projectId; }
+function sportscodeKeyMatches(panelKey, domEventKey) {
+  return panelKey != null && domEventKey === panelKey;
+}
+// La grille elle-même : un canevas à l'échelle (zoom réglable), chaque bouton positionné en
+// absolu à l'EXACTE position/taille extraite du fichier réel. isActive/activeScores viennent de
+// CodingEditor (ou de CodingPopoutWindow), qui sait déjà quelle est la "cible" courante (ligne en
+// cours d'enregistrement, ou instance sélectionnée fermée).
+function CodingWindowGrid({ isActiveLabel, activeScoreFor, onRowClick, onTagClick, onScoreClick, liveRowName, onPopout, isPopout }) {
+  const [zoom, setZoom] = useState(0.6);
+  return (
+    <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL }}>Code Window (your Sportscode panel)</div>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          {liveRowName && <span style={{ fontSize: 11, color: RED }}>● tagging: {liveRowName}</span>}
+          <button type="button" onClick={() => setZoom(z => Math.max(0.3, z - 0.1))} style={{ ...btnSecondary, padding: "3px 8px", fontSize: 11 }}>−</button>
+          <span style={{ fontSize: 11, color: "#8B93A1" }}>{Math.round(zoom * 100)}%</span>
+          <button type="button" onClick={() => setZoom(z => Math.min(1.2, z + 0.1))} style={{ ...btnSecondary, padding: "3px 8px", fontSize: 11 }}>+</button>
+          {onPopout && !isPopout && <button type="button" onClick={onPopout} style={{ ...btnSecondary, padding: "3px 8px", fontSize: 11 }}>↗ Pop out</button>}
+        </div>
+      </div>
+      <div style={{ fontSize: 11, color: "#5C6470", marginBottom: 10 }}>
+        Click a row button (Offense/Defense/…) to start/stop recording — while it's recording, click tag buttons to attach them live, exactly like Sportscode. Positions come straight from your real Sportscode file. Buttons that had a keyboard shortcut there react to that same key press here too, no click needed.
+      </div>
+      <div style={{ overflow: "auto", maxHeight: 520, border: `1px solid ${LINE}`, borderRadius: 8 }}>
+        <div style={{ position: "relative", width: SPORTSCODE_PANEL_CANVAS.w * zoom, height: SPORTSCODE_PANEL_CANVAS.h * zoom, background: PANEL2 }}>
+          {SPORTSCODE_PANEL.map((b, i) => {
+            const active = b.kind === "tag" ? isActiveLabel(b.group, b.name) : b.kind === "score" ? activeScoreFor(b.group) === Number(b.name.slice(b.name.lastIndexOf(" ") + 1)) : (b.kind === "row" && liveRowName === b.name);
+            const fill = b.kind === "row" ? (active ? RED : AMBER_DIM) : sportscodeGroupColor(b.group);
+            return (
+              <button key={i} type="button"
+                onClick={() => b.kind === "row" ? onRowClick(b.name) : b.kind === "score" ? onScoreClick(b.group, Number(b.name.slice(b.name.lastIndexOf(" ") + 1))) : onTagClick(b.group, b.name)}
+                title={(b.group ? `${b.group}: ${b.name}` : b.name) + (b.key ? ` [${b.key}]` : "")}
+                style={{
+                  position: "absolute", left: b.left * zoom, top: b.top * zoom, width: b.width * zoom, height: b.height * zoom,
+                  background: active ? fill : PANEL, color: active ? "#0B0F14" : PAPER, border: `1px solid ${active ? fill : SPORTSCODE_REAL_BORDER}`,
+                  borderRadius: 4, fontSize: Math.max(8, 10 * zoom + 4), padding: 2, overflow: "hidden", cursor: "pointer",
+                  display: "flex", alignItems: "center", justifyContent: "center", textAlign: "center", lineHeight: 1.1,
+                }}>
+                {b.kind === "score" ? b.name.slice(b.name.lastIndexOf(" ") + 1) : b.name}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+// Fenêtre de code détachée (demandé explicitement : "il me faut... une fenêtre de code à part") —
+// une VRAIE fenêtre de navigateur séparée (window.open), pas un panneau dans la même page : on
+// peut la mettre sur un deuxième écran pendant que la vidéo reste sur le premier, comme Movie
+// Window + Code Window sur Sportscode. Elle ne contient QUE la grille ; elle envoie les clics et
+// les appuis clavier à la fenêtre principale par BroadcastChannel, et affiche en retour l'état que
+// la fenêtre principale lui renvoie. Toute la vraie logique de codage reste dans CodingEditor.
+function CodingPopoutWindow() {
+  const projectId = decodeURIComponent(window.location.hash.split("=")[1] || "");
+  const [liveRowName, setLiveRowName] = useState(null);
+  const [activeTagSet, setActiveTagSet] = useState(() => new Set());
+  const [scores, setScores] = useState({});
+  useEffect(() => {
+    document.title = "HoopTrack — Code Window";
+    if (!projectId || typeof BroadcastChannel === "undefined") return;
+    const ch = new BroadcastChannel(codingPanelChannelName(projectId));
+    ch.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || msg.type !== "state") return;
+      setLiveRowName(msg.liveRowName || null);
+      setActiveTagSet(new Set(msg.activeTags || []));
+      setScores(msg.scores || {});
+    };
+    return () => ch.close();
+  }, [projectId]);
+  function sendClick(kind, group, name, score) {
+    if (!projectId || typeof BroadcastChannel === "undefined") return;
+    const ch = new BroadcastChannel(codingPanelChannelName(projectId));
+    ch.postMessage({ type: "click", kind, group, name, score });
+    ch.close();
+  }
+  useEffect(() => {
+    function onKeyDown(e) {
+      const tag = (e.target && e.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const b = SPORTSCODE_PANEL.find(x => sportscodeKeyMatches(x.key, e.key));
+      if (!b) return;
+      e.preventDefault();
+      if (b.kind === "row") sendClick("row", "", b.name);
+      else if (b.kind === "score") sendClick("score", b.group, "", Number(b.name.slice(b.name.lastIndexOf(" ") + 1)));
+      else sendClick("tag", b.group, b.name);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [projectId]);
+  return (
+    <div style={{ background: INK, minHeight: "100vh", padding: 16 }}>
+      {!projectId && <div style={{ color: PAPER }}>No project — open this window from the Coding tab's "↗ Pop out" button.</div>}
+      <CodingWindowGrid
+        isActiveLabel={(group, name) => activeTagSet.has(group + "|" + name)}
+        activeScoreFor={(player) => (player in scores ? scores[player] : null)}
+        onRowClick={(name) => sendClick("row", "", name)}
+        onTagClick={(group, name) => sendClick("tag", group, name)}
+        onScoreClick={(player, score) => sendClick("score", player, "", score)}
+        liveRowName={liveRowName}
+        isPopout
+      />
+    </div>
+  );
+}
 function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishNewMatch, onFinishUpdateMatch }) {
   const videoRef = useRef(null);
   const cacheKey = "coding::" + project.id;
@@ -10106,7 +10307,15 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
   const [batchExportBusy, setBatchExportBusy] = useState(false);
   const [batchExportProgress, setBatchExportProgress] = useState("");
   const [batchExportError, setBatchExportError] = useState("");
-  const cats = currentTagCategories();
+  // Demandé par l'utilisateur ("la façon d'ajouter des tags est trop galère") : poser des tags
+  // PENDANT l'enregistrement d'une instance (ligne encore ouverte), comme sur Sportscode — pas
+  // seulement après coup sur une instance déjà fermée/sélectionnée. Les labels posés pendant que
+  // la ligne est ouverte sont gardés ici, puis fusionnés dans l'instance au moment du commit
+  // (second appui — voir toggleRow).
+  const [pendingLabels, setPendingLabels] = useState({});
+  // Demandé par l'utilisateur : un projet "Scouting" (équipe adverse) utilise les catégories de
+  // Scouting Observation (Settings › Observation), pas celles de ton équipe.
+  const cats = project.mode === "scouting" ? currentObservationTagCategories() : currentTagCategories();
 
   const saveTimerRef = useRef(null);
   const firstRunRef = useRef(true);
@@ -10288,7 +10497,9 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
         const start = Math.min(prev[rowId], t), end = Math.max(prev[rowId], t);
         const instanceId = uid();
         const row = project.rows.find(r => r.id === rowId);
-        updateRows(rows => rows.map(r => r.id === rowId ? { ...r, instances: [...r.instances, { id: instanceId, start, end, labels: [] }] } : r));
+        const liveLabels = pendingLabels[rowId] || [];
+        updateRows(rows => rows.map(r => r.id === rowId ? { ...r, instances: [...r.instances, { id: instanceId, start, end, labels: liveLabels }] } : r));
+        setPendingLabels(p => { const { [rowId]: _dropL, ...restL } = p; return restL; });
         if (row && (row.kind === "offense" || row.kind === "defense" || row.kind === "rebound" || row.kind === "screen")) setSelected({ rowId, instanceId });
         const { [rowId]: _drop, ...rest } = prev;
         return rest;
@@ -10310,6 +10521,24 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
       if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(e.shiftKey ? -1 : -5); return; }
       if (e.key === "ArrowRight") { e.preventDefault(); seekBy(e.shiftKey ? 1 : 5); return; }
       if (e.key === "Escape") { setSelected(null); return; }
+      // Demandé par l'utilisateur : Tab pour passer d'une instance à une autre DE LA MÊME LIGNE
+      // que celle actuellement sélectionnée — exactement le "mode descripteur" de Sportscode (on
+      // reste sur la ligne/catégorie en cours, Tab fait défiler ses instances ; Shift+Tab en sens
+      // inverse). Ne fait rien si aucune instance n'est sélectionnée (Tab garde alors son
+      // comportement normal de navigation au clavier).
+      if (e.key === "Tab" && selected) {
+        const row = project.rows.find(r => r.id === selected.rowId);
+        if (row && row.instances.length) {
+          e.preventDefault();
+          const sorted = [...row.instances].sort((a, b) => a.start - b.start);
+          const idx = sorted.findIndex(i => i.id === selected.instanceId);
+          if (idx !== -1) {
+            const nextIdx = e.shiftKey ? (idx - 1 + sorted.length) % sorted.length : (idx + 1) % sorted.length;
+            selectInstance(row.id, sorted[nextIdx].id);
+          }
+        }
+        return;
+      }
       // Demandé par l'utilisateur : raccourcis O/D/autres lignes personnalisables (voir
       // useCodingShortcuts) au lieu des touches fixes d'avant — comparaison insensible à la casse.
       const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -10553,6 +10782,105 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
     setBatchExportProgress(""); setBatchExportBusy(false);
   }
 
+  // Demandé par l'utilisateur ("exactement la même fenêtre de code") : la grille de boutons
+  // Sportscode clique directement sur les lignes et les tags, sans passer par les panneaux de
+  // catégories classiques. "La cible courante" est la ligne en cours d'enregistrement
+  // (Offense/Defense/Rebound/Screen) s'il y en a une, sinon l'instance déjà sélectionnée/fermée —
+  // exactement le même choix que pour les raccourcis clavier existants.
+  function liveTaggableRowId() {
+    const open = project.rows.filter(r => openStarts[r.id] !== undefined && (r.kind === "offense" || r.kind === "defense" || r.kind === "rebound" || r.kind === "screen"));
+    if (open.length === 1) return open[0].id;
+    if (open.length > 1 && selected && open.some(r => r.id === selected.rowId)) return selected.rowId;
+    if (open.length > 1) return open[0].id;
+    return null;
+  }
+  function handlePanelRowClick(buttonName) {
+    const row = project.rows.find(r => normTag(r.name) === normTag(buttonName));
+    if (row) toggleRow(row.id);
+  }
+  function handlePanelTagClick(group, name) {
+    const liveId = liveTaggableRowId();
+    if (liveId) {
+      setPendingLabels(prev => {
+        const cur = prev[liveId] || [];
+        const exists = cur.some(l => l.group === group && l.name === name);
+        return { ...prev, [liveId]: exists ? cur.filter(l => !(l.group === group && l.name === name)) : [...cur, { group, name }] };
+      });
+      return;
+    }
+    if (selectedInstance && selectedRow) toggleLabel(selectedRow.id, selectedInstance.id, group, name);
+  }
+  function handlePanelScoreClick(playerName, score) {
+    // Les boutons de score ne concernent que les instances Rebound/Screen Contest déjà
+    // sélectionnées — contrairement aux tags, un simple "en cours" ne suffit pas ici (il faut
+    // savoir QUEL joueur/quelle note), donc on reste volontairement sur le mécanisme existant.
+    if (selectedInstance && selectedRow && (selectedRow.kind === "rebound" || selectedRow.kind === "screen")) {
+      setContestScore(selectedRow.id, selectedInstance.id, playerName, score);
+    }
+  }
+  function panelIsActiveLabel(group, name) {
+    const liveId = liveTaggableRowId();
+    if (liveId) return (pendingLabels[liveId] || []).some(l => l.group === group && l.name === name);
+    if (selectedInstance) return (selectedInstance.labels || []).some(l => l.group === group && l.name === name);
+    return false;
+  }
+  function panelActiveScoreFor(playerName) {
+    if (!selectedInstance) return null;
+    const m = (selectedInstance.labels || []).find(l => l.name.startsWith(playerName + " ") && /^\d$/.test(l.name.slice(playerName.length + 1)));
+    return m ? Number(m.name.slice(playerName.length + 1)) : null;
+  }
+  const panelLiveRow = project.rows.find(r => openStarts[r.id] !== undefined && SPORTSCODE_PANEL.some(b => b.kind === "row" && normTag(b.name) === normTag(r.name)));
+
+  // "Ajoute les raccourcis claviers directement aussi" : ici les touches sont celles de SON
+  // fichier Sportscode réel (SPORTSCODE_PANEL[].key, extraites du .CWcode2SC — ex. 'a' pour
+  // Offense, 'z' pour Defense, comme il le fait déjà) — pas un système à configurer soi-même
+  // (ça, c'est le rôle du panneau "Classic rows" plus bas avec useCodingShortcuts). On appuie sur
+  // la touche, exactement comme sur Sportscode.
+  useEffect(() => {
+    function onKeyDown(e) {
+      const tag = (e.target && e.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const b = SPORTSCODE_PANEL.find(x => sportscodeKeyMatches(x.key, e.key));
+      if (!b) return;
+      e.preventDefault();
+      if (b.kind === "row") handlePanelRowClick(b.name);
+      else if (b.kind === "score") handlePanelScoreClick(b.group, Number(b.name.slice(b.name.lastIndexOf(" ") + 1)));
+      else handlePanelTagClick(b.group, b.name);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
+  // Fenêtre de code "à part" (demandé explicitement, "hyper important") : une vraie fenêtre de
+  // navigateur détachée, ouverte via window.open — elle ne fait qu'afficher la grille et relayer
+  // les clics/touches par BroadcastChannel ; toute la logique de codage reste ici.
+  const panelChannelRef = useRef(null);
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const ch = new BroadcastChannel(codingPanelChannelName(project.id));
+    panelChannelRef.current = ch;
+    ch.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || msg.type !== "click") return;
+      if (msg.kind === "row") handlePanelRowClick(msg.name);
+      else if (msg.kind === "tag") handlePanelTagClick(msg.group, msg.name);
+      else if (msg.kind === "score") handlePanelScoreClick(msg.group, msg.score);
+    };
+    return () => { ch.close(); panelChannelRef.current = null; };
+  }, [project.id]);
+  useEffect(() => {
+    const ch = panelChannelRef.current;
+    if (!ch) return;
+    const activeTags = SPORTSCODE_PANEL.filter(b => b.kind === "tag" && panelIsActiveLabel(b.group, b.name)).map(b => b.group + "|" + b.name);
+    const players = [...new Set(SPORTSCODE_PANEL.filter(b => b.kind === "score").map(b => b.group))];
+    const scores = {};
+    players.forEach(p => { scores[p] = panelActiveScoreFor(p); });
+    ch.postMessage({ type: "state", liveRowName: panelLiveRow ? panelLiveRow.name : null, activeTags, scores });
+  });
+  function openCodeWindowPopout() {
+    window.open(window.location.pathname + "#codewindow=" + encodeURIComponent(project.id), "hooptrack_codewindow_" + project.id, "width=1480,height=820");
+  }
+
   async function exportSCTimelineFile() {
     const blob = new Blob([JSON.stringify(buildSCTimelineJsonObject(project))], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -10582,6 +10910,73 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
       setFinishMsg(err.message || "Unable to send this coding to Import Match.");
     }
     setFinishBusy(false);
+  }
+
+  // Demandé par l'utilisateur : même principe que finishAndImport ci-dessus, mais vers Scouting
+  // Observation (équipe adverse) au lieu d'Import Match — jamais les deux à la fois pour un même
+  // projet (project.mode décide). Réutilise exactement le même moteur (parseCodingFile en mode
+  // "tag", comme un vrai fichier .SCTimeline/.dnk importé dans l'onglet Observation), donc aucune
+  // logique de stats dupliquée. linkedObservationImportId permet de renvoyer plusieurs fois (après
+  // avoir corrigé/complété le codage) SANS dupliquer les actions à chaque envoi : l'ancien lot de
+  // ce projet est retiré avant que le nouveau ne soit ajouté, sous le même identifiant.
+  async function sendToScoutingObservation() {
+    setFinishBusy(true); setFinishMsg("");
+    try {
+      const buf = codingProjectToArrayBuffer(project);
+      const parsed = await parseCodingFile(buf, currentObservationTagCategories(), "tag", project.scoutingTeam);
+      const name = project.scoutingTeam;
+      const existing = (await loadOneObservedTeam(name)) || { plays: [], imports: [] };
+      const prevImportId = project.linkedObservationImportId;
+      const keptPlays = prevImportId ? (existing.plays || []).filter(p => p.importId !== prevImportId) : (existing.plays || []);
+      const keptImports = prevImportId ? (existing.imports || []).filter(imp => imp.id !== prevImportId) : (existing.imports || []);
+      const importId = prevImportId || uid();
+      const taggedPlays = parsed.plays.map(p => ({ ...p, importId }));
+      const nextTeam = {
+        plays: [...keptPlays, ...taggedPlays],
+        imports: [...keptImports, { id: importId, fileName: (project.name || "coding") + ".SCTimeline", importedAt: new Date().toISOString(), playsCount: taggedPlays.length }],
+        importedAt: new Date().toISOString(),
+      };
+      await saveOneObservedTeam(name, nextTeam);
+      // Les joueurs adverses découverts pendant le codage sont ajoutés à Scouting Individual
+      // (fiche minimale, juste le nom) s'ils n'y existent pas déjà — jamais de doublon.
+      const added = await syncDetectedPlayersToScoutingTeam(name, parsed.detectedPlayers);
+      if (added) {
+        const freshRoster = await loadScoutingTeamRoster(name);
+        setProject(p => ({ ...p, opponentRoster: freshRoster, linkedObservationImportId: importId }));
+      } else if (!prevImportId) {
+        setProject(p => ({ ...p, linkedObservationImportId: importId }));
+      }
+      setFinishMsg(prevImportId ? "Scouting Observation updated with the latest coding." : "Sent to Scouting Observation — find it under that team in the Scouting tab.");
+    } catch (err) {
+      setFinishMsg(err.message || "Unable to send this coding to Scouting Observation.");
+    }
+    setFinishBusy(false);
+  }
+  // Rafraîchit le roster adverse depuis Scouting Individual (si des joueurs y ont été ajoutés
+  // depuis la création de ce projet) sans perdre les instances/tags déjà posés.
+  async function refreshOpponentRoster() {
+    const fresh = await loadScoutingTeamRoster(project.scoutingTeam);
+    const next = { ...project, opponentRoster: fresh };
+    await saveCodingProject(next);
+    setProject(next);
+  }
+  const [newScoutingPlayerName, setNewScoutingPlayerName] = useState("");
+  // Demandé par l'utilisateur ("le site me donne les joueurs... en mettant à jour Scouting
+  // Individual") : ajouter un joueur adverse pas encore repéré, DIRECTEMENT pendant le codage —
+  // crée sa fiche minimale dans Scouting Individual et l'ajoute immédiatement au roster de ce
+  // projet (donc aux boutons "Players" tout de suite, sans attendre l'envoi final).
+  async function addScoutingPlayer() {
+    const name = newScoutingPlayerName.trim();
+    if (!name || !project.scoutingTeam) return;
+    const parts = name.split(/\s+/);
+    const record = { id: uid(), firstName: parts[0] || "", lastName: parts.slice(1).join(" "), position: "", ratings: {} };
+    await storeSet("scouting_player:" + project.scoutingTeam + ":" + record.id, record);
+    const ids = (await storeGet("scouting_players:" + project.scoutingTeam)) || [];
+    await storeSet("scouting_players:" + project.scoutingTeam, [...ids, record.id]);
+    const next = { ...project, opponentRoster: [...(project.opponentRoster || []), { id: record.id, name }] };
+    await saveCodingProject(next);
+    setProject(next);
+    setNewScoutingPlayerName("");
   }
 
   const selectedRow = selected && project.rows.find(r => r.id === selected.rowId);
@@ -10677,8 +11072,15 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
         )}
       </div>
 
+      <CodingWindowGrid
+        isActiveLabel={panelIsActiveLabel} activeScoreFor={panelActiveScoreFor}
+        onRowClick={handlePanelRowClick} onTagClick={handlePanelTagClick} onScoreClick={handlePanelScoreClick}
+        liveRowName={panelLiveRow ? panelLiveRow.name : null}
+        onPopout={openCodeWindowPopout}
+      />
+
       <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
-        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Rows — click (or shortcut) to start/stop an instance</div>
+        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Classic rows — click (or shortcut) to start/stop an instance</div>
         <CodingButtonsBoard
           project={project} openStarts={openStarts} onToggleRow={toggleRow} shortcuts={codingShortcuts}
           offenseRow={offenseRow} defenseRow={defenseRow} otherRows={otherRows} updateLayout={updateLayout}
@@ -10763,38 +11165,77 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
         </div>
       )}
 
-      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
-        <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Send to Import Match</div>
-        <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 10, lineHeight: 1.5 }}>
-          This never locks the project — you can keep adding, editing or correcting instances at any time, live or manually, and click the button below again whenever you want HoopTrack's stats to reflect your latest changes.
+      {project.mode === "scouting" ? (
+        <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+          <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Send to Scouting Observation — {project.scoutingTeam}</div>
+          <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 10, lineHeight: 1.5 }}>
+            This never locks the project — keep adding/correcting instances and click the button again whenever you want Scouting Observation to reflect your latest changes. Players tagged here that aren't in Scouting Individual yet are added there automatically (name only).
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10, alignItems: "center" }}>
+            <button type="button" onClick={refreshOpponentRoster} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>↻ Refresh roster from Scouting Individual</button>
+            <input placeholder="Add a player not listed yet…" value={newScoutingPlayerName} onChange={e => setNewScoutingPlayerName(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 180 }} />
+            <button type="button" disabled={!newScoutingPlayerName.trim()} onClick={addScoutingPlayer} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: newScoutingPlayerName.trim() ? 1 : 0.5 }}>+ Add player</button>
+          </div>
+          <button type="button" disabled={finishBusy} onClick={sendToScoutingObservation} style={{ ...btnPrimary, opacity: finishBusy ? 0.5 : 1 }}>
+            {finishBusy ? "Processing…" : project.linkedObservationImportId ? "Update Scouting Observation with this coding" : "Send to Scouting Observation"}
+          </button>
+          {finishMsg && <div style={{ fontSize: 12, color: TEAL, marginTop: 8 }}>{finishMsg}</div>}
         </div>
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
-          <input placeholder="Date (YYYY-MM-DD)" value={meta.date} onChange={e => setMeta(m => ({ ...m, date: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
-          <input placeholder="Opponent" value={meta.opponent} onChange={e => setMeta(m => ({ ...m, opponent: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
-          <input placeholder="Match type (optional)" value={meta.matchType} onChange={e => setMeta(m => ({ ...m, matchType: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+      ) : (
+        <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16 }}>
+          <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: TEAL, marginBottom: 10 }}>Send to Import Match</div>
+          <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 10, lineHeight: 1.5 }}>
+            This never locks the project — you can keep adding, editing or correcting instances at any time, live or manually, and click the button below again whenever you want HoopTrack's stats to reflect your latest changes.
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+            <input placeholder="Date (YYYY-MM-DD)" value={meta.date} onChange={e => setMeta(m => ({ ...m, date: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+            <input placeholder="Opponent" value={meta.opponent} onChange={e => setMeta(m => ({ ...m, opponent: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+            <input placeholder="Match type (optional)" value={meta.matchType} onChange={e => setMeta(m => ({ ...m, matchType: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+          </div>
+          <button type="button" disabled={finishBusy || (!project.linkedMatchId && !meta.date)} onClick={finishAndImport} style={{ ...btnPrimary, opacity: (finishBusy || (!project.linkedMatchId && !meta.date)) ? 0.5 : 1 }}>
+            {finishBusy ? "Processing…" : project.linkedMatchId ? "Update the linked match with this coding" : "Create the match from this coding"}
+          </button>
+          {finishMsg && <div style={{ fontSize: 12, color: TEAL, marginTop: 8 }}>{finishMsg}</div>}
         </div>
-        <button type="button" disabled={finishBusy || (!project.linkedMatchId && !meta.date)} onClick={finishAndImport} style={{ ...btnPrimary, opacity: (finishBusy || (!project.linkedMatchId && !meta.date)) ? 0.5 : 1 }}>
-          {finishBusy ? "Processing…" : project.linkedMatchId ? "Update the linked match with this coding" : "Create the match from this coding"}
-        </button>
-        {finishMsg && <div style={{ fontSize: 12, color: TEAL, marginTop: 8 }}>{finishMsg}</div>}
-      </div>
+      )}
     </div>
   );
 }
 
-function CodingProjectList({ projectsIndex, onOpen, onCreate, onImportFile, onDelete, loadError }) {
+function CodingProjectList({ projectsIndex, onOpen, onCreate, onImportFile, onDelete, loadError, scoutingTeamNames }) {
   const [showNew, setShowNew] = useState(false);
-  const [form, setForm] = useState({ name: "", date: "", opponent: "" });
+  const [form, setForm] = useState({ name: "", date: "", opponent: "", mode: "match", scoutingTeam: "" });
   const [importBusy, setImportBusy] = useState(false);
+  const canCreate = form.mode === "match" ? true : !!form.scoutingTeam;
+  // Demandé par l'utilisateur ("c'est pareil si je pars d'une timeline déjà créée ?") : le choix
+  // Match/Scouting doit valoir aussi bien pour "+ New coding project" que pour "Continue editing
+  // a file" — remonté ici, au-dessus des deux, plutôt qu'enfermé dans le formulaire de création.
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-        <button type="button" onClick={() => setShowNew(o => !o)} style={{ ...btnPrimary, flex: "none", padding: "10px 16px" }}>+ New coding project</button>
-        <label style={{ ...btnSecondary, display: "inline-flex", alignItems: "center", cursor: importBusy ? "default" : "pointer", opacity: importBusy ? 0.6 : 1 }}>
-          {importBusy ? "Reading…" : "Continue editing a .dnk/.SCTimeline file"}
-          <input type="file" accept=".dnk,.SCTimeline,.sctimeline,application/json" style={{ display: "none" }} disabled={importBusy}
-            onChange={async e => { const f = e.target.files[0]; if (!f) return; setImportBusy(true); await onImportFile(f); setImportBusy(false); e.target.value = ""; }} />
-        </label>
+      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button type="button" onClick={() => setForm(f => ({ ...f, mode: "match" }))} style={{ ...(form.mode === "match" ? btnPrimary : btnSecondary), padding: "6px 12px", fontSize: 12 }}>My match</button>
+          <button type="button" onClick={() => setForm(f => ({ ...f, mode: "scouting" }))} style={{ ...(form.mode === "scouting" ? btnPrimary : btnSecondary), padding: "6px 12px", fontSize: 12 }}>Scouting (opponent)</button>
+        </div>
+        {form.mode === "scouting" && (
+          <>
+            <select value={form.scoutingTeam} onChange={e => setForm(f => ({ ...f, scoutingTeam: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", maxWidth: 320 }}>
+              <option value="">Observed team (Scouting Individual)…</option>
+              {(scoutingTeamNames || []).map(n => <option key={n} value={n}>{n}</option>)}
+            </select>
+            {!(scoutingTeamNames || []).length && (
+              <div style={{ fontSize: 11.5, color: "#8B93A1" }}>No observed team yet — add one first in Scouting › Individual.</div>
+            )}
+          </>
+        )}
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <button type="button" disabled={!canCreate} onClick={() => setShowNew(o => !o)} style={{ ...btnPrimary, flex: "none", padding: "10px 16px", opacity: canCreate ? 1 : 0.5 }}>+ New coding project</button>
+          <label style={{ ...btnSecondary, display: "inline-flex", alignItems: "center", cursor: (importBusy || !canCreate) ? "default" : "pointer", opacity: (importBusy || !canCreate) ? 0.6 : 1 }}>
+            {importBusy ? "Reading…" : "Continue editing a .dnk/.SCTimeline file"}
+            <input type="file" accept=".dnk,.SCTimeline,.sctimeline,application/json" style={{ display: "none" }} disabled={importBusy || !canCreate}
+              onChange={async e => { const f = e.target.files[0]; if (!f) return; setImportBusy(true); await onImportFile(f, { mode: form.mode, scoutingTeam: form.scoutingTeam }); setImportBusy(false); e.target.value = ""; }} />
+          </label>
+        </div>
       </div>
       {loadError && <div style={{ color: RED, fontSize: 12.5 }}>{loadError}</div>}
       {showNew && (
@@ -10802,9 +11243,11 @@ function CodingProjectList({ projectsIndex, onOpen, onCreate, onImportFile, onDe
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             <input placeholder="Project name" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 160 }} />
             <input placeholder="Date (YYYY-MM-DD)" value={form.date} onChange={e => setForm(f => ({ ...f, date: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} />
-            <input placeholder="Opponent" value={form.opponent} onChange={e => setForm(f => ({ ...f, opponent: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} />
+            {form.mode === "match" && (
+              <input placeholder="Opponent" value={form.opponent} onChange={e => setForm(f => ({ ...f, opponent: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} />
+            )}
           </div>
-          <button type="button" onClick={() => { onCreate(form); setShowNew(false); setForm({ name: "", date: "", opponent: "" }); }} style={{ ...btnPrimary, alignSelf: "flex-start", padding: "8px 16px" }}>Create</button>
+          <button type="button" disabled={!canCreate} onClick={() => { onCreate(form); setShowNew(false); setForm(f => ({ ...f, name: "", date: "", opponent: "" })); }} style={{ ...btnPrimary, alignSelf: "flex-start", padding: "8px 16px", opacity: canCreate ? 1 : 0.5 }}>Create</button>
         </div>
       )}
       {projectsIndex.length === 0 ? (
@@ -10814,7 +11257,7 @@ function CodingProjectList({ projectsIndex, onOpen, onCreate, onImportFile, onDe
           {projectsIndex.map(p => (
             <div key={p.id} onClick={() => onOpen(p.id)} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 14px", background: PANEL, border: `1px solid ${LINE}`, borderRadius: 10, cursor: "pointer" }}>
               <div>
-                <div style={{ fontSize: 13.5, fontWeight: 700, color: PAPER }}>{p.name}{p.linkedMatchId && <span style={{ marginLeft: 8, fontSize: 10, color: TEAL, border: `1px solid ${TEAL}`, borderRadius: 5, padding: "1px 6px" }}>linked to a match</span>}</div>
+                <div style={{ fontSize: 13.5, fontWeight: 700, color: PAPER }}>{p.name}{p.mode === "scouting" && <span style={{ marginLeft: 8, fontSize: 10, color: AMBER, border: `1px solid ${AMBER}`, borderRadius: 5, padding: "1px 6px" }}>scouting</span>}{p.linkedMatchId && <span style={{ marginLeft: 8, fontSize: 10, color: TEAL, border: `1px solid ${TEAL}`, borderRadius: 5, padding: "1px 6px" }}>linked to a match</span>}</div>
                 <div style={{ fontSize: 11.5, color: "#8B93A1" }}>{[p.date, p.opponent].filter(Boolean).join(" — ")} · {p.rowsCount} rows · {p.instancesCount} instances</div>
               </div>
               <button type="button" onClick={e => { e.stopPropagation(); onDelete(p.id); }} style={{ background: "none", border: "none", color: "#8B93A1", cursor: "pointer", display: "flex" }}><Trash2 size={15} /></button>
@@ -10831,6 +11274,11 @@ function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) 
   const [projectsIndex, setProjectsIndex] = useState([]);
   const [project, setProject] = useState(null);
   const [loadError, setLoadError] = useState("");
+  // Demandé par l'utilisateur : la liste des équipes déjà suivies dans Scouting Individual, pour
+  // choisir laquelle observer quand on crée un projet de codage "Scouting" (jamais une liste
+  // saisie à part pour l'occasion).
+  const [scoutingTeamNames, setScoutingTeamNames] = useState([]);
+  useEffect(() => { storeGet("scouting_teams").then(v => setScoutingTeamNames(v || [])); }, []);
 
   async function refreshIndex() { setProjectsIndex(await loadCodingProjectsIndex()); }
   useEffect(() => { refreshIndex(); }, []);
@@ -10840,22 +11288,39 @@ function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) 
     if (p) { setProject(p); setView("editor"); }
   }
   async function createProject(form) {
+    if (form.mode === "scouting") {
+      const opponentRoster = await loadScoutingTeamRoster(form.scoutingTeam);
+      const p = {
+        id: uid(), name: form.name || "New project", date: form.date || "", opponent: form.scoutingTeam || "",
+        mode: "scouting", scoutingTeam: form.scoutingTeam || "", opponentRoster,
+        linkedMatchId: null, linkedObservationImportId: null, rows: newScoutingCodingRows(),
+      };
+      await saveCodingProject(p);
+      await refreshIndex();
+      setProject(p); setView("editor");
+      return;
+    }
     const reboundCats = await loadReboundContestCategoriesForImport();
     const screenCats = await loadScreenContestCategoriesForImport();
-    const p = { id: uid(), name: form.name || "New project", date: form.date || "", opponent: form.opponent || "", linkedMatchId: null, rows: newCodingRows(roster, reboundCats, screenCats) };
+    const p = { id: uid(), name: form.name || "New project", date: form.date || "", opponent: form.opponent || "", mode: "match", linkedMatchId: null, rows: newCodingRows(roster, reboundCats, screenCats) };
     await saveCodingProject(p);
     await refreshIndex();
     setProject(p); setView("editor");
   }
-  async function importExistingFile(file) {
+  async function importExistingFile(file, opts) {
     setLoadError("");
+    const mode = (opts && opts.mode) || "match";
+    const scoutingTeam = (opts && opts.scoutingTeam) || "";
+    if (mode === "scouting" && !scoutingTeam) { setLoadError("Choose the observed team before loading a file."); return; }
     try {
       const buf = await file.arrayBuffer();
       const head = new Uint8Array(buf, 0, Math.min(15, buf.byteLength));
       const isSqlite = String.fromCharCode(...head) === "SQLite format 3";
       // Demandé par l'utilisateur : un projet importé doit retrouver le vrai "kind" de chaque
       // ligne (Offense/Defense/Rebound/Screen/Terrain) pour pouvoir le retaguer — mêmes
-      // catégories/préfixes que ceux déjà utilisés par l'extraction de stats existante.
+      // catégories/préfixes que ceux déjà utilisés par l'extraction de stats existante. Cette
+      // détection de structure est la même quel que soit le mode (Match/Scouting) — seuls le
+      // roster utilisé pour les boutons "Players" et la destination finale changent.
       const [reboundCatsImp, screenCatsImp, onCourtPrefixesImp] = await Promise.all([
         loadReboundContestCategoriesForImport(), loadScreenContestCategoriesForImport(), loadOnCourtPrefixes(),
       ]);
@@ -10867,7 +11332,9 @@ function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) 
       const loaded = isSqlite
         ? await loadFullDnkProject(buf, file.name, importCtx)
         : loadFullSCTimelineProject(JSON.parse(new TextDecoder("utf-8").decode(buf).replace(/^\uFEFF/, "")), file.name, importCtx);
-      const p = { id: uid(), name: loaded.name, date: "", opponent: "", linkedMatchId: null, rows: loaded.rows };
+      const p = mode === "scouting"
+        ? { id: uid(), name: loaded.name, date: "", opponent: scoutingTeam, mode: "scouting", scoutingTeam, opponentRoster: await loadScoutingTeamRoster(scoutingTeam), linkedMatchId: null, linkedObservationImportId: null, rows: loaded.rows }
+        : { id: uid(), name: loaded.name, date: "", opponent: "", mode: "match", linkedMatchId: null, rows: loaded.rows };
       await saveCodingProject(p);
       await refreshIndex();
       setProject(p); setView("editor");
@@ -10879,15 +11346,21 @@ function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) 
 
   if (view === "editor" && project) {
     return (
-      <CodingEditor project={project} setProject={setProject} roster={roster} teamName={teamName}
+      <CodingEditor project={project} setProject={setProject} roster={project.mode === "scouting" ? (project.opponentRoster || []) : roster} teamName={teamName}
         onBack={async () => { await refreshIndex(); setView("list"); }}
         onFinishNewMatch={onFinishNewMatch} onFinishUpdateMatch={onFinishUpdateMatch} />
     );
   }
-  return <CodingProjectList projectsIndex={projectsIndex} onOpen={openProject} onCreate={createProject} onImportFile={importExistingFile} onDelete={removeProject} loadError={loadError} />;
+  return <CodingProjectList projectsIndex={projectsIndex} onOpen={openProject} onCreate={createProject} onImportFile={importExistingFile} onDelete={removeProject} loadError={loadError} scoutingTeamNames={scoutingTeamNames} />;
 }
 
 export default function App() {
+  // Fenêtre de code détachée (demandé explicitement) : si cette fenêtre a été ouverte via le
+  // bouton "↗ Pop out" (URL en #codewindow=<projectId>), elle n'affiche QUE la grille de code,
+  // rien d'autre de l'appli — toute la logique reste dans la fenêtre principale (CodingEditor).
+  if (typeof window !== "undefined" && window.location.hash.startsWith("#codewindow=")) {
+    return <CodingPopoutWindow />;
+  }
   const [loading, setLoading] = useState(true);
   const [team, setTeam] = useState(null); // {id, name, logo, ...} — équipe active
   const [session, setSession] = useState(null); // {name, role}
@@ -10914,6 +11387,10 @@ export default function App() {
   const [currentSeason, setCurrentSeason] = useState(defaultSeasonLabel());
   const { config: visibility } = useVisibilityConfig(team?.id);
   const [seasonFilter, setSeasonFilter] = useState("all"); // "all" ou une saison précise
+  // Demandé par l'utilisateur : filtre croisable avec la sélection de matchs — Victoire/Défaite
+  // et Domicile/Extérieur (voir useMatchResultsAndVenue, effectiveMatchFilter plus bas).
+  const [resultFilter, setResultFilter] = useState("all"); // "all" | "win" | "loss"
+  const [venueFilter, setVenueFilter] = useState("all"); // "all" | "home" | "away"
   const [initializing, setInitializing] = useState(true);
   // Demandé par l'utilisateur : remonté ici (plutôt que dans HomeTab) pour que la cloche de
   // notifications dans TopBar soit visible partout dans l'app, pas seulement sur l'écran Home.
@@ -11167,16 +11644,53 @@ export default function App() {
     setLoading(false);
   }
 
-  // Combine le filtre de saison (Settings) et la sélection manuelle de matchs (menu déroulant)
-  // en un seul ensemble de clés — les deux hooks de box score et allPlays s'appuient dessus.
+  // Liste unifiée de tous les matchs connus (fichier de coding et/ou box score), dédupliquée
+  // par date+adversaire, pour le sélecteur de matchs. Remontée ici (avant effectiveMatchFilter,
+  // qui en a besoin pour le nouveau filtre croisé Victoire/Défaite/Domicile/Extérieur).
+  const allMatchOptions = useMemo(() => {
+    const map = new Map();
+    matchesIndex.forEach(m => {
+      const k = matchKey(m.date, m.opponent);
+      const existing = map.get(k) || { date: m.date, opponent: m.opponent, hasCoding: false, hasBox: false, matchType: "" };
+      existing.hasCoding = true;
+      if (m.matchType) existing.matchType = m.matchType;
+      map.set(k, existing);
+    });
+    boxScoreIndex.forEach(m => {
+      const k = matchKey(m.date, m.opponent);
+      const existing = map.get(k) || { date: m.date, opponent: m.opponent, hasCoding: false, hasBox: false, matchType: "" };
+      existing.hasBox = true;
+      if (m.matchType) existing.matchType = m.matchType;
+      map.set(k, existing);
+    });
+    return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
+  }, [matchesIndex, boxScoreIndex]);
+
+  // Demandé par l'utilisateur : résultat (V/D) et lieu (domicile/extérieur) de chaque match
+  // connu, pour le nouveau filtre croisable avec la sélection de matchs (voir plus bas).
+  const { resultByKey, venueByKey } = useMatchResultsAndVenue(allMatchOptions, team?.name);
+
+  // Combine le filtre de saison (Settings), la sélection manuelle de matchs (menu déroulant) et
+  // le nouveau filtre Victoire/Défaite + Domicile/Extérieur (croisable avec les deux premiers)
+  // en un seul ensemble de clés — les hooks de box score et allPlays s'appuient tous dessus.
   const effectiveMatchFilter = useMemo(() => {
     const seasonKeys = seasonFilter === "all" ? null
       : new Set([...matchesIndex, ...boxScoreIndex].filter(m => m.season === seasonFilter).map(m => matchKey(m.date, m.opponent)));
-    if (!selectedMatchKeys && !seasonKeys) return null;
-    if (!selectedMatchKeys) return seasonKeys;
-    if (!seasonKeys) return selectedMatchKeys;
-    return new Set([...selectedMatchKeys].filter(k => seasonKeys.has(k)));
-  }, [seasonFilter, selectedMatchKeys, matchesIndex, boxScoreIndex]);
+    let combined = null;
+    if (selectedMatchKeys && seasonKeys) combined = new Set([...selectedMatchKeys].filter(k => seasonKeys.has(k)));
+    else if (selectedMatchKeys) combined = selectedMatchKeys;
+    else if (seasonKeys) combined = seasonKeys;
+    if (resultFilter === "all" && venueFilter === "all") return combined;
+    const keys = new Set();
+    allMatchOptions.forEach(o => {
+      const k = matchKey(o.date, o.opponent);
+      if (combined && !combined.has(k)) return;
+      if (resultFilter !== "all" && resultByKey.get(k) !== resultFilter) return;
+      if (venueFilter !== "all" && venueByKey.get(k) !== venueFilter) return;
+      keys.add(k);
+    });
+    return keys;
+  }, [seasonFilter, selectedMatchKeys, matchesIndex, boxScoreIndex, resultFilter, venueFilter, allMatchOptions, resultByKey, venueByKey]);
 
   const allPlays = useMemo(() => {
     const out = [];
@@ -11215,27 +11729,6 @@ export default function App() {
     if (!effectiveMatchFilter) return out;
     return out.filter(p => effectiveMatchFilter.has(matchKey(p.date, p.opponent)));
   }, [matches, matchesIndex, effectiveMatchFilter]);
-
-  // Liste unifiée de tous les matchs connus (fichier de coding et/ou box score), dédupliquée
-  // par date+adversaire, pour le sélecteur de matchs.
-  const allMatchOptions = useMemo(() => {
-    const map = new Map();
-    matchesIndex.forEach(m => {
-      const k = matchKey(m.date, m.opponent);
-      const existing = map.get(k) || { date: m.date, opponent: m.opponent, hasCoding: false, hasBox: false, matchType: "" };
-      existing.hasCoding = true;
-      if (m.matchType) existing.matchType = m.matchType;
-      map.set(k, existing);
-    });
-    boxScoreIndex.forEach(m => {
-      const k = matchKey(m.date, m.opponent);
-      const existing = map.get(k) || { date: m.date, opponent: m.opponent, hasCoding: false, hasBox: false, matchType: "" };
-      existing.hasBox = true;
-      if (m.matchType) existing.matchType = m.matchType;
-      map.set(k, existing);
-    });
-    return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
-  }, [matchesIndex, boxScoreIndex]);
 
   // Sélection par défaut au chargement de l'app : seulement les matchs de la catégorie
   // (matchType) du DERNIER match importé, mémorisée dans activeMatchType (persistée — voir
@@ -11597,6 +12090,7 @@ export default function App() {
                 </select>
               );
             })()}
+            <ResultVenueFilterBar resultFilter={resultFilter} onResultFilterChange={setResultFilter} venueFilter={venueFilter} onVenueFilterChange={setVenueFilter} />
           </div>
         )}
         {tab === "players" && !selectedPlayer && (session.role === "coach" || visibility.tabs.players) && (
@@ -11655,6 +12149,9 @@ export default function App() {
           <div style={{ padding: 30, textAlign: "center", color: "#5C6470", border: `1px dashed ${LINE}`, borderRadius: 12, fontSize: 13.5 }}>
             You don't have the permission to see this.
           </div>
+        )}
+        {tab === "insights" && session.role === "coach" && (
+          <InsightsTab roster={roster} team={team} allMatchOptions={allMatchOptions} venueByKey={venueByKey} resultByKey={resultByKey} />
         )}
         {tab === "backup" && session.role === "coach" && <BackupTab team={team} roster={roster} />}
         {tab === "settings" && session.role === "coach" && (
@@ -12193,7 +12690,7 @@ function TeamAdminCard({ team, expanded, onToggle, confirmDelete, onAskDelete, o
                 </label>
               ))}
               <div style={{ height: 1, background: LINE, margin: "4px 0" }} />
-              {[["standings", "Team — Standings"], ["teamPlay", "Team — Team Play"], ["advanced", "Team — Advanced"], ["reboundContest", "Team — Rebound Contest"], ["screenContest", "Team — Screen Contest"], ["shootingGrid", "Team — Shooting Grid"], ["resources", "Team — Resources"]].map(([key, label]) => (
+              {[["standings", "Team — Standings"], ["teamPlay", "Team — Team Play"], ["advanced", "Team — Advanced"], ["nm1Benchmark", "Team — NM1 Benchmark"], ["reboundContest", "Team — Rebound Contest"], ["screenContest", "Team — Screen Contest"], ["shootingGrid", "Team — Shooting Grid"], ["resources", "Team — Resources"]].map(([key, label]) => (
                 <label key={key} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
                   <input type="checkbox" checked={visibility.team[key]} onChange={() => toggleTeamSection(key)} /> {label}
                 </label>
@@ -13188,6 +13685,10 @@ function BottomTabBar({ tab, setTab, isCoach, visibility }) {
     ...(isCoach || v.tabs.scouting ? [{ id: "scouting", label: "Scouting", icon: Search }] : []),
     ...(isCoach || v.tabs.draw ? [{ id: "draw", label: "Draw", icon: Pencil }] : []),
     ...(isCoach || v.tabs.montage ? [{ id: "montage", label: "Montage", icon: Film }] : []),
+    // Demandé par l'utilisateur : nouvel onglet d'analyse automatique des stats (tendances
+    // joueur, comparatifs par poste, points faibles équipe domicile/extérieur + type de match)
+    // — coach uniquement, comme Import/Coding/Backup (pas de clé de visibilité joueur).
+    ...(isCoach ? [{ id: "insights", label: "Insights", icon: TrendingUp }] : []),
     ...(isCoach ? [{ id: "backup", label: "Backup", icon: Download }] : []),
     // Settings existe maintenant aussi pour les joueurs — demandé par l'utilisateur, limité à
     // la couleur d'accent de l'interface (voir PlayerSettingsTab) ; le coach garde l'écran
@@ -15430,6 +15931,608 @@ function PositionComparisonTable({ position, roster, byPlayer, playerFirst }) {
   );
 }
 
+// Demandé par l'utilisateur (nouvel onglet "Insights", coach uniquement) : forme en hausse/
+// baisse d'un joueur — compare la moyenne de ses N derniers matchs à la moyenne du reste de sa
+// saison, sur un jeu de stats courantes. Un joueur n'ayant pas assez de matchs des deux côtés
+// (minimum 2) est ignoré — pas assez de recul pour une tendance fiable.
+const INSIGHTS_TREND_KEYS = ["pts", "reb", "ast", "stl", "blk", "tov", "eff"];
+function computePlayerTrends(byPlayer, lastN) {
+  const out = [];
+  Object.entries(byPlayer).forEach(([player, data]) => {
+    const sorted = [...data.entries].sort((a, b) => a.date.localeCompare(b.date));
+    const recent = sorted.slice(-lastN);
+    const prior = sorted.slice(0, -lastN);
+    if (recent.length < 2 || prior.length < 2) return;
+    const flags = [];
+    INSIGHTS_TREND_KEYS.forEach(key => {
+      const col = findStatCol(data.statLabels, STAT_PATTERNS[key] || [], key);
+      if (!col) return;
+      const vals = (list) => list.map(e => e.stats[col]).filter(v => v !== null && v !== undefined);
+      const rv = vals(recent), pv = vals(prior);
+      if (rv.length < 2 || pv.length < 2) return;
+      const ra = rv.reduce((s, v) => s + v, 0) / rv.length;
+      const pa = pv.reduce((s, v) => s + v, 0) / pv.length;
+      if (!pa) return; // division par zéro évitée (moyenne antérieure nulle)
+      const change = (ra - pa) / Math.abs(pa);
+      // Seuil un peu plus large pour les ballons perdus (BP), stat plus volatile match à match.
+      const threshold = key === "tov" ? 0.25 : 0.15;
+      if (Math.abs(change) < threshold) return;
+      // Pour BP (tov), une baisse est une amélioration — inversé par rapport aux autres stats.
+      const improving = key === "tov" ? change < 0 : change > 0;
+      flags.push({ key, label: STAT_KEY_FRIENDLY_NAME[key] || key, recent: ra, prior: pa, change, improving });
+    });
+    if (flags.length) out.push({ player, flags, gamesRecent: recent.length, gamesPrior: prior.length });
+  });
+  // Les tendances les plus marquées (en valeur absolue, toutes stats confondues) en premier.
+  out.sort((a, b) => Math.max(...b.flags.map(f => Math.abs(f.change))) - Math.max(...a.flags.map(f => Math.abs(f.change))));
+  return out;
+}
+function PlayerTrendsPanel({ byPlayer, lastN, onChangeLastN }) {
+  const trends = useMemo(() => computePlayerTrends(byPlayer, lastN), [byPlayer, lastN]);
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+        <label style={{ fontSize: 13, color: "#8B93A1" }}>Comparer les</label>
+        <input type="number" min={2} max={15} value={lastN} onChange={e => onChangeLastN(Math.max(2, Math.min(15, Number(e.target.value) || 5)))}
+          style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: 64 }} />
+        <label style={{ fontSize: 13, color: "#8B93A1" }}>derniers matchs au reste de la saison</label>
+      </div>
+      {!trends.length ? (
+        <EmptyState text="Pas assez de matchs (ou pas de tendance marquée) pour le moment." />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {trends.map(t => (
+            <div key={t.player} style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, padding: "12px 16px" }}>
+              <div style={{ fontWeight: 700, marginBottom: 6 }}>{t.player}
+                <span style={{ fontWeight: 400, color: "#5C6470", fontSize: 12.5 }}> — {t.gamesRecent} derniers matchs vs {t.gamesPrior} précédents</span>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 14 }}>
+                {t.flags.map(f => (
+                  <div key={f.key} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+                    {f.improving ? <TrendingUp size={15} color={RS_GRN} /> : <TrendingDown size={15} color={RS_RED} />}
+                    <span>{f.label} : <span style={{ fontFamily: "ui-monospace, monospace" }}>{f.prior.toFixed(1)} → {f.recent.toFixed(1)}</span>
+                      <span style={{ color: f.improving ? RS_GRN : RS_RED }}> ({f.change >= 0 ? "+" : ""}{(f.change * 100).toFixed(0)}%)</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Demandé par l'utilisateur : points faibles d'équipe par contexte — domicile/extérieur (déduit
+// de useMatchResultsAndVenue, voir plus haut) et type de match (Season Game, Friendly, etc.,
+// déjà stocké par match). PAS encore par quart-temps : cette granularité n'existe nulle part
+// dans HoopTrack aujourd'hui (ni le box score ni le coding ne portent l'info "quart-temps" au
+// niveau équipe) — à construire plus tard si demandé, pas devinée ici.
+const TEAM_CONTEXT_KEYS = [
+  { key: "ortg", label: "ORTG", higherBetter: true, digits: 1 },
+  { key: "drtg", label: "DRTG", higherBetter: false, digits: 1 },
+  { key: "efg", label: "eFG%", higherBetter: true, digits: 1, pct: true },
+  { key: "tovPct", label: "% Balles perdues", higherBetter: false, digits: 1, pct: true },
+  { key: "orebPct", label: "% Reb. Off.", higherBetter: true, digits: 1, pct: true },
+  { key: "astPct", label: "% Passes décisives", higherBetter: true, digits: 1, pct: true },
+  { key: "ftRate", label: "FT Rate", higherBetter: true, digits: 2 },
+];
+function groupAverages(perMatch) {
+  const n = perMatch.length;
+  const out = { n };
+  TEAM_CONTEXT_KEYS.forEach(({ key }) => {
+    const vals = perMatch.map(m => m[key]).filter(v => v !== null && v !== undefined && isFinite(v));
+    out[key] = vals.length ? vals.reduce((s, v) => s + v, 0) / vals.length : null;
+  });
+  return out;
+}
+function ContextSplitTable({ title, groups }) {
+  const usable = groups.filter(g => g.data.n >= 2);
+  if (usable.length < 2) return (
+    <div style={{ marginBottom: 22 }}>
+      <div style={{ fontWeight: 700, marginBottom: 8 }}>{title}</div>
+      <EmptyState text="Pas assez de matchs dans au moins un des groupes pour comparer." />
+    </div>
+  );
+  return (
+    <div style={{ marginBottom: 22 }}>
+      <div style={{ fontWeight: 700, marginBottom: 8 }}>{title}</div>
+      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, overflow: "hidden" }}>
+        <div style={{ display: "grid", gridTemplateColumns: `1.6fr ${usable.map(() => "1fr").join(" ")}`, padding: "10px 16px", fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", color: "#5C6470", borderBottom: `1px solid ${LINE}` }}>
+          <div>Stat</div>
+          {usable.map(g => <div key={g.label}>{g.label} ({g.data.n})</div>)}
+        </div>
+        {TEAM_CONTEXT_KEYS.map(stat => {
+          const vals = usable.map(g => g.data[stat.key]);
+          const defined = vals.filter(v => v !== null && v !== undefined);
+          if (!defined.length) return null;
+          const best = stat.higherBetter ? Math.max(...defined) : Math.min(...defined);
+          const worst = stat.higherBetter ? Math.min(...defined) : Math.max(...defined);
+          return (
+            <div key={stat.key} style={{ display: "grid", gridTemplateColumns: `1.6fr ${usable.map(() => "1fr").join(" ")}`, padding: "10px 16px", alignItems: "center", borderBottom: `1px solid ${LINE}`, fontSize: 13.5 }}>
+              <div style={{ color: "#8B93A1" }}>{stat.label}</div>
+              {vals.map((v, i) => {
+                if (v === null || v === undefined) return <div key={i} style={{ fontFamily: "ui-monospace, monospace" }}>–</div>;
+                const txt = stat.pct ? v.toFixed(stat.digits) + "%" : v.toFixed(stat.digits);
+                // Signale uniquement un écart réel entre groupes (jamais sur une seule valeur isolée).
+                const flagged = defined.length > 1 && best !== worst;
+                const isWorst = flagged && v === worst;
+                const isBest = flagged && v === best;
+                return <div key={i} style={{ fontFamily: "ui-monospace, monospace", fontWeight: isWorst || isBest ? 700 : 400, color: isWorst ? RS_RED : isBest ? RS_GRN : PAPER }}>{txt}</div>;
+              })}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+// Demandé par l'utilisateur : l'onglet Insights se présente maintenant comme une conversation
+// avec "le coach" — on clique une question dans une liste (groupée par thème), elle apparaît
+// dans une bulle à droite, suivie de la réponse du coach juste en dessous. Toujours 100% calculé
+// localement (pas d'IA, pas de coût) : seule la PRÉSENTATION change, pas la donnée.
+function CoachAvatar() {
+  return (
+    <div style={{ width: 32, height: 32, borderRadius: "50%", background: AMBER, color: "#0E1116", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 13, flexShrink: 0 }}>🏀</div>
+  );
+}
+function CoachBubble({ children }) {
+  return (
+    <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+      <CoachAvatar />
+      <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: "4px 14px 14px 14px", padding: "12px 16px", maxWidth: 680, fontSize: 13.5, lineHeight: 1.5 }}>
+        <div style={{ fontSize: 10.5, fontWeight: 700, color: AMBER, marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.06em" }}>Coach</div>
+        {children}
+      </div>
+    </div>
+  );
+}
+function QuestionBubble({ text }) {
+  return (
+    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+      <div style={{ background: AMBER, color: "#0E1116", borderRadius: "14px 4px 14px 14px", padding: "10px 16px", maxWidth: 680, fontWeight: 600, fontSize: 13.5 }}>{text}</div>
+    </div>
+  );
+}
+
+// Pour un stat donné (clé STAT_PATTERNS, ou % calculé), retrouve le libellé de colonne réel —
+// en l'absence duquel un joueur peut utiliser un nom de colonne légèrement différent d'un autre
+// (ex. fichier FFBB vs fichier Classic) — en cherchant parmi TOUS les joueurs (même logique que
+// PositionComparisonTable, étendue à l'ensemble de l'effectif plutôt qu'à un seul poste).
+const NORMALIZED_PCT_LABEL_INSIGHTS = { twoPct: "% 2pts", tpmPct: "% 3pts", ftPct: "% LF" };
+function findLabelAcrossPlayers(byPlayer, key) {
+  const allLabels = Array.from(new Set(Object.values(byPlayer).flatMap(p => p.statLabels)));
+  const base = NORMALIZED_PCT_LABEL_INSIGHTS[key];
+  if (base) return allLabels.includes(base) ? base : (allLabels.includes(base + " (calculated)") ? base + " (calculated)" : null);
+  return findStatCol(allLabels, STAT_PATTERNS[key] || [], key);
+}
+// Classement des joueurs sur UNE stat (ex. "qui marque le plus ?") — minimum 2 matchs joués pour
+// éviter qu'un seul match exceptionnel fausse le classement.
+function leaderboardRows(byPlayer, key, higher) {
+  const label = findLabelAcrossPlayers(byPlayer, key);
+  if (!label) return null;
+  const rows = Object.entries(byPlayer)
+    .filter(([, d]) => d.games >= 2 && d.averages[label] !== undefined && d.averages[label] !== null)
+    .map(([name, d]) => ({ name, value: d.averages[label], games: d.games }));
+  if (!rows.length) return null;
+  rows.sort((a, b) => higher ? b.value - a.value : a.value - b.value);
+  return rows;
+}
+function LeaderboardAnswer({ byPlayer, def }) {
+  const rows = leaderboardRows(byPlayer, def.key, def.higher);
+  if (!rows) return <div>Je n'ai pas encore cette info dans les box scores importés.</div>;
+  const fmt = v => def.isPct ? v.toFixed(1) + "%" : v.toFixed(1);
+  const top = rows.slice(0, 3);
+  return (
+    <div>
+      <div>C'est <b>{top[0].name}</b> avec {fmt(top[0].value)} {def.unit} de moyenne ({top[0].games} match{top[0].games > 1 ? "s" : ""}).</div>
+      {top.length > 1 && <div style={{ marginTop: 6, color: "#8B93A1" }}>Suivi de {top.slice(1).map(r => `${r.name} (${fmt(r.value)})`).join(", ")}.</div>}
+    </div>
+  );
+}
+const LEADERBOARD_DEFS = [
+  { key: "pts", question: "Qui marque le plus de points ?", unit: "pts/match", higher: true },
+  { key: "reb", question: "Qui prend le plus de rebonds ?", unit: "reb/match", higher: true },
+  { key: "ast", question: "Qui distribue le plus de passes décisives ?", unit: "passes/match", higher: true },
+  { key: "stl", question: "Qui intercepte le plus de ballons ?", unit: "interceptions/match", higher: true },
+  { key: "blk", question: "Qui contre le plus ?", unit: "contres/match", higher: true },
+  { key: "minutes", question: "Qui joue le plus de minutes ?", unit: "min/match", higher: true },
+  { key: "eff", question: "Qui a la meilleure évaluation ?", unit: "d'évaluation/match", higher: true },
+  { key: "tov", question: "Qui perd le plus de ballons ?", unit: "BP/match", higher: true },
+  { key: "tov", question: "Qui perd le moins de ballons ?", unit: "BP/match", higher: false, idSuffix: "least" },
+  { key: "twoPct", question: "Qui a le meilleur pourcentage à 2 points ?", unit: "% à 2pts", higher: true, isPct: true },
+  { key: "tpmPct", question: "Qui a le meilleur pourcentage à 3 points ?", unit: "% à 3pts", higher: true, isPct: true },
+  { key: "ftPct", question: "Qui a le meilleur pourcentage aux lancers francs ?", unit: "% aux LF", higher: true, isPct: true },
+];
+
+function TrendAnswer({ playerName, trends, lastN, byPlayer }) {
+  const t = trends.find(x => x.player === playerName);
+  if (!t) {
+    const b = byPlayer[playerName];
+    if (!b || b.games < 4) return <div>Pas encore assez de matchs importés pour {playerName} pour dégager une tendance.</div>;
+    return <div>Rien de marquant pour {playerName} sur les {lastN} derniers matchs — sa forme est stable.</div>;
+  }
+  return (
+    <div>
+      <div style={{ marginBottom: 6 }}>Sur ses {t.gamesRecent} derniers matchs (vs {t.gamesPrior} précédents) :</div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        {t.flags.map(f => (
+          <div key={f.key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {f.improving ? <TrendingUp size={14} color={RS_GRN} /> : <TrendingDown size={14} color={RS_RED} />}
+            <span>{f.label} : {f.prior.toFixed(1)} → {f.recent.toFixed(1)} <span style={{ color: f.improving ? RS_GRN : RS_RED }}>({f.change >= 0 ? "+" : ""}{(f.change * 100).toFixed(0)}%)</span></span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+function FormSummaryAnswer({ trends, wantImproving }) {
+  const matches = trends.filter(t => t.flags.some(f => f.improving === wantImproving));
+  if (!matches.length) return <div>Personne ne ressort particulièrement {wantImproving ? "en progression" : "en baisse"} en ce moment.</div>;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {matches.map(t => (
+        <div key={t.player}>
+          <b>{t.player}</b> : {t.flags.filter(f => f.improving === wantImproving).map(f => `${f.label} (${f.prior.toFixed(1)} → ${f.recent.toFixed(1)})`).join(", ")}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function recordCounts(resultByKey, filterFn) {
+  let w = 0, l = 0;
+  resultByKey.forEach((r, k) => {
+    if (filterFn && !filterFn(k)) return;
+    if (r === "win") w++; else if (r === "loss") l++;
+  });
+  return { w, l, n: w + l };
+}
+function RecordAnswer({ resultByKey, filterFn, zeroText }) {
+  const { w, l, n } = recordCounts(resultByKey, filterFn);
+  if (!n) return <div>{zeroText || "Pas encore de résultat connu pour ce filtre."}</div>;
+  const pct = Math.round((100 * w) / n);
+  return <div><b>{w} victoire{w > 1 ? "s" : ""} – {l} défaite{l > 1 ? "s" : ""}</b> soit {pct}% de victoires sur {n} match{n > 1 ? "s" : ""}.</div>;
+}
+function HomeAwayRecordCompareAnswer({ resultByKey, venueByKey, venueGroups }) {
+  const home = recordCounts(resultByKey, k => venueByKey.get(k) === "home");
+  const away = recordCounts(resultByKey, k => venueByKey.get(k) === "away");
+  if (!home.n && !away.n) return <div>Je n'ai pas encore pu rattacher de matchs au calendrier domicile/extérieur du site FFBB.</div>;
+  const pct = r => r.n ? Math.round((100 * r.w) / r.n) : null;
+  const hp = pct(home), ap = pct(away);
+  let verdict = "Pas assez de matchs des deux côtés pour trancher.";
+  if (hp !== null && ap !== null && hp !== ap) verdict = hp > ap ? "On est clairement plus solides à domicile." : "On performe mieux à l'extérieur qu'à domicile.";
+  return (
+    <div>
+      <div>Domicile : <b>{home.w}V - {home.l}D</b>{hp !== null ? ` (${hp}%)` : ""}</div>
+      <div>Extérieur : <b>{away.w}V - {away.l}D</b>{ap !== null ? ` (${ap}%)` : ""}</div>
+      <div style={{ marginTop: 8, fontWeight: 600 }}>{verdict}</div>
+      <div style={{ marginTop: 12 }}><ContextSplitTable title="Détail des stats" groups={venueGroups} /></div>
+    </div>
+  );
+}
+function MatchTypeRecordAnswer({ resultByKey, typeByKey, typeGroups }) {
+  const types = Array.from(new Set(typeByKey.values()));
+  const rows = types.map(t => ({ type: t, ...recordCounts(resultByKey, k => typeByKey.get(k) === t) })).filter(r => r.n > 0);
+  if (!rows.length) return <div>Pas encore de résultat connu par type de match.</div>;
+  rows.sort((a, b) => (b.w / b.n) - (a.w / a.n));
+  return (
+    <div>
+      {rows.map(r => (
+        <div key={r.type}>{r.type} : <b>{r.w}V - {r.l}D</b> ({Math.round((100 * r.w) / r.n)}%)</div>
+      ))}
+      <div style={{ marginTop: 12 }}><ContextSplitTable title="Détail des stats par type de match" groups={typeGroups} /></div>
+    </div>
+  );
+}
+// Plus gros écart entre domicile et extérieur, toutes stats confondues (TEAM_CONTEXT_KEYS) — sert
+// de réponse à "quel est notre point fort/faible collectif ?".
+function biggestContextGap(venueGroups, wantStrength) {
+  const [home, away] = venueGroups;
+  if (!home || !away || home.data.n < 2 || away.data.n < 2) return null;
+  let best = null;
+  TEAM_CONTEXT_KEYS.forEach(stat => {
+    const hv = home.data[stat.key], av = away.data[stat.key];
+    if (hv === null || hv === undefined || av === null || av === undefined) return;
+    const gap = Math.abs(hv - av);
+    if (!best || gap > best.gap) best = { stat, hv, av, gap };
+  });
+  return best;
+}
+function ContextStrengthWeaknessAnswer({ venueGroups, wantStrength }) {
+  const best = biggestContextGap(venueGroups);
+  if (!best) return <div>Pas encore assez de matchs des deux côtés (domicile/extérieur) pour comparer.</div>;
+  const { stat, hv, av } = best;
+  const homeBetter = stat.higherBetter ? hv > av : hv < av;
+  const fmt = v => stat.pct ? v.toFixed(1) + "%" : v.toFixed(stat.digits);
+  const context = homeBetter === wantStrength ? "à domicile" : "à l'extérieur";
+  const label = wantStrength ? "Notre plus gros point fort" : "Notre plus gros point faible";
+  return <div>{label} se situe {context}, sur {stat.label} : {fmt(hv)} à domicile contre {fmt(av)} à l'extérieur.</div>;
+}
+
+// Demandé par l'utilisateur : "plan de match" contre un adversaire précis — réutilise TOUT ce qui
+// existe déjà pour Scouting Report (repGatherReportData), sans aucun nouveau calcul dupliqué :
+// défense d'écran dominante de l'adversaire (screenDefOverall), le Spacing le plus rentable
+// CONTRE cette couverture précise (croisement screenDefBySpacing, déjà calculé pour Scouting
+// Report mais jamais exploité dans ce sens-là), notre propre efficacité sur cette même couverture
+// (screenCompare.ownOff, déjà calculé pour le comparatif "nous vs eux"), leurs plays à
+// surveiller (playStats), leurs meilleurs marqueurs (FF, stats FFBB), leur forme récente et leur
+// classement de poule, et un comparatif rapide de rating. Toujours 100% local (pas d'IA).
+function fmtPPP(v) { return (v === null || v === undefined || Number.isNaN(v)) ? "–" : v.toFixed(2); }
+async function buildGamePlanAnswer(opponentName, { teamsForReport, advanced, box, ourName }) {
+  let D;
+  try {
+    const ourStats = ourTeamAsScoutStats(advanced, box);
+    D = await repGatherReportData({ teamName: opponentName, teams: teamsForReport, ourStats, ourName: ourName || "Our team" });
+  } catch (e) {
+    return <div>Pas encore assez d'informations scoutées sur <b>{opponentName}</b> pour construire un plan de match ({String((e && e.message) || e)}). Importe leurs stats (Scouting) et/ou code une vidéo d'observation d'abord.</div>;
+  }
+  const sections = [];
+
+  // 1) Couverture d'écran dominante + Spacing le plus rentable contre elle + notre efficacité dessus.
+  const topCov = (D.screenDefOverall || [])[0];
+  if (topCov) {
+    const spacingEff = (D.screenDefBySpacing || [])
+      .map(sg => { const hit = sg.breakdown.find(b => normTag(b.name) === normTag(topCov.name)); return hit ? { spacing: sg.spacing, pppp: hit.pppp, n: hit.value } : null; })
+      .filter(x => x && x.n >= 2 && x.pppp !== null && x.pppp !== undefined)
+      .sort((a, b) => b.pppp - a.pppp);
+    const best = spacingEff[0];
+    const ourEffMap = D.screenCompare ? D.screenCompare.ownOff : null;
+    const ourEffKey = ourEffMap ? Object.keys(ourEffMap).find(k => normTag(k) === normTag(topCov.name)) : null;
+    const ourEff = ourEffKey ? ourEffMap[ourEffKey] : null;
+    sections.push(
+      <div key="cov">
+        <div style={{ fontWeight: 700, marginBottom: 4 }}>Leur couverture d'écran dominante</div>
+        <div><b>{topCov.name}</b> — jouée {topCov.freq.toFixed(0)}% du temps, PPP concédé {fmtPPP(topCov.pppp)}.</div>
+        {best ? (
+          <div style={{ marginTop: 4 }}>Le Spacing le plus rentable contre cette couverture : <b>{best.spacing}</b> (PPP {fmtPPP(best.pppp)} sur {best.n} possessions) — à privilégier ce match.</div>
+        ) : <div style={{ marginTop: 4, color: "#8B93A1" }}>Pas encore assez de possessions croisées (couverture + spacing) pour isoler le meilleur spacing contre eux.</div>}
+        {ourEff ? (
+          <div style={{ marginTop: 4 }}>Sur cette même couverture, notre propre attaque tourne à <b>{fmtPPP(ourEff.ppp)}</b> PPP ({ourEff.n} possessions) — {ourEff.ppp >= 1 ? "on est efficaces dessus, à privilégier." : "pas notre point fort actuellement, à travailler avant le match ou à éviter."}</div>
+        ) : <div style={{ marginTop: 4, color: "#8B93A1" }}>On n'a pas encore assez affronté cette couverture nous-mêmes pour chiffrer notre efficacité dessus.</div>}
+      </div>
+    );
+  } else {
+    sections.push(<div key="cov">Pas encore de défense d'écran codée pour cette équipe (Scouting — Observation).</div>);
+  }
+
+  // 2) Leurs plays à surveiller (fréquence + le plus rentable pour eux).
+  const plays = (D.playStats || []).filter(p => p.n >= 2);
+  if (plays.length) {
+    const byFreq = [...plays].sort((a, b) => b.n - a.n).slice(0, 3);
+    const byEff = [...plays].sort((a, b) => (b.ppp ?? -1) - (a.ppp ?? -1))[0];
+    sections.push(
+      <div key="plays">
+        <div style={{ fontWeight: 700, marginBottom: 4 }}>Leurs plays à surveiller</div>
+        <div>Les plus fréquents : {byFreq.map(p => `${p.label} (${p.n})`).join(", ")}.</div>
+        {byEff && <div>Le plus rentable pour eux : <b>{byEff.label}</b> (PPP {fmtPPP(byEff.ppp)}).</div>}
+      </div>
+    );
+  }
+
+  // 3) Leurs meilleurs marqueurs (stats FFBB officielles, si cette équipe a un roster FFBB).
+  if (D.FF && D.FF.length) {
+    const top = [...D.FF].sort((a, b) => (b.st.pts || 0) - (a.st.pts || 0)).slice(0, 3);
+    sections.push(
+      <div key="players">
+        <div style={{ fontWeight: 700, marginBottom: 4 }}>Leurs joueurs clés</div>
+        <div>{top.map(p => `${p.fp.name} (${(p.st.pts || 0).toFixed(1)} pts/match)`).join(", ")}.</div>
+      </div>
+    );
+  }
+
+  // 4) Forme récente + classement de poule, si connus (calendrier FFBB / LEAGUE).
+  if (D.recentGames && D.recentGames.length) {
+    const last5 = D.recentGames.slice(-5);
+    const w = last5.filter(g => g.pf > g.pa).length, l = last5.length - w;
+    sections.push(<div key="form"><span style={{ fontWeight: 700 }}>Forme récente : </span>{w}V - {l}D sur leurs {last5.length} derniers matchs connus.</div>);
+  }
+  if (D.st && D.st.length) {
+    const row = D.st.find(r => normTag(r.name) === normTag(opponentName));
+    if (row && row.pos) sections.push(<div key="rank"><span style={{ fontWeight: 700 }}>Classement : </span>{row.pos}e{D.pouleName ? ` de sa poule (${D.pouleName})` : ""} ({row.w}V-{row.l}D).</div>);
+  }
+
+  // 5) Comparatif rapide de rating (nous vs eux), si les deux sont disponibles.
+  const ourStats2 = ourTeamAsScoutStats(advanced, box);
+  const theirStats = D.t && D.t.stats;
+  if (theirStats && ourStats2.ortg !== undefined && theirStats.ortg !== undefined) {
+    sections.push(
+      <div key="compare">
+        <span style={{ fontWeight: 700 }}>Comparatif rapide : </span>
+        ORTG nous {ourStats2.ortg.toFixed(1)} vs eux {theirStats.ortg.toFixed(1)} · DRTG nous {ourStats2.drtg !== undefined ? ourStats2.drtg.toFixed(1) : "–"} vs eux {theirStats.drtg !== undefined ? theirStats.drtg.toFixed(1) : "–"}.
+      </div>
+    );
+  }
+
+  if (!sections.length) return <div>Pas encore assez de données sur {opponentName} pour construire un plan de match — importe leurs stats ou code une vidéo d'observation d'abord.</div>;
+  return <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>{sections}</div>;
+}
+
+function InsightsTab({ roster, team, allMatchOptions, venueByKey, resultByKey }) {
+  const lastN = 5;
+  const { byPlayer, loading: boxLoading } = useAllBoxScores(null);
+  const advanced = useTeamAdvancedStats(null);
+  // ourTeamAsScoutStats(advanced, box) n'utilise en réalité que "advanced" (voir sa définition) —
+  // passé ici seulement pour respecter sa signature, sans refaire un deuxième appel coûteux à
+  // useAllBoxScores (déjà fait juste au-dessus pour byPlayer/boxLoading).
+  const box = { byPlayer, loading: boxLoading };
+  const [thread, setThread] = useState([]);
+  const [openCategory, setOpenCategory] = useState(null);
+  const positions = Array.from(new Set(roster.map(p => p.position).filter(Boolean)));
+  const trends = useMemo(() => computePlayerTrends(byPlayer, lastN), [byPlayer]);
+
+  // Demandé par l'utilisateur : "plan de match" par adversaire — on construit la liste à partir
+  // des équipes qui ont au moins des stats importées (Scouting) OU une vidéo d'observation codée
+  // (Scouting — Observation), les deux pouvant exister indépendamment l'une de l'autre. Les deux
+  // "Next Game" déjà configurés ailleurs (Team › Advanced) remontent en tête de liste.
+  const scouting = useScoutingTeams();
+  const [observedNames, setObservedNames] = useState([]);
+  const [nextGames, setNextGames] = useState([]);
+  useEffect(() => {
+    loadObservedIndex().then(setObservedNames).catch(() => setObservedNames([]));
+    Promise.all([storeGet("next_game_team"), storeGet("next_game_2_team")])
+      .then(([n1, n2]) => setNextGames([n1, n2].filter(Boolean)))
+      .catch(() => setNextGames([]));
+  }, []);
+  const teamsForReport = useMemo(() => {
+    const base = { ...scouting.teams };
+    observedNames.forEach(n => { if (!base[n]) base[n] = { stats: {} }; });
+    return base;
+  }, [scouting.teams, observedNames]);
+  const opponentNames = useMemo(() => {
+    const all = Array.from(new Set([...Object.keys(scouting.teams), ...observedNames]));
+    const rest = all.filter(n => !nextGames.some(ng => normTag(ng) === normTag(n))).sort((a, b) => a.localeCompare(b));
+    // Les adversaires déjà désignés comme "Next Game" en tête, dans l'ordre (prochain, 2e prochain).
+    return [...nextGames.filter(ng => all.some(n => normTag(n) === normTag(ng))), ...rest];
+  }, [scouting.teams, observedNames, nextGames]);
+
+  const typeByKey = useMemo(() => new Map(allMatchOptions.map(o => [matchKey(o.date, o.opponent), o.matchType || "—"])), [allMatchOptions]);
+  const venueGroups = useMemo(() => {
+    const home = [], away = [];
+    advanced.perMatch.forEach(m => {
+      const v = venueByKey.get(matchKey(m.date, m.opponent));
+      if (v === "home") home.push(m); else if (v === "away") away.push(m);
+    });
+    return [{ label: "Domicile", data: groupAverages(home) }, { label: "Extérieur", data: groupAverages(away) }];
+  }, [advanced.perMatch, venueByKey]);
+  const typeGroups = useMemo(() => {
+    const byType = {};
+    advanced.perMatch.forEach(m => {
+      const t = typeByKey.get(matchKey(m.date, m.opponent)) || "—";
+      (byType[t] || (byType[t] = [])).push(m);
+    });
+    return Object.entries(byType).map(([label, list]) => ({ label, data: groupAverages(list) }));
+  }, [advanced.perMatch, typeByKey]);
+
+  // Catalogue des questions, groupées par thème — un maximum de questions demandé par
+  // l'utilisateur, générées autant que possible (une par joueur, une par poste...) plutôt
+  // qu'écrites une par une.
+  const categories = useMemo(() => {
+    const cats = [];
+    cats.push({
+      name: "Classements de l'effectif",
+      questions: LEADERBOARD_DEFS.map((def, i) => ({
+        id: "lb-" + def.key + "-" + (def.idSuffix || i),
+        question: def.question,
+        render: () => <LeaderboardAnswer byPlayer={byPlayer} def={def} />,
+      })),
+    });
+    cats.push({
+      name: "Forme récente",
+      questions: [
+        { id: "form-up", question: "Qui est en forme en ce moment ?", render: () => <FormSummaryAnswer trends={trends} wantImproving={true} /> },
+        { id: "form-down", question: "Qui est en baisse de forme en ce moment ?", render: () => <FormSummaryAnswer trends={trends} wantImproving={false} /> },
+        ...roster.map(p => ({
+          id: "trend-" + p.name,
+          question: `Comment va ${p.first || p.name} ces derniers temps ?`,
+          render: () => <TrendAnswer playerName={p.name} trends={trends} lastN={lastN} byPlayer={byPlayer} />,
+        })),
+      ],
+    });
+    if (positions.length) {
+      cats.push({
+        name: "Comparatifs par poste",
+        questions: positions.map(pos => ({
+          id: "pos-" + pos,
+          question: `Qui est le meilleur ${pos} actuellement ?`,
+          render: () => <PositionComparisonTable position={pos} roster={roster} byPlayer={byPlayer} playerFirst={null} />,
+        })),
+      });
+    }
+    cats.push({
+      name: "Bilan & contexte équipe",
+      questions: [
+        { id: "record-all", question: "Quel est notre bilan cette saison ?", render: () => <RecordAnswer resultByKey={resultByKey} /> },
+        { id: "record-home", question: "Quel est notre bilan à domicile ?", render: () => <RecordAnswer resultByKey={resultByKey} filterFn={k => venueByKey.get(k) === "home"} zeroText="Pas encore de match à domicile rattaché au calendrier FFBB." /> },
+        { id: "record-away", question: "Quel est notre bilan à l'extérieur ?", render: () => <RecordAnswer resultByKey={resultByKey} filterFn={k => venueByKey.get(k) === "away"} zeroText="Pas encore de match à l'extérieur rattaché au calendrier FFBB." /> },
+        { id: "home-vs-away", question: "Sommes-nous meilleurs à domicile ou à l'extérieur ?", render: () => <HomeAwayRecordCompareAnswer resultByKey={resultByKey} venueByKey={venueByKey} venueGroups={venueGroups} /> },
+        { id: "by-type", question: "Quel type de match nous réussit le mieux ?", render: () => <MatchTypeRecordAnswer resultByKey={resultByKey} typeByKey={typeByKey} typeGroups={typeGroups} /> },
+        { id: "strength", question: "Quel est notre plus gros point fort collectif ?", render: () => <ContextStrengthWeaknessAnswer venueGroups={venueGroups} wantStrength={true} /> },
+        { id: "weakness", question: "Quel est notre plus gros point faible collectif ?", render: () => <ContextStrengthWeaknessAnswer venueGroups={venueGroups} wantStrength={false} /> },
+      ],
+    });
+    if (opponentNames.length) {
+      cats.push({
+        name: "Prochain adversaire — plan de match",
+        questions: opponentNames.map(name => ({
+          id: "gameplan-" + name,
+          question: `Quel est le plan de match contre ${name} ?`,
+          renderAsync: () => buildGamePlanAnswer(name, { teamsForReport, advanced, box, ourName: team?.name }),
+        })),
+      });
+    }
+    return cats;
+  }, [byPlayer, trends, roster, positions, resultByKey, venueByKey, typeByKey, venueGroups, typeGroups, opponentNames, teamsForReport, advanced, box, team]);
+
+  function ask(q) {
+    const id = Date.now() + "-" + Math.random();
+    if (q.renderAsync) {
+      setThread(t => [...t, { id, q: q.question, a: <EmptyState text="Analyse en cours…" /> }]);
+      q.renderAsync()
+        .then(node => setThread(t => t.map(it => it.id === id ? { ...it, a: node } : it)))
+        .catch(err => setThread(t => t.map(it => it.id === id ? { ...it, a: <div>Erreur pendant l'analyse : {String((err && err.message) || err)}</div> } : it)));
+    } else {
+      setThread(t => [...t, { id, q: q.question, a: q.render() }]);
+    }
+  }
+
+  return (
+    <div>
+      <SectionTitle eyebrow="Insights" title="Pose une question au coach" />
+      <div style={{ fontSize: 13, color: "#8B93A1", marginBottom: 20, maxWidth: 720 }}>
+        Toutes les réponses sont calculées localement à partir de tes box scores et du calendrier NM1 — aucune IA
+        externe, aucun coût. Le découpage par quart-temps n'est pas encore possible (cette info n'existe pas
+        encore dans HoopTrack) — dis-moi si tu veux qu'on l'ajoute.
+      </div>
+      {boxLoading || advanced.loading ? <EmptyState text="Chargement…" /> : (
+        <div style={{ display: "flex", gap: 24, alignItems: "flex-start", flexWrap: "wrap" }}>
+          <div style={{ flex: "0 0 300px", minWidth: 260 }}>
+            {categories.map(cat => (
+              <div key={cat.name} style={{ marginBottom: 10 }}>
+                <button type="button" onClick={() => setOpenCategory(o => o === cat.name ? null : cat.name)} style={{
+                  width: "100%", textAlign: "left", padding: "10px 14px", borderRadius: 10, border: `1px solid ${LINE}`,
+                  background: openCategory === cat.name ? PANEL2 : PANEL, color: PAPER, fontWeight: 700, fontSize: 13.5, cursor: "pointer", fontFamily: "inherit",
+                }}>
+                  {cat.name} <span style={{ color: "#5C6470", fontWeight: 400 }}>({cat.questions.length})</span>
+                </button>
+                {openCategory === cat.name && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6, maxHeight: 320, overflowY: "auto" }}>
+                    {cat.questions.map(q => (
+                      <button key={q.id} type="button" onClick={() => ask(q)} style={{
+                        textAlign: "left", padding: "8px 12px", borderRadius: 8, border: `1px solid ${LINE}`, background: "transparent",
+                        color: "#AEB5BF", fontSize: 12.5, cursor: "pointer", fontFamily: "inherit",
+                      }}>{q.question}</button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          <div style={{ flex: "1 1 420px", minWidth: 300, display: "flex", flexDirection: "column", gap: 14 }}>
+            {!thread.length ? (
+              <EmptyState text="Clique sur une question à gauche pour que le coach te réponde." />
+            ) : (
+              <>
+                {thread.map(item => (
+                  <div key={item.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <QuestionBubble text={item.q} />
+                    <CoachBubble>{item.a}</CoachBubble>
+                  </div>
+                ))}
+                <button type="button" onClick={() => setThread([])} style={{
+                  alignSelf: "flex-start", padding: "6px 12px", borderRadius: 8, border: `1px solid ${LINE}`,
+                  background: "transparent", color: "#5C6470", fontSize: 12, cursor: "pointer", fontFamily: "inherit",
+                }}>Vider la conversation</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Rapport imprimable (utilisé par le bouton "Export PDF" via l'impression navigateur —
 // aucune librairie PDF n'est disponible dans cet environnement, donc on passe par
 // window.print() avec une mise en page dédiée).
@@ -17366,7 +18469,7 @@ const MENTAL_CRITERIA = [
 const DEFAULT_VISIBILITY = {
   tabs: { players: true, team: true, scouting: true, planning: true, draw: false, montage: true },
   playerDetail: { stats: true, objectives: true, focusAreas: true, training: true, mental: true, wellness: true, role: true, meetings: true },
-  team: { standings: true, teamPlay: true, advanced: true, resources: true, reboundContest: true, screenContest: true, shootingGrid: true },
+  team: { standings: true, teamPlay: true, advanced: true, nm1Benchmark: true, resources: true, reboundContest: true, screenContest: true, shootingGrid: true },
   // Demandé par l'utilisateur : Comparison / Scouting Report / Observation, chacune
   // décochable séparément (auparavant, "Observation" était cachée aux joueurs de façon figée
   // dans le code, sans case à cocher — et les deux autres restaient toujours visibles).
@@ -17931,6 +19034,32 @@ function MentalLog({ playerName, isCoach }) {
 // Team
 // ---------------------------------------------------------------------------
 
+// Demandé par l'utilisateur : nouveau filtre croisable avec la sélection de matchs de
+// MatchSelector ci-dessous — Victoire/Défaite (déduit de nos box scores) et Domicile/Extérieur
+// (déduit du calendrier officiel NM1, voir useMatchResultsAndVenue) — ex. "Victoires à domicile
+// parmi les matchs sélectionnés". Deux groupes de boutons indépendants (résultat, lieu), chacun
+// à sélection unique, appliqués en ET logique avec la sélection de matchs existante.
+function ResultVenueFilterBar({ resultFilter, onResultFilterChange, venueFilter, onVenueFilterChange }) {
+  const btn = (active, color) => ({
+    padding: "6px 12px", borderRadius: 8, border: "1px solid " + (active ? color : "#d1d5db"),
+    background: active ? color : "#fff", color: active ? "#fff" : "#374151", fontWeight: 700, fontSize: 13,
+    cursor: "pointer", fontFamily: "inherit",
+  });
+  return (
+    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 20 }}>
+      <div style={{ display: "flex", gap: 6 }}>
+        {[["all", "All results"], ["win", "Wins"], ["loss", "Losses"]].map(([v, label]) => (
+          <button key={v} type="button" onClick={() => onResultFilterChange(v)} style={btn(resultFilter === v, v === "loss" ? RS_RED : RS_GRN)}>{label}</button>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 6 }}>
+        {[["all", "All venues"], ["home", "Home"], ["away", "Away"]].map(([v, label]) => (
+          <button key={v} type="button" onClick={() => onVenueFilterChange(v)} style={btn(venueFilter === v, "#1d4ed8")}>{label}</button>
+        ))}
+      </div>
+    </div>
+  );
+}
 function MatchSelector({ options, selectedKeys, onChange }) {
   const [open, setOpen] = useState(false);
   const allSelected = selectedKeys === null;
@@ -22468,6 +23597,69 @@ function pouleFor(poules, name) {
   }
   return null;
 }
+// Demandé par l'utilisateur : nouveau filtre croisable (en plus de la sélection de matchs
+// existante) — Victoire/Défaite et Domicile/Extérieur, pour pouvoir par ex. ne garder que les
+// "victoires à domicile" parmi les matchs déjà sélectionnés. Le résultat (V/D) vient de nos
+// propres box scores déjà importés (pts vs opponentScore, même logique que "Season record") ;
+// le lieu (domicile/extérieur), lui, n'existe nulle part dans HoopTrack — récupéré sur le
+// calendrier officiel nm1.ffbb.com (fonction ffbb-nm1-matches, mode=league), gardé 6h comme le
+// classement par poule (loadFfbbPoules) juste au-dessus.
+async function loadFfbbLeagueCalendar() {
+  let cached = null;
+  try { cached = await storeGet("ffbb_league_calendar"); } catch { /* pas de cache */ }
+  if (cached && cached.matches && Date.now() - (cached.at || 0) < 6 * 3600 * 1000) return cached.matches;
+  const r = await fetch("/.netlify/functions/ffbb-nm1-matches?mode=league");
+  if (!r.ok) throw new Error("NM1 league calendar unavailable (" + r.status + ").");
+  const matches = (await r.json()).matches || [];
+  try { await storeSet("ffbb_league_calendar", { at: Date.now(), matches }); } catch { /* cache facultatif */ }
+  return matches;
+}
+// "2026-03-14" -> "14/03" (même conversion que lsGameMatchesFilter ci-dessus, pour comparer à
+// "dm" qui est toujours au format JJ/MM côté site FFBB).
+function isoDateToDm(dateIso) { return dateIso && dateIso.length >= 10 ? dateIso.slice(8, 10) + "/" + dateIso.slice(5, 7) : null; }
+function useMatchResultsAndVenue(allMatchOptions, teamName) {
+  const [resultByKey, setResultByKey] = useState(new Map());
+  const [venueByKey, setVenueByKey] = useState(new Map());
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    Promise.all([
+      loadTeamAdvancedStats(null).catch(() => ({ perMatch: [] })),
+      teamName ? loadFfbbLeagueCalendar().catch(() => []) : Promise.resolve([]),
+    ]).then(([advanced, calendar]) => {
+      if (cancelled) return;
+      const rMap = new Map();
+      advanced.perMatch.forEach(m => {
+        if (m.pts === null || m.pts === undefined || m.opponentScore === null || m.opponentScore === undefined) return;
+        rMap.set(matchKey(m.date, m.opponent), m.pts > m.opponentScore ? "win" : m.pts < m.opponentScore ? "loss" : null);
+      });
+      const vMap = new Map();
+      if (teamName) {
+        const ourNorm = normTag(teamName);
+        allMatchOptions.forEach(o => {
+          const dm = isoDateToDm(o.date);
+          if (!dm) return;
+          const oppNorm = normTag(o.opponent);
+          const hit = calendar.find(g => {
+            if (g.dm !== dm) return false;
+            const otherSide = (normTag(g.home).includes(ourNorm) || ourNorm.includes(normTag(g.home))) ? g.away : g.home;
+            const oNorm = normTag(otherSide);
+            return oNorm.includes(oppNorm) || oppNorm.includes(oNorm);
+          });
+          if (!hit) return;
+          const weAreHome = normTag(hit.home).includes(ourNorm) || ourNorm.includes(normTag(hit.home));
+          vMap.set(matchKey(o.date, o.opponent), weAreHome ? "home" : "away");
+        });
+      }
+      setResultByKey(rMap); setVenueByKey(vMap); setLoading(false);
+    });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allMatchOptions, teamName]);
+  return { resultByKey, venueByKey, loading };
+}
+
 // Stats FFBB de TOUS les joueurs de la ligue (une requête par équipe, sans photos), gardées 7 jours : sert aux rangs de division.
 async function repLeaguePlayers(teamNames, onProgress) {
   let cached = null;
@@ -27296,6 +28488,183 @@ async function fetchNm1ClassicTeams() {
 }
 
 // ---------------------------------------------------------------------------
+// Demandé par l'utilisateur : nouvel onglet "My Team" qui donne, pour une position au classement
+// NM1 choisie (phase 1 = poules de départ, ou phase 2 = groupes finaux), les stats avancées
+// (min/moyenne/max) des équipes ayant fini à cette position lors des dernières saisons réelles —
+// avec comparatif face aux stats actuelles de notre équipe.
+//
+// Classements récupérés UNE FOIS à la main sur eurobasket.com/sportradar (jamais re-scrapés en
+// continu — voir conversation : eurobasket.com interdit explicitement toute réutilisation de son
+// contenu, donc pas de fonction Netlify dessus). Seules les saisons au format ACTUEL de la NM1
+// (phase 1 = Poule A/B de 14 ; phase 2 = Groupe A/B de 14, réparties selon le classement de phase 1)
+// sont gardées, sur demande explicite de l'utilisateur ("à partir de 24-25") : les saisons
+// antérieures avaient un format différent (nombre de groupes différent), pas comparable.
+// Les stats avancées, elles, restent calculées EN DIRECT (fonction ffbb-nm1-stats, déjà existante)
+// pour chaque saison, jamais figées en dur : seule la position au classement est fixe.
+const NM1_HISTORICAL_STANDINGS = {
+  2024: { // saison 2024-2025
+    phase1: {
+      groupA: ["Quimper UJAP", "Vendee Challans Basket", "L'union Lourdes-Tarbes Pyrenees", "Boulogne-Levallois Metropolitans", "Aurore de Vitre", "Tours Metropole Basket", "Pays de Fougeres Basket", "Youlouse Basket Club Toulouse", "Les Sables Vendee Basket", "CEP Lorient Basket", "Union Rennes Basket 35", "Etoile Angers Basket", "Poissy Basket Association", "Pole France Paris"],
+      groupB: ["Saint Thomas Basket Le Havre", "Andrezieux Boutheon", "BC Orchies", "Mulhouse Basket Agglomeration", "Saint Vallier Basket Drome", "AS Loon Plage Basket", "CTC Lyon SO Basket Territoire", "Besancon Avenir Comtois Basket", "SO Maritime Boulogne", "CTC Feurs-Rozier Basket", "Metz Basket Club", "Berck/Rang du Fliers", "Etoile Charleville-Mezieres", "US Avignon"],
+    },
+    phase2: {
+      groupA: ["Quimper UJAP", "Vendee Challans Basket", "Saint Thomas Basket Le Havre", "L'union Lourdes-Tarbes Pyrenees", "Mulhouse Basket Agglomeration", "Andrezieux Boutheon", "BC Orchies", "CTC Lyon SO Basket Territoire", "Tours Metropole Basket", "Boulogne-Levallois Metropolitans", "Aurore de Vitre", "Les Sables Vendee Basket", "Saint Vallier Basket Drome", "AS Loon Plage Basket"],
+      groupB: ["Pays de Fougeres Basket", "SO Maritime Boulogne", "CEP Lorient Basket", "Etoile Angers Basket", "Besancon Avenir Comtois Basket", "CTC Feurs-Rozier Basket", "Union Rennes Basket 35", "Youlouse Basket Club Toulouse", "Berck/Rang du Fliers", "Etoile Charleville-Mezieres", "Metz Basket Club", "Poissy Basket Association", "Pole France Paris", "US Avignon"],
+    },
+  },
+  2025: { // saison 2025-2026
+    phase1: {
+      groupA: ["Levallois Basketball", "Union Tarbes Lourdes Pyrenees Basket", "Tours Basket", "Toulouse BC", "CEP Lorient", "Pays de Fougeres Basket", "Les Sables D Olonne", "Etoile Angers", "Val de Seine Basket", "Aurore Vitre Basketball", "Union Rennes Basket 35", "C Chartres BM", "Poissy BA", "Pole France"],
+      groupB: ["Le Havre", "Mulhouse Basket Agglomeration", "Orchies", "Fos Provence", "Maritime Boulogne", "Berck RF", "Loon Plage", "Saint Vallier", "Saint-Chamond", "Lyonso", "Besancon Avenir Comtois", "Charleville", "Pays Salonais Basket 13", "Metz BC"],
+    },
+    phase2: {
+      groupA: ["Saint Thomas Basket Le Havre", "Mulhouse Basket Agglomeration", "Levallois Metropolitans BC", "FOS Provence Basket", "BC Orchies", "L'union Lourdes-Tarbes Pyrenees", "Tours Metropole Basket", "SO Maritime Boulogne", "Berck/Rang du Fliers", "CEP Lorient Basket", "Toulouse Basket Club", "Pays de Fougeres Basket", "Les Sables Vendee Basket", "AS Loon Plage Basket"],
+      groupB: ["Saint Vallier Basket Drome", "Andrezieux Boutheon Loire Sud", "CTC Lyon SO Basket Territoire", "Etoile Charleville-Mezieres", "Val de Seine Basket", "Union Rennes Basket 35", "Pays Salonais Basket 13", "Aurore de Vitre", "Etoile Angers Basket", "Besancon Avenir Comtois Basket", "Chartres Basket Masculins", "Metz Basket Club", "Poissy Basket Association", "Pole France Paris"],
+    },
+  },
+};
+const NM1_BENCHMARK_STAT_KEYS = [
+  { key: "ortg", label: "ORTG" }, { key: "drtg", label: "DRTG" }, { key: "efg", label: "eFG%" },
+  { key: "pctbp", label: "TOV%" }, { key: "ftafga", label: "FT Rate" }, { key: "pctro", label: "OREB%" }, { key: "pctpad", label: "AST%" },
+];
+
+// Version allégée de fetchNm1ClassicTeams, paramétrée par saison, SANS les enrichissements
+// adversaires/LiveStats (non historisés saison par saison, et pas nécessaires aux stats avancées
+// demandées ici — ortg/drtg/efg/pctbp/pctro/pctpad/ftafga viennent déjà toutes du tableau "Classic").
+async function fetchNm1ClassicTeamsForSeason(season) {
+  const res = await fetch("/.netlify/functions/ffbb-nm1-stats?season=" + season);
+  if (!res.ok) throw new Error("FFBB table unavailable (" + res.status + ").");
+  const data = await res.json();
+  if (!data || !Array.isArray(data.rows) || !data.rows.length) throw new Error("FFBB table is empty.");
+  const rows = data.rows.map(r => r.map(c => { const n = typeof c === "string" ? Number(c.replace(/\s/g, "").replace(",", ".")) : c; return c !== "" && c !== null && !isNaN(n) ? n : c; }));
+  const ws = XLSX.utils.aoa_to_sheet([data.headers, ...rows]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "NM1");
+  const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" });
+  const allowed = {};
+  Object.entries(data.allowed || {}).forEach(([n, v]) => { allowed[normTag(n)] = v; });
+  const teams = parseClassicScoutingFile(buf).teams;
+  teams.forEach(t => {
+    const v = allowed[normTag(t.name)];
+    if (typeof v === "number" && !isNaN(v)) t.stats = withAllowedDerived({ ...t.stats, ptse: v });
+  });
+  return teams;
+}
+
+// Rapprochement souple nom historique (eurobasket/sportradar) <-> nom du tableau NM1 officiel —
+// mêmes noms jamais identiques à 100% (ex. "Youlouse Basket Club Toulouse" vs "Toulouse"), donc
+// même logique de sous-chaîne commune qu'ailleurs dans le fichier (LIVESTAT_NAME_ALIASES etc.).
+function matchNm1TeamStats(teams, historicalName) {
+  const hn = normTag(historicalName);
+  return teams.find(t => { const tn = normTag(t.name); return tn === hn || tn.includes(hn) || hn.includes(tn); });
+}
+
+function useNm1HistoricalTeams() {
+  const seasons = Object.keys(NM1_HISTORICAL_STANDINGS).map(Number);
+  const [byseason, setByseason] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true); setError(null);
+    Promise.all(seasons.map(s => fetchNm1ClassicTeamsForSeason(s).then(teams => [s, teams])))
+      .then(entries => { if (!cancelled) { setByseason(Object.fromEntries(entries)); setLoading(false); } })
+      .catch(e => { if (!cancelled) { setError(String(e.message || e)); setLoading(false); } });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return { byseason, loading, error };
+}
+
+// Pour une phase/position donnée : cherche, pour chaque saison connue et chaque groupe (A et B),
+// l'équipe ayant fini à cette position, récupère ses stats avancées réelles (si trouvées côté
+// tableau NM1), et calcule min/moyenne/max sur l'ensemble des échantillons trouvés.
+function nm1BenchmarkForPosition(byseason, phase, position) {
+  const samples = [];
+  Object.entries(NM1_HISTORICAL_STANDINGS).forEach(([season, phases]) => {
+    const groups = phases["phase" + phase];
+    if (!groups) return;
+    const teams = byseason[season];
+    ["groupA", "groupB"].forEach(g => {
+      const name = groups[g] && groups[g][position - 1];
+      if (!name) return;
+      const stats = teams && matchNm1TeamStats(teams, name);
+      samples.push({ season, group: g === "groupA" ? "A" : "B", teamName: name, stats: stats ? stats.stats : null });
+    });
+  });
+  const summary = {};
+  NM1_BENCHMARK_STAT_KEYS.forEach(({ key }) => {
+    const vals = samples.map(s => s.stats && s.stats[key]).filter(v => typeof v === "number" && !isNaN(v));
+    summary[key] = vals.length ? { min: Math.min(...vals), avg: vals.reduce((a, b) => a + b, 0) / vals.length, max: Math.max(...vals), n: vals.length } : null;
+  });
+  return { samples, summary };
+}
+
+function NM1BenchmarkPanel({ ourStats }) {
+  const { byseason, loading, error } = useNm1HistoricalTeams();
+  const [phase, setPhase] = useState(1);
+  const [position, setPosition] = useState(1);
+  const { samples, summary } = useMemo(() => nm1BenchmarkForPosition(byseason, phase, position), [byseason, phase, position]);
+  const fmt = (v) => v === undefined || v === null || isNaN(v) ? "—" : (Math.abs(v) < 5 ? v.toFixed(2) : v.toFixed(1));
+
+  return (
+    <div>
+      <div style={{ fontSize: 12.5, color: "#8B93A1", marginBottom: 14, maxWidth: 640 }}>
+        Stats avancées réelles des équipes NM1 ayant fini à une position donnée (saisons 2024-25 et
+        2025-26, seul format comparable à la NM1 actuelle). Phase 1 = poule de départ, Phase 2 =
+        groupe final (promotion/relégation). Peu d'échantillons disponibles (2 saisons × 2 groupes
+        au maximum) : le minimum/maximum affichés ne sont donc pas des bornes statistiques solides,
+        juste ce qui a été réellement observé.
+      </div>
+      <div style={{ display: "flex", gap: 16, alignItems: "center", marginBottom: 18, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 6 }}>
+          {[1, 2].map(p => (
+            <button key={p} onClick={() => setPhase(p)} style={{ padding: "7px 14px", borderRadius: 7, border: "none", cursor: "pointer", fontSize: 13, fontWeight: 600, fontFamily: "inherit", background: phase === p ? PANEL2 : "transparent", color: phase === p ? AMBER : "#8B93A1" }}>
+              Phase {p}
+            </button>
+          ))}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <label style={{ fontSize: 12.5, color: "#8B93A1" }}>Position :</label>
+          <select value={position} onChange={e => setPosition(Number(e.target.value))} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", padding: "6px 10px", fontSize: 13 }}>
+            {Array.from({ length: 14 }, (_, i) => i + 1).map(p => <option key={p} value={p}>{p}{p === 1 ? "er" : "ème"}</option>)}
+          </select>
+        </div>
+      </div>
+
+      {loading && <div style={{ color: "#5C6470", fontSize: 13 }}>Loading NM1 stats…</div>}
+      {error && <div style={{ color: RED, fontSize: 13 }}>{error}</div>}
+
+      {!loading && !error && (
+        <>
+          <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 12, overflow: "hidden", marginBottom: 16 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr 1fr 1fr 1fr", padding: "10px 16px", fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", color: "#5C6470", borderBottom: `1px solid ${LINE}` }}>
+              <div>Stat</div><div>Min</div><div>Avg</div><div>Max</div><div>Your team</div>
+            </div>
+            {NM1_BENCHMARK_STAT_KEYS.map(({ key, label }) => {
+              const s = summary[key];
+              const our = ourStats ? ourStats[key] : undefined;
+              return (
+                <div key={key} style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr 1fr 1fr 1fr", padding: "9px 16px", fontSize: 13, borderBottom: `1px solid ${LINE}` }}>
+                  <div style={{ color: "#8B93A1" }}>{label}</div>
+                  <div>{s ? fmt(s.min) : "—"}</div>
+                  <div>{s ? fmt(s.avg) : "—"}</div>
+                  <div>{s ? fmt(s.max) : "—"}</div>
+                  <div style={{ fontWeight: 700, color: TEAL }}>{fmt(our)}</div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ fontSize: 11.5, color: "#5C6470" }}>
+            Échantillons ({samples.length}) : {samples.map(s => `${s.teamName} (${s.season}-${Number(s.season) + 1 - 2000}, Groupe ${s.group}${s.stats ? "" : ", stats introuvables"})`).join(" · ")}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Stats des ADVERSAIRES de chaque équipe (ce qu'elle encaisse) : tous les matchs joués de la ligue sont lus
 // sur nm1.ffbb.com (fonction ffbb-nm1-matches, modes league / leaguematch). Les totaux de chaque match sont
 // gardés en mémoire (clé league_games) : une synchro ne relit que les NOUVEAUX matchs. Pour chaque équipe,
@@ -30675,7 +32044,7 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
   const { thresholds: shotChartThresholds } = useShotChartThresholds();
   const { name: reboundContestTabName } = useReboundContestTabName();
   const { name: screenContestTabName } = useScreenContestTabName();
-  const TEAM_SUBTAB_ORDER = [["classement", "standings"], ["collectif", "teamPlay"], ["avance", "advanced"], ["reboundContest", "reboundContest"], ["screenContest", "screenContest"], ["shootingGrid", "shootingGrid"], ["resources", "resources"]];
+  const TEAM_SUBTAB_ORDER = [["classement", "standings"], ["collectif", "teamPlay"], ["avance", "advanced"], ["nm1Benchmark", "nm1Benchmark"], ["reboundContest", "reboundContest"], ["screenContest", "screenContest"], ["shootingGrid", "shootingGrid"], ["resources", "resources"]];
   const defaultTeamSubtab = isCoach ? "classement" : ((TEAM_SUBTAB_ORDER.find(([, key]) => v[key]) || ["classement"])[0]);
   const [subtab, setSubtab] = useState(defaultTeamSubtab);
   const [exportReport, setExportReport] = useState(null);
@@ -30735,7 +32104,7 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
       </div>
 
       <div style={{ display: "flex", gap: 8, marginBottom: 20, borderBottom: `1px solid ${LINE}`, paddingBottom: 10, flexWrap: "wrap" }}>
-        {[["classement", "Standings", "standings"], ["collectif", "Team Play", "teamPlay"], ["avance", "Advanced", "advanced"], ["reboundContest", reboundContestTabName, "reboundContest"], ["screenContest", screenContestTabName, "screenContest"], ["shootingGrid", "Shooting Grid", "shootingGrid"], ["resources", "Resources", "resources"]]
+        {[["classement", "Standings", "standings"], ["collectif", "Team Play", "teamPlay"], ["avance", "Advanced", "advanced"], ["nm1Benchmark", "NM1 Benchmark", "nm1Benchmark"], ["reboundContest", reboundContestTabName, "reboundContest"], ["screenContest", screenContestTabName, "screenContest"], ["shootingGrid", "Shooting Grid", "shootingGrid"], ["resources", "Resources", "resources"]]
           .filter(([, , key]) => isCoach || v[key])
           .concat(isCoach ? [["entrainement", "Team Training"]] : [])
           .map(([id, label]) => (
@@ -30746,7 +32115,7 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
         ))}
       </div>
 
-      {!isCoach && !v[{ classement: "standings", collectif: "teamPlay", avance: "advanced", reboundContest: "reboundContest", screenContest: "screenContest", shootingGrid: "shootingGrid", resources: "resources" }[subtab]] && (
+      {!isCoach && !v[{ classement: "standings", collectif: "teamPlay", avance: "advanced", nm1Benchmark: "nm1Benchmark", reboundContest: "reboundContest", screenContest: "screenContest", shootingGrid: "shootingGrid", resources: "resources" }[subtab]] && (
         <div style={{ padding: 30, textAlign: "center", color: "#5C6470", border: `1px dashed ${LINE}`, borderRadius: 12, fontSize: 13.5, marginBottom: 26 }}>
           You don't have the permission to see this.
         </div>
@@ -30800,6 +32169,7 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
           </div>
         </>
       )}
+      {subtab === "nm1Benchmark" && (isCoach || v.nm1Benchmark) && <NM1BenchmarkPanel ourStats={ourTeamAsScoutStats(advanced, box)} />}
       {subtab === "resources" && (isCoach || v.resources) && <TeamResourcesTab isCoach={isCoach} team={team} />}
       {subtab === "reboundContest" && (isCoach || v.reboundContest) && <ReboundContestTab roster={roster} isCoach={isCoach} teamLogo={team?.logo} teamName={team?.name} />}
       {subtab === "screenContest" && (isCoach || v.screenContest) && <ScreenContestTab roster={roster} isCoach={isCoach} teamLogo={team?.logo} teamName={team?.name} />}
