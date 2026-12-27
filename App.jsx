@@ -4,7 +4,7 @@ import * as XLSX from "xlsx";
 import initSqlJs from "sql.js";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { toBlobURL } from "@ffmpeg/util";
-import { Upload, Users, LayoutGrid, LogOut, Trash2, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ShieldCheck, Plus, X, AlertTriangle, TrendingUp, TrendingDown, Minus, BarChart3, ClipboardList, Download, Camera, Search, Home, Video, Link as LinkIcon, Calendar, Star, Bell, BellOff, Pencil, RefreshCw, Film, Check, Play, Pause } from "lucide-react";
+import { Upload, Users, LayoutGrid, LogOut, Trash2, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ShieldCheck, Plus, X, AlertTriangle, TrendingUp, TrendingDown, Minus, BarChart3, ClipboardList, Download, Camera, Search, Home, Video, Link as LinkIcon, Calendar, Star, Bell, BellOff, Pencil, RefreshCw, Film, Check, Play, Pause, UserSearch } from "lucide-react";
 import {
   PieChart, Pie, Cell, ComposedChart, Bar as RBar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
   RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar,
@@ -87,6 +87,28 @@ const DEFAULT_TEAMS = [
   { id: "u16-sui", name: "U16 Swiss National Team", tagline: "Swiss U16 National Team", logo: FLAG_CH_DATA_URI, logoBg: "#FF0000" },
   { id: "aurore-vitre", name: "Aurore Vitré Basket Ball NM1", tagline: "Aurore Vitré Basket Ball · NM1", logo: AURORE_LOGO_DATA_URI, logoBg: "#F3F1EA" },
 ];
+
+// Chantier "généralisation multi-division" (scouting/stats/feuilles de match au même niveau que
+// la NM1, pour Betclic ÉLITE et Élite 2) : à la création d'une équipe, le coach choisit sa
+// division — ça détermine la source de synchro automatique (FFBB pour la NM1, API LNB pour
+// Betclic ÉLITE/Élite 2 — voir lnb-teams.js/lnb-team.js). "manual" = pas de synchro automatique
+// (équipe suivie à la main, comme avant ce chantier). Une équipe peut aussi être engagée dans une
+// 2e compétition (Coupe d'Europe) en plus de son championnat national — les stats des deux
+// compétitions doivent alors rester séparées dans l'affichage (à ne jamais fusionner).
+const DIVISIONS = [
+  { id: "manual", label: "Autre / non automatisée", auto: null },
+  { id: "nm1", label: "NM1", auto: "ffbb" },
+  { id: "betclic-elite", label: "Betclic ÉLITE", auto: "lnb", competitionId: 317 },
+  { id: "elite2", label: "Élite 2", auto: "lnb", competitionId: 318 },
+];
+const SECOND_COMPETITIONS = [
+  { id: "none", label: "Aucune" },
+  { id: "euroleague", label: "EuroLeague" },
+  { id: "eurocup", label: "EuroCup" },
+  { id: "bcl", label: "Basketball Champions League" },
+  { id: "fiba-europe-cup", label: "FIBA Europe Cup" },
+];
+function divisionById(id) { return DIVISIONS.find(d => d.id === id) || DIVISIONS[0]; }
 
 // Liste des équipes — désormais modifiable depuis le panneau Admin (ajout/suppression),
 // stockée globalement (clé non préfixée, lue avant toute sélection d'équipe).
@@ -2802,7 +2824,145 @@ function PlayContextPanel({ sections, onDrillTag }) {
   );
 }
 
-function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, category, notesScope, playContextCats, onDrillTag, playCall }) {
+// Demandé par l'utilisateur : visionner des clips (PnR, playtypes…) directement depuis le lien
+// YouTube enregistré pour ce match/cet import — SANS importer ni couper la vidéo — quand aucun
+// fichier local n'a été choisi pour ce lot. Un seul lecteur YouTube partagé pour tous les clips
+// de ce lot : on "seekTo" le début du clip (décalage de synchro du match appliqué), on arrête à
+// la fin (lecture auto optionnelle vers le clip suivant), et la barre de progression n'affiche
+// QUE la portion du clip (pas la vidéo entière) — même logique que la démo validée par l'utilisateur.
+function YoutubeClipViewer({ videoId, clips, label }) {
+  const containerRef = useRef(null);
+  const playerRef = useRef(null);
+  const pollRef = useRef(null);
+  const [index, setIndex] = useState(0);
+  const [autoAdvance, setAutoAdvance] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const draggingRef = useRef(false);
+  const indexRef = useRef(0);
+  indexRef.current = index;
+  const autoAdvanceRef = useRef(false);
+  autoAdvanceRef.current = autoAdvance;
+
+  useEffect(() => {
+    let cancelled = false;
+    loadYouTubeIframeAPI().then(YT => {
+      if (cancelled || !containerRef.current) return;
+      playerRef.current = new YT.Player(containerRef.current, {
+        host: "https://www.youtube-nocookie.com",
+        videoId,
+        playerVars: { controls: 0, rel: 0, iv_load_policy: 3, disablekb: 1, fs: 1, modestbranding: 1, playsinline: 1 },
+        events: {
+          onReady: () => {
+            if (cancelled) return;
+            setReady(true);
+            const c = clips[0];
+            if (c) { try { playerRef.current.seekTo(c.start, true); } catch (e) {} }
+          },
+          onStateChange: (e) => setPlaying(e.data === YT.PlayerState.PLAYING),
+        },
+      });
+    }).catch(err => { if (!cancelled) setLoadError(err.message || "Unable to load the YouTube player."); });
+    return () => {
+      cancelled = true;
+      if (pollRef.current) clearInterval(pollRef.current);
+      if (playerRef.current) { try { playerRef.current.destroy(); } catch (e) {} playerRef.current = null; }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoId]);
+
+  useEffect(() => {
+    if (!ready) return;
+    pollRef.current = setInterval(() => {
+      const p = playerRef.current;
+      if (!p || !p.getCurrentTime || draggingRef.current) return;
+      const c = clips[indexRef.current];
+      if (!c) return;
+      let t;
+      try { t = p.getCurrentTime(); } catch (e) { return; }
+      setElapsed(Math.min(Math.max(t - c.start, 0), Math.max(0.01, c.end - c.start)));
+      if (t >= c.end) {
+        if (autoAdvanceRef.current && indexRef.current < clips.length - 1) {
+          goTo(indexRef.current + 1, true);
+        } else {
+          try { p.pauseVideo(); p.seekTo(c.start, true); } catch (e) {}
+          setElapsed(0);
+        }
+      }
+    }, 200);
+    return () => clearInterval(pollRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, clips]);
+
+  function goTo(i, autoplay) {
+    if (i < 0 || i >= clips.length) return;
+    setIndex(i);
+    setElapsed(0);
+    const p = playerRef.current;
+    if (p && p.seekTo) {
+      try { p.seekTo(clips[i].start, true); if (autoplay) p.playVideo(); } catch (e) {}
+    }
+  }
+  function togglePlay() {
+    const p = playerRef.current;
+    if (!p) return;
+    try { playing ? p.pauseVideo() : p.playVideo(); } catch (e) {}
+  }
+  function seekFromClientX(clientX, trackEl) {
+    const rect = trackEl.getBoundingClientRect();
+    const c = clips[index];
+    if (!c) return;
+    const pct = Math.min(Math.max((clientX - rect.left) / rect.width, 0), 1);
+    const target = c.start + pct * (c.end - c.start);
+    setElapsed(pct * (c.end - c.start));
+    const p = playerRef.current;
+    if (p && p.seekTo) { try { p.seekTo(target, true); } catch (e) {} }
+  }
+  function requestFull() {
+    const iframe = containerRef.current && containerRef.current.querySelector ? containerRef.current.querySelector("iframe") : (containerRef.current && containerRef.current.tagName === "IFRAME" ? containerRef.current : null);
+    const node = (playerRef.current && playerRef.current.getIframe) ? playerRef.current.getIframe() : iframe;
+    if (node && node.requestFullscreen) node.requestFullscreen();
+  }
+  const c = clips[index];
+  const dur = c ? Math.max(0.01, c.end - c.start) : 1;
+  const pct = Math.min(100, Math.max(0, (elapsed / dur) * 100));
+  const fmt = (s) => { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+
+  if (loadError) return <div style={{ padding: 14, background: PANEL2, border: `1px solid ${RED}`, borderRadius: 10, color: RED, fontSize: 12.5 }}>{loadError}</div>;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12, background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 10 }}>
+      <div style={{ fontSize: 12, color: "#8B93A1" }}>{label} <span style={{ color: "#5C6470" }}>· via YouTube (no download needed)</span></div>
+      <div style={{ position: "relative", width: "100%", aspectRatio: "16/9", background: "#000", borderRadius: 8, overflow: "hidden" }}>
+        <div ref={containerRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+        {c && <div style={{ position: "absolute", top: 8, left: 8, background: "rgba(0,0,0,.55)", color: AMBER, fontSize: 11.5, fontWeight: 600, padding: "4px 9px", borderRadius: 7, pointerEvents: "none" }}>{c.label}</div>}
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: 11, color: "#8B93A1", width: 30, textAlign: "center" }}>{fmt(elapsed)}</span>
+        <div onMouseDown={e => { draggingRef.current = true; seekFromClientX(e.clientX, e.currentTarget); }}
+          onMouseMove={e => { if (draggingRef.current) seekFromClientX(e.clientX, e.currentTarget); }}
+          onMouseUp={() => { draggingRef.current = false; }}
+          onMouseLeave={() => { draggingRef.current = false; }}
+          style={{ position: "relative", flex: 1, height: 6, background: LINE, borderRadius: 4, cursor: "pointer" }}>
+          <div style={{ position: "absolute", top: 0, left: 0, bottom: 0, width: pct + "%", background: AMBER, borderRadius: 4, pointerEvents: "none" }} />
+          <div style={{ position: "absolute", top: "50%", left: pct + "%", width: 12, height: 12, background: AMBER, borderRadius: "50%", transform: "translate(-50%,-50%)", pointerEvents: "none" }} />
+        </div>
+        <span style={{ fontSize: 11, color: "#8B93A1", width: 30, textAlign: "center" }}>{fmt(dur)}</span>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, flexWrap: "wrap" }}>
+        <button type="button" disabled={index === 0} onClick={() => goTo(index - 1, true)} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: index === 0 ? 0.4 : 1 }}>⏮ Previous</button>
+        <button type="button" onClick={togglePlay} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>{playing ? "⏸ Pause" : "▶ Play"}</button>
+        <button type="button" disabled={index === clips.length - 1} onClick={() => goTo(index + 1, true)} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: index === clips.length - 1 ? 0.4 : 1 }}>Next ⏭</button>
+        <button type="button" onClick={() => setAutoAdvance(a => !a)} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, ...(autoAdvance ? { background: AMBER, color: "#1a1200", borderColor: AMBER } : {}) }}>🔁 Auto-play</button>
+        <button type="button" onClick={requestFull} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>⛶ Fullscreen</button>
+      </div>
+      <div style={{ fontSize: 11, color: "#5C6470" }}>Clip {index + 1} / {clips.length}</div>
+    </div>
+  );
+}
+function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, category, notesScope, playContextCats, onDrillTag, playCall, resolveYoutubeInfo }) {
   // Demandé par l'utilisateur : le "call" d'un play (ancien panneau "Name this team's plays",
   // retiré) se définit maintenant ICI, dans la fenêtre de clips DE CE PLAY précis — un clic sur
   // un autre play ouvre une autre fenêtre avec son propre champ, sans rien mélanger.
@@ -3261,7 +3421,7 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
                   if (f) CLIP_VIDEO_CACHE.set(cacheKeyOf(g.key), f);
                   setFiles(prev => ({ ...prev, [g.key]: f }));
                 }} style={{ color: "#8B93A1", fontSize: 12.5 }} />
-                {fileOf(g.key) && (
+                {fileOf(g.key) ? (
                   <span style={{ fontSize: 11.5, color: TEAL }}>
                     ✓ {fileOf(g.key).name}{files[g.key] === undefined ? " (remembered)" : ""}
                     {!busy && (
@@ -3271,11 +3431,30 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
                       </button>
                     )}
                   </span>
-                )}
+                ) : resolveYoutubeInfo && resolveYoutubeInfo(g.key) ? (
+                  <span style={{ fontSize: 11.5, color: TEAL }}>✓ Viewing via the YouTube link saved for this {noun.toLowerCase()} — see below. Add a file above only if you want to cut/export clips.</span>
+                ) : null}
               </div>
             ))}
           </div>
         )}
+
+        {/* Demandé par l'utilisateur : visionner les clips via YouTube SANS importer la vidéo,
+            quand un lien a été enregistré (Import match / fenêtre de code) et qu'aucun fichier
+            n'a été choisi ici. Indépendant du mode Precise/Fast/Clip by clip ci-dessous (qui
+            restent réservés à l'export réel, lequel a besoin des vrais octets vidéo). */}
+        {resolveYoutubeInfo && readyGroups.filter(g => !fileOf(g.key) && resolveYoutubeInfo(g.key)).map(g => {
+          const yt = resolveYoutubeInfo(g.key);
+          const videoId = extractYouTubeVideoId(yt.link);
+          if (!videoId) return (
+            <div key={g.key} style={{ marginBottom: 14, fontSize: 12, color: AMBER }}>
+              The YouTube link saved for "{g.label}" doesn't look valid — check it in Import match / the coding window.
+            </div>
+          );
+          const offset = yt.offset || 0;
+          const clips = g.clips.map((c, i) => ({ start: c.start + offset, end: c.end + offset, label: `Clip ${i + 1} / ${g.clips.length}` }));
+          return <div key={g.key} style={{ marginBottom: 14 }}><YoutubeClipViewer videoId={videoId} clips={clips} label={`${noun} — ${g.label}`} /></div>;
+        })}
 
         {error && <div style={{ color: RED, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
         {progress && <div style={{ color: TEAL, fontSize: 12.5, marginBottom: 12 }}>{progress}</div>}
@@ -7312,7 +7491,7 @@ function tagBreakdown(source) {
 // liée au temps de tir adverse analysé) ; côté Team Play ("My team"), ça n'intéresse pas le coach
 // et ne faisait que créer de la confusion (une valeur "0" mal comprise). Masqué uniquement aux
 // endroits Team Play ci-dessous — inchangé partout en Scouting.
-function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true, categories, enableClipExport = false, clipGrouping, topContent, forPrint = false, enableHandFilter = false, enableDefenseTypeFilter = false, context, showShotTime = true, playCallsTeamName, isCoach, onCourtPlays }) {
+function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true, categories, enableClipExport = false, clipGrouping, resolveYoutubeInfo, topContent, forPrint = false, enableHandFilter = false, enableDefenseTypeFilter = false, context, showShotTime = true, playCallsTeamName, isCoach, onCourtPlays }) {
   // Demandé par l'utilisateur : un seul toggle Attaque/Défense à l'écran plutôt que les deux
   // blocs empilés d'un coup (mêmes graphiques en double, l'un sous l'autre) — pour garder la
   // cohabitation de tous les blocs lisible. En PDF (forPrint), pas de bouton cliquable
@@ -7691,6 +7870,7 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
             plays={dedupeWholePossessionPlays((clipModal.side === "off" ? off : def).filter(p => tagIsSet(p.tags, clipModal.name) && withinList.every(t => tagIsSet(p.tags, t)) && (!clipModal.extraTags || clipModal.extraTags.length === 0 || clipModal.extraTags.some(t => tagIsSet(p.tags, t)))), clipModal.name)}
             onClose={() => setClipModal(null)}
             grouping={clipGrouping}
+            resolveYoutubeInfo={resolveYoutubeInfo}
             category={clipModal.side === "off" ? "offense" : "defense"}
             playCall={isPlainPlayClick ? { tag: clipModal.name, value: playCallNames[clipModal.name] || "", isCoach, onSave: v => setPlayCallName(clipModal.name, v) } : undefined}
             // Demandé par l'utilisateur : le contexte (Playtypes/PnR Organisation/Screen
@@ -9691,6 +9871,17 @@ function loadYouTubeIframeAPI() {
   });
   return YT_API_PROMISE;
 }
+// Demandé par l'utilisateur : visionner les clips (PnR, playtypes…) d'UN de ses propres matchs
+// via le lien YouTube enregistré pour ce match (Import match / fenêtre de code), sans fichier
+// local — ce resolver générique sert à n'importe quel ClipExportModal groupé par matchId (le
+// regroupement par défaut), tant que matchesIndex est disponible dans le composant appelant.
+function matchYoutubeResolver(matchesIndex) {
+  const byId = new Map((matchesIndex || []).map(m => [m.id, m]));
+  return (matchId) => {
+    const m = byId.get(matchId);
+    return m && m.youtubeLink ? { link: m.youtubeLink, offset: m.youtubeSyncOffset || 0 } : null;
+  };
+}
 // Accepte un lien complet (watch?v=, youtu.be/, /live/, /embed/, /shorts/) ou un ID brut.
 function extractYouTubeVideoId(input) {
   const s = String(input || "").trim();
@@ -10252,7 +10443,7 @@ function CodingPopoutWindow() {
     </div>
   );
 }
-function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishNewMatch, onFinishUpdateMatch }) {
+function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishNewMatch, onFinishUpdateMatch, onEditMatchYoutube }) {
   const videoRef = useRef(null);
   const cacheKey = "coding::" + project.id;
   const [videoFile, setVideoFile] = useState(() => CLIP_VIDEO_CACHE.get(cacheKey) || null);
@@ -10289,7 +10480,7 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
   const [saveStatus, setSaveStatus] = useState("saved");
   const [finishMsg, setFinishMsg] = useState("");
   const [finishBusy, setFinishBusy] = useState(false);
-  const [meta, setMeta] = useState({ date: project.date || "", opponent: project.opponent || "", matchType: project.matchType || "" });
+  const [meta, setMeta] = useState({ date: project.date || "", opponent: project.opponent || "", matchType: project.matchType || "", youtubeLink: project.youtubeLink || "", youtubeSyncOffset: project.youtubeSyncOffset != null ? String(project.youtubeSyncOffset) : "" });
   const [addPlayerRow, setAddPlayerRow] = useState("");
   const [clipExportBusy, setClipExportBusy] = useState(false);
   const [clipExportError, setClipExportError] = useState("");
@@ -10898,12 +11089,17 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
     try {
       const buf = codingProjectToArrayBuffer(project);
       const parsed = await parseCodingFile(buf, currentTagCategories(), "player", teamName);
+      const ytOffset = meta.youtubeSyncOffset === "" ? 0 : (Number(meta.youtubeSyncOffset) || 0);
       if (project.linkedMatchId) {
         await onFinishUpdateMatch(project.linkedMatchId, parsed);
+        // Le lien YouTube / décalage peuvent être ajoutés ou corrigés même après la création du
+        // match, donc on les renvoie aussi à la mise à jour (jamais perdus si le coach les remplit
+        // plus tard que la 1ère fois).
+        if (onEditMatchYoutube) await onEditMatchYoutube(project.linkedMatchId, { youtubeLink: meta.youtubeLink.trim(), youtubeSyncOffset: ytOffset });
         setFinishMsg("The linked match has been updated with the latest coding.");
       } else {
-        const id = await onFinishNewMatch(parsed, { date: meta.date, opponent: meta.opponent, matchType: meta.matchType });
-        setProject(p => ({ ...p, linkedMatchId: id, date: meta.date, opponent: meta.opponent, matchType: meta.matchType }));
+        const id = await onFinishNewMatch(parsed, { date: meta.date, opponent: meta.opponent, matchType: meta.matchType, youtubeLink: meta.youtubeLink.trim(), youtubeSyncOffset: ytOffset });
+        setProject(p => ({ ...p, linkedMatchId: id, date: meta.date, opponent: meta.opponent, matchType: meta.matchType, youtubeLink: meta.youtubeLink.trim(), youtubeSyncOffset: ytOffset }));
         setFinishMsg("A new match has been created from this coding — find it in Players/Team/Scouting.");
       }
     } catch (err) {
@@ -10931,9 +11127,13 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
       const keptImports = prevImportId ? (existing.imports || []).filter(imp => imp.id !== prevImportId) : (existing.imports || []);
       const importId = prevImportId || uid();
       const taggedPlays = parsed.plays.map(p => ({ ...p, importId }));
+      // Lien YouTube / décalage de synchro rattachés à CET import précis (pas à l'équipe
+      // observée dans son ensemble, qui peut avoir plusieurs matchs/imports avec des vidéos
+      // différentes) — repris plus bas via p.importId pour retrouver la bonne vidéo au visionnage.
+      const ytOffset = meta.youtubeSyncOffset === "" ? 0 : (Number(meta.youtubeSyncOffset) || 0);
       const nextTeam = {
         plays: [...keptPlays, ...taggedPlays],
-        imports: [...keptImports, { id: importId, fileName: (project.name || "coding") + ".SCTimeline", importedAt: new Date().toISOString(), playsCount: taggedPlays.length }],
+        imports: [...keptImports, { id: importId, fileName: (project.name || "coding") + ".SCTimeline", importedAt: new Date().toISOString(), playsCount: taggedPlays.length, youtubeLink: meta.youtubeLink.trim(), youtubeSyncOffset: ytOffset }],
         importedAt: new Date().toISOString(),
       };
       await saveOneObservedTeam(name, nextTeam);
@@ -11176,6 +11376,10 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
             <input placeholder="Add a player not listed yet…" value={newScoutingPlayerName} onChange={e => setNewScoutingPlayerName(e.target.value)} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 180 }} />
             <button type="button" disabled={!newScoutingPlayerName.trim()} onClick={addScoutingPlayer} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: newScoutingPlayerName.trim() ? 1 : 0.5 }}>+ Add player</button>
           </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+            <input placeholder="YouTube link (optional)" value={meta.youtubeLink} onChange={e => setMeta(m => ({ ...m, youtubeLink: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 220 }} />
+            <input placeholder="Sync offset (sec)" type="number" value={meta.youtubeSyncOffset} onChange={e => setMeta(m => ({ ...m, youtubeSyncOffset: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", width: 160 }} />
+          </div>
           <button type="button" disabled={finishBusy} onClick={sendToScoutingObservation} style={{ ...btnPrimary, opacity: finishBusy ? 0.5 : 1 }}>
             {finishBusy ? "Processing…" : project.linkedObservationImportId ? "Update Scouting Observation with this coding" : "Send to Scouting Observation"}
           </button>
@@ -11191,6 +11395,10 @@ function CodingEditor({ project, setProject, roster, teamName, onBack, onFinishN
             <input placeholder="Date (YYYY-MM-DD)" value={meta.date} onChange={e => setMeta(m => ({ ...m, date: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
             <input placeholder="Opponent" value={meta.opponent} onChange={e => setMeta(m => ({ ...m, opponent: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
             <input placeholder="Match type (optional)" value={meta.matchType} onChange={e => setMeta(m => ({ ...m, matchType: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 140 }} disabled={!!project.linkedMatchId} />
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+            <input placeholder="YouTube link (optional)" value={meta.youtubeLink} onChange={e => setMeta(m => ({ ...m, youtubeLink: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", flex: 1, minWidth: 220 }} />
+            <input placeholder="Sync offset (sec)" type="number" value={meta.youtubeSyncOffset} onChange={e => setMeta(m => ({ ...m, youtubeSyncOffset: e.target.value }))} style={{ background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "7px 9px", width: 160 }} />
           </div>
           <button type="button" disabled={finishBusy || (!project.linkedMatchId && !meta.date)} onClick={finishAndImport} style={{ ...btnPrimary, opacity: (finishBusy || (!project.linkedMatchId && !meta.date)) ? 0.5 : 1 }}>
             {finishBusy ? "Processing…" : project.linkedMatchId ? "Update the linked match with this coding" : "Create the match from this coding"}
@@ -11269,7 +11477,7 @@ function CodingProjectList({ projectsIndex, onOpen, onCreate, onImportFile, onDe
   );
 }
 
-function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) {
+function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch, onEditMatchYoutube }) {
   const [view, setView] = useState("list");
   const [projectsIndex, setProjectsIndex] = useState([]);
   const [project, setProject] = useState(null);
@@ -11348,7 +11556,7 @@ function CodingTab({ roster, teamName, onFinishNewMatch, onFinishUpdateMatch }) 
     return (
       <CodingEditor project={project} setProject={setProject} roster={project.mode === "scouting" ? (project.opponentRoster || []) : roster} teamName={teamName}
         onBack={async () => { await refreshIndex(); setView("list"); }}
-        onFinishNewMatch={onFinishNewMatch} onFinishUpdateMatch={onFinishUpdateMatch} />
+        onFinishNewMatch={onFinishNewMatch} onFinishUpdateMatch={onFinishUpdateMatch} onEditMatchYoutube={onEditMatchYoutube} />
     );
   }
   return <CodingProjectList projectsIndex={projectsIndex} onOpen={openProject} onCreate={createProject} onImportFile={importExistingFile} onDelete={removeProject} loadError={loadError} scoutingTeamNames={scoutingTeamNames} />;
@@ -11869,7 +12077,7 @@ export default function App() {
             teamName={team.name}
             onImported={async (parsed, meta) => {
               const id = uid();
-              const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
+              const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", youtubeLink: meta.youtubeLink || "", youtubeSyncOffset: meta.youtubeSyncOffset || 0, plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
               await storeSet("match:" + id, record);
               // Demandé par l'utilisateur : une seule import (Coding) doit aussi alimenter
               // Rebound Contest et Screen Contest si le même fichier .SCTimeline contient ces
@@ -11879,7 +12087,7 @@ export default function App() {
               await syncContestSessionFromMatch("rebound_contest:", "rebound_contest_index", id, contestLabel, meta.date, parsed.reboundContestEvents);
               await syncContestSessionFromMatch("screen_contest:", "screen_contest_index", id, contestLabel, meta.date, parsed.screenContestEvents);
               if (parsed.fileDataUrl) await storeSet("match_file:" + id, { name: parsed.fileName || "match.xlsx", dataUrl: parsed.fileDataUrl });
-              const newIdx = [...matchesIndex, { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", playsCount: parsed.plays.length }]
+              const newIdx = [...matchesIndex, { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", youtubeLink: meta.youtubeLink || "", youtubeSyncOffset: meta.youtubeSyncOffset || 0, playsCount: parsed.plays.length }]
                 .sort((a, b) => a.date.localeCompare(b.date));
               await storeSet("match_index", newIdx);
               setMatchesIndex(newIdx);
@@ -11980,14 +12188,28 @@ export default function App() {
           <CodingTab
             roster={roster}
             teamName={team.name}
+            onEditMatchYoutube={async (id, changes) => {
+              // Même mécanisme que ImportTab.onEditMatch (générique, {...record, ...changes}) —
+              // repris ici tel quel pour que la fenêtre de code puisse aussi ajouter/corriger le
+              // lien YouTube d'un match déjà lié, sans dupliquer la logique d'édition complète.
+              const record = matches[id] || (await storeGet("match:" + id));
+              if (record) {
+                const updatedRecord = { ...record, ...changes };
+                await storeSet("match:" + id, updatedRecord);
+                setMatches(m => ({ ...m, [id]: updatedRecord }));
+              }
+              const newIdx = matchesIndex.map(m => m.id === id ? { ...m, ...changes } : m).sort((a, b) => a.date.localeCompare(b.date));
+              await storeSet("match_index", newIdx);
+              setMatchesIndex(newIdx);
+            }}
             onFinishNewMatch={async (parsed, meta) => {
               const id = uid();
-              const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
+              const record = { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", youtubeLink: meta.youtubeLink || "", youtubeSyncOffset: meta.youtubeSyncOffset || 0, plays: parsed.plays, onCourtPlays: parsed.onCourtPlays || [], onCourtIntervals: parsed.onCourtIntervals || [] };
               await storeSet("match:" + id, record);
               const contestLabel = [meta.date, meta.opponent].filter(Boolean).join(" — ") || id;
               await syncContestSessionFromMatch("rebound_contest:", "rebound_contest_index", id, contestLabel, meta.date, parsed.reboundContestEvents);
               await syncContestSessionFromMatch("screen_contest:", "screen_contest_index", id, contestLabel, meta.date, parsed.screenContestEvents);
-              const newIdx = [...matchesIndex, { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", playsCount: parsed.plays.length }]
+              const newIdx = [...matchesIndex, { id, date: meta.date, opponent: meta.opponent, season: currentSeason, matchType: meta.matchType || "", youtubeLink: meta.youtubeLink || "", youtubeSyncOffset: meta.youtubeSyncOffset || 0, playsCount: parsed.plays.length }]
                 .sort((a, b) => a.date.localeCompare(b.date));
               await storeSet("match_index", newIdx);
               setMatchesIndex(newIdx);
@@ -12111,6 +12333,7 @@ export default function App() {
             visibility={visibility}
             teamId={team.id}
             teamName={team.name}
+            matchesIndex={matchesIndex}
             initialSubtab={homeNav?.playerSubtab}
             onEditPlayer={editPlayer}
           />
@@ -12153,6 +12376,7 @@ export default function App() {
         {tab === "insights" && session.role === "coach" && (
           <InsightsTab roster={roster} team={team} allMatchOptions={allMatchOptions} venueByKey={venueByKey} resultByKey={resultByKey} />
         )}
+        {tab === "recruitment" && session.role === "coach" && <RecruitmentTab />}
         {tab === "backup" && session.role === "coach" && <BackupTab team={team} roster={roster} />}
         {tab === "settings" && session.role === "coach" && (
           <div>
@@ -12490,6 +12714,8 @@ function PendingDeletionsBox({ refreshKey }) {
 function AdminPanel({ onClose, teams, onTeamsChange }) {
   const [newTeamName, setNewTeamName] = useState("");
   const [newTeamLogo, setNewTeamLogo] = useState("");
+  const [newTeamDivision, setNewTeamDivision] = useState("manual");
+  const [newTeamSecondComp, setNewTeamSecondComp] = useState("none");
   const [confirmDeleteTeam, setConfirmDeleteTeam] = useState(null);
   const [expandedTeam, setExpandedTeam] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -12507,11 +12733,15 @@ function AdminPanel({ onClose, teams, onTeamsChange }) {
     if (!name) return;
     const id = name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || uid();
     const palette = [AMBER, TEAL, "#7C9CF2", "#C97BE0", "#E15A4E"];
-    const next = [...teams, { id, name, tagline: "", logo: newTeamLogo, logoBg: palette[teams.length % palette.length] }];
+    const next = [...teams, {
+      id, name, tagline: "", logo: newTeamLogo, logoBg: palette[teams.length % palette.length],
+      division: newTeamDivision === "manual" ? null : newTeamDivision,
+      secondCompetition: newTeamSecondComp === "none" ? null : newTeamSecondComp,
+    }];
     setBusy(true);
     await saveTeams(next);
     onTeamsChange(next);
-    setNewTeamName(""); setNewTeamLogo(""); setBusy(false);
+    setNewTeamName(""); setNewTeamLogo(""); setNewTeamDivision("manual"); setNewTeamSecondComp("none"); setBusy(false);
   }
 
   async function removeTeam(id) {
@@ -12559,6 +12789,25 @@ function AdminPanel({ onClose, teams, onTeamsChange }) {
             <input value={newTeamName} onChange={e => setNewTeamName(e.target.value)} placeholder="Team name" style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", flex: 1 }} />
             <button disabled={busy || !newTeamName.trim()} onClick={addTeam} style={{ ...btnPrimary, width: "auto", padding: "10px 18px" }}>Add</button>
           </div>
+          <div style={{ display: "flex", gap: 12, marginTop: 12, flexWrap: "wrap" }}>
+            <div style={{ flex: "1 1 220px" }}>
+              <label style={{ fontSize: 11.5, color: "#8B93A1", display: "block", marginBottom: 4 }}>Division</label>
+              <select value={newTeamDivision} onChange={e => setNewTeamDivision(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: "100%" }}>
+                {DIVISIONS.map(d => <option key={d.id} value={d.id}>{d.label}</option>)}
+              </select>
+            </div>
+            <div style={{ flex: "1 1 220px" }}>
+              <label style={{ fontSize: 11.5, color: "#8B93A1", display: "block", marginBottom: 4 }}>2e compétition (Coupe d'Europe)</label>
+              <select value={newTeamSecondComp} onChange={e => setNewTeamSecondComp(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: "100%" }}>
+                {SECOND_COMPETITIONS.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
+              </select>
+            </div>
+          </div>
+          {newTeamDivision !== "manual" && (
+            <div style={{ fontSize: 11.5, color: "#8B93A1", marginTop: 8 }}>
+              La synchro {divisionById(newTeamDivision).auto === "ffbb" ? "FFBB" : "LNB"} (scouting, stats, feuilles de match) sera activée automatiquement pour cette équipe.
+            </div>
+          )}
         </div>
 
         {teams.map(team => (
@@ -12572,6 +12821,7 @@ function AdminPanel({ onClose, teams, onTeamsChange }) {
             onCancelDelete={() => setConfirmDeleteTeam(null)}
             onConfirmDelete={() => removeTeam(team.id)}
             onUpdateLogo={(logo) => updateTeam(team.id, { logo })}
+            onUpdateDivision={(patch) => updateTeam(team.id, patch)}
             refreshKey={refreshKey}
           />
         ))}
@@ -12580,7 +12830,7 @@ function AdminPanel({ onClose, teams, onTeamsChange }) {
   );
 }
 
-function TeamAdminCard({ team, expanded, onToggle, confirmDelete, onAskDelete, onCancelDelete, onConfirmDelete, onUpdateLogo, refreshKey }) {
+function TeamAdminCard({ team, expanded, onToggle, confirmDelete, onAskDelete, onCancelDelete, onConfirmDelete, onUpdateLogo, onUpdateDivision, refreshKey }) {
   const [users, setUsers] = useState(null);
   const [lastSeen, setLastSeen] = useState({});
   const [notificationSubscribers, setNotificationSubscribers] = useState(new Set());
@@ -12673,6 +12923,25 @@ function TeamAdminCard({ team, expanded, onToggle, confirmDelete, onAskDelete, o
       {expanded && (
         <div style={{ padding: "0 16px 16px" }}>
           <div style={{ height: 1, background: LINE, marginBottom: 16 }} />
+
+          <div style={{ fontSize: 12.5, fontWeight: 700, color: "#8B93A1", textTransform: "uppercase", marginBottom: 8 }}>Division & compétitions</div>
+          <div style={{ display: "flex", gap: 12, marginBottom: 10, flexWrap: "wrap" }}>
+            <div style={{ flex: "1 1 220px" }}>
+              <label style={{ fontSize: 11.5, color: "#8B93A1", display: "block", marginBottom: 4 }}>Division</label>
+              <select value={team.division || "manual"} onChange={e => onUpdateDivision({ division: e.target.value === "manual" ? null : e.target.value })} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: "100%" }}>
+                {DIVISIONS.map(d => <option key={d.id} value={d.id}>{d.label}</option>)}
+              </select>
+            </div>
+            <div style={{ flex: "1 1 220px" }}>
+              <label style={{ fontSize: 11.5, color: "#8B93A1", display: "block", marginBottom: 4 }}>2e compétition (Coupe d'Europe)</label>
+              <select value={team.secondCompetition || "none"} onChange={e => onUpdateDivision({ secondCompetition: e.target.value === "none" ? null : e.target.value })} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: "100%" }}>
+                {SECOND_COMPETITIONS.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
+              </select>
+            </div>
+          </div>
+          <div style={{ fontSize: 11.5, color: "#8B93A1", marginBottom: 16 }}>
+            {team.division ? `Synchro ${divisionById(team.division).auto === "ffbb" ? "FFBB" : "LNB"} automatique activée pour cette équipe.` : "Pas de synchro automatique — équipe suivie manuellement."}
+          </div>
 
           <div style={{ fontSize: 12.5, fontWeight: 700, color: "#8B93A1", textTransform: "uppercase", marginBottom: 8 }}>Reset team access code</div>
           <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
@@ -13689,6 +13958,9 @@ function BottomTabBar({ tab, setTab, isCoach, visibility }) {
     // joueur, comparatifs par poste, points faibles équipe domicile/extérieur + type de match)
     // — coach uniquement, comme Import/Coding/Backup (pas de clé de visibilité joueur).
     ...(isCoach ? [{ id: "insights", label: "Insights", icon: TrendingUp }] : []),
+    // Demandé par l'utilisateur : onglet Recrutement (coach uniquement) — croise les stats
+    // individuelles de plusieurs divisions/compétitions pour chercher un profil remplaçant.
+    ...(isCoach ? [{ id: "recruitment", label: "Recruitment", icon: UserSearch }] : []),
     ...(isCoach ? [{ id: "backup", label: "Backup", icon: Download }] : []),
     // Settings existe maintenant aussi pour les joueurs — demandé par l'utilisateur, limité à
     // la couleur d'accent de l'interface (voir PlayerSettingsTab) ; le coach garde l'écran
@@ -15304,6 +15576,11 @@ function ImportTab({ roster, onImported, matchesIndex, onDeleteMatch, onEditMatc
   const [date, setDate] = useState(todayLocal());
   const [opponent, setOpponent] = useState("");
   const [matchType, setMatchType] = useState("");
+  // Demandé par l'utilisateur : lien YouTube optionnel (visionnage des clips sans importer la
+  // vidéo) + décalage de synchro optionnel (secondes entre 0:00 du timeline et le vrai début du
+  // match dans la vidéo YouTube). Les deux sont éditables plus tard (voir editYoutube* ci-dessous).
+  const [youtubeLink, setYoutubeLink] = useState("");
+  const [youtubeSyncOffset, setYoutubeSyncOffset] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [requestedIds, setRequestedIds] = useState(new Set());
@@ -15311,6 +15588,8 @@ function ImportTab({ roster, onImported, matchesIndex, onDeleteMatch, onEditMatc
   const [editDate, setEditDate] = useState("");
   const [editOpponent, setEditOpponent] = useState("");
   const [editMatchType, setEditMatchType] = useState("");
+  const [editYoutubeLink, setEditYoutubeLink] = useState("");
+  const [editYoutubeSyncOffset, setEditYoutubeSyncOffset] = useState("");
   const [replaceBusy, setReplaceBusy] = useState(false);
   const [replaceErr, setReplaceErr] = useState("");
   // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "ça finit par disparaître mais rien ne semble
@@ -15324,10 +15603,14 @@ function ImportTab({ roster, onImported, matchesIndex, onDeleteMatch, onEditMatc
 
   function startEdit(m) {
     setEditingId(m.id); setEditDate(m.date); setEditOpponent(m.opponent); setEditMatchType(m.matchType || "");
+    setEditYoutubeLink(m.youtubeLink || ""); setEditYoutubeSyncOffset(m.youtubeSyncOffset != null ? String(m.youtubeSyncOffset) : "");
     setReplaceErr(""); setReplaceSuccessCount(null);
   }
   async function confirmEdit() {
-    await onEditMatch(editingId, { date: editDate, opponent: editOpponent.trim(), matchType: editMatchType });
+    await onEditMatch(editingId, {
+      date: editDate, opponent: editOpponent.trim(), matchType: editMatchType,
+      youtubeLink: editYoutubeLink.trim(), youtubeSyncOffset: editYoutubeSyncOffset === "" ? 0 : (Number(editYoutubeSyncOffset) || 0),
+    });
     setEditingId(null);
   }
 
@@ -15392,9 +15675,12 @@ function ImportTab({ roster, onImported, matchesIndex, onDeleteMatch, onEditMatc
   async function confirmImport() {
     if (!opponent.trim()) { setFileErr("Enter the opponent before confirming."); return; }
     setBusy(true);
-    await onImported(preview, { date, opponent: opponent.trim(), matchType });
+    await onImported(preview, {
+      date, opponent: opponent.trim(), matchType,
+      youtubeLink: youtubeLink.trim(), youtubeSyncOffset: youtubeSyncOffset === "" ? 0 : (Number(youtubeSyncOffset) || 0),
+    });
     setBusy(false);
-    setPreview(null); setOpponent(""); setMatchType("");
+    setPreview(null); setOpponent(""); setMatchType(""); setYoutubeLink(""); setYoutubeSyncOffset("");
     if (fileRef.current) fileRef.current.value = "";
   }
 
@@ -15430,6 +15716,16 @@ function ImportTab({ roster, onImported, matchesIndex, onDeleteMatch, onEditMatc
           <div>
             <label style={labelStyle}>Match type</label>
             <MatchTypeSelect value={matchType} onChange={setMatchType} />
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
+          <div style={{ flex: 1, minWidth: 220 }}>
+            <label style={labelStyle}>YouTube link (optional)</label>
+            <input type="text" placeholder="https://youtube.com/watch?v=…" value={youtubeLink} onChange={e => setYoutubeLink(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit" }} />
+          </div>
+          <div>
+            <label style={labelStyle}>Sync offset (sec, optional)</label>
+            <input type="number" placeholder="0" value={youtubeSyncOffset} onChange={e => setYoutubeSyncOffset(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: 140 }} />
           </div>
         </div>
         <input ref={fileRef} type="file" accept=".dnk,.sctimeline,.SCTimeline" onChange={handleFile} style={{ color: "#8B93A1", fontSize: 13 }} />
@@ -15475,6 +15771,10 @@ function ImportTab({ roster, onImported, matchesIndex, onDeleteMatch, onEditMatc
                     <input type="date" value={editDate} onChange={e => setEditDate(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: 160 }} />
                     <input type="text" value={editOpponent} onChange={e => setEditOpponent(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", flex: 1, minWidth: 160 }} />
                     <MatchTypeSelect value={editMatchType} onChange={setEditMatchType} />
+                  </div>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                    <input type="text" placeholder="YouTube link (optional)" value={editYoutubeLink} onChange={e => setEditYoutubeLink(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", flex: 1, minWidth: 220 }} />
+                    <input type="number" placeholder="Sync offset (sec)" value={editYoutubeSyncOffset} onChange={e => setEditYoutubeSyncOffset(e.target.value)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: 160 }} />
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
                     <button onClick={confirmEdit} style={{ padding: "6px 14px", background: AMBER, border: "none", borderRadius: 6, color: "#1a1200", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 12 }}>Save</button>
@@ -16533,6 +16833,676 @@ function InsightsTab({ roster, team, allMatchOptions, venueByKey, resultByKey })
   );
 }
 
+// ============================================================================
+// RECRUTEMENT — demandé par l'utilisateur : onglet (coach uniquement) qui croise des stats
+// individuelles venant de plusieurs divisions/compétitions pour chercher un profil remplaçant,
+// plus un système de "Profils ressemblants" (distance statistique normalisée). Portée actuelle,
+// convenue avec l'utilisateur après vérification des CGU de plusieurs sites (voir conversation) :
+//  - NM1 (FFBB) : récupéré automatiquement (site officiel nm1.ffbb.com, déjà utilisé ailleurs
+//    dans l'appli) — effectif complet de la division.
+//  - EuroLeague / EuroCup : récupéré automatiquement via l'API publique du propre site
+//    euroleaguebasketball.com (endpoint confirmé manuellement, voir euroleague-players.js) —
+//    limité, pour l'instant, aux meilleurs joueurs par PIR (pas l'effectif complet de chaque club).
+//  - Toute autre division (NBA, G League, NCAA, Betclic ELITE, Elite 2, autres pays...) : pas de
+//    scraping automatique (CGU explicites, ou produit commercial du site concerné) — import manuel
+//    à la place. Les joueurs importés rejoignent le même vivier et le même moteur de similarité
+//    que les joueurs récupérés automatiquement.
+// ============================================================================
+
+function recruitAge(birth) {
+  // birth: "DD/MM/YYYY" ou "DD/MM/YY" (format FFBB) -> âge en années (à date du jour).
+  if (!birth) return null;
+  const m = String(birth).match(/^(\d{2})\/(\d{2})\/(\d{2,4})$/);
+  if (!m) return null;
+  let y = Number(m[3]); if (y < 100) y += y < 50 ? 2000 : 1900;
+  const d = new Date(y, Number(m[2]) - 1, Number(m[1]));
+  if (isNaN(d.getTime())) return null;
+  const now = new Date();
+  let age = now.getFullYear() - d.getFullYear();
+  if (now.getMonth() < d.getMonth() || (now.getMonth() === d.getMonth() && now.getDate() < d.getDate())) age--;
+  return age;
+}
+
+// Effectif complet NM1 (toutes les équipes, toutes poules) — réutilise les fonctions Netlify FFBB
+// déjà en place (ffbb-nm1-stats pour la liste des équipes, ffbb-nm1-roster pour effectif + stats +
+// profil physique de chaque joueur). Gardé 7 jours (coûteux à reconstruire : une requête par équipe).
+async function loadNm1RecruitmentPool(onProgress) {
+  let cached = null;
+  try { cached = await storeGet("recruitment_nm1_pool"); } catch { /* pas de cache */ }
+  if (cached && cached.players && cached.players.length && Date.now() - (cached.at || 0) < 7 * 24 * 3600 * 1000) return cached.players;
+  const statsRes = await fetch("/.netlify/functions/ffbb-nm1-stats");
+  if (!statsRes.ok) throw new Error("FFBB NM1 table unavailable (" + statsRes.status + ").");
+  const statsData = await statsRes.json();
+  const teamNames = (statsData.rows || []).map(r => r[1]).filter(Boolean); // colonne "EQUIPE"
+  if (!teamNames.length) throw new Error("No NM1 teams found.");
+  const out = [];
+  const queue = [...teamNames];
+  let done = 0;
+  await Promise.all([0, 1, 2].map(async () => {
+    while (queue.length) {
+      const tn = queue.shift();
+      try {
+        const r = await fetch("/.netlify/functions/ffbb-nm1-roster?team=" + encodeURIComponent(tn));
+        if (r.ok) {
+          const players = (await r.json()).players || [];
+          players.forEach(p => {
+            if (!p.stats || !p.stats.mj) return;
+            out.push({
+              id: "nm1:" + tn + ":" + p.name,
+              name: p.name, source: "NM1", sourceLabel: "NM1 (FFBB)", team: tn,
+              position: p.position || null, heightCm: p.height ? Number(p.height) : null, age: recruitAge(p.birth),
+              photo: p.photo || null, externalUrl: null,
+              stats: {
+                gp: p.stats.mj, min: p.stats.min, pts: p.stats.pts, reb: p.stats.reb, ast: p.stats.ast,
+                stl: p.stats.stl, tov: p.stats.tov, blk: p.stats.blk, eff: p.stats.eff,
+                twoMade: p.stats.r2, twoAtt: p.stats.t2, threeMade: p.stats.r3, threeAtt: p.stats.t3,
+                ftMade: p.stats.lfr, ftAtt: p.stats.lft,
+              },
+            });
+          });
+        }
+      } catch { /* équipe illisible : ignorée */ }
+      done++; if (onProgress) onProgress(done, teamNames.length);
+    }
+  }));
+  if (out.length) { try { await storeSet("recruitment_nm1_pool", { at: Date.now(), players: out }); } catch { /* cache facultatif */ } }
+  return out;
+}
+
+// EuroLeague / EuroCup — API publique du site officiel (voir commentaire en tête de section et
+// netlify/functions/euroleague-players.js). Gardé 7 jours.
+async function loadEuroleaguePool(comp, season) {
+  const cacheKey = "recruitment_" + comp + "_" + season;
+  let cached = null;
+  try { cached = await storeGet(cacheKey); } catch { /* pas de cache */ }
+  if (cached && cached.players && Date.now() - (cached.at || 0) < 7 * 24 * 3600 * 1000) return cached.players;
+  const r = await fetch(`/.netlify/functions/euroleague-players?comp=${comp}&season=${season}`);
+  if (!r.ok) throw new Error((comp === "eurocup" ? "EuroCup" : "EuroLeague") + " unavailable (" + r.status + ").");
+  const data = await r.json();
+  const label = data.competition + " " + season + "-" + String((Number(season) + 1) % 100).padStart(2, "0");
+  const out = (data.players || []).map(p => ({
+    id: comp + ":" + season + ":" + p.key,
+    name: p.name, source: data.competition, sourceLabel: label, team: p.club,
+    position: null, heightCm: null, age: null, photo: null, externalUrl: null,
+    stats: {
+      gp: Number(p.gp) || null, min: p.min || null, pts: Number(p.pts) || null,
+      reb: Number(p.tr) || null, ast: Number(p.ast) || null, stl: Number(p.stl) || null,
+      tov: Number(p.to) || null, blk: Number(p.blk) || null, eff: Number(p.pir) || null,
+      twoMade: Number(p.twoMade) || null, twoAtt: Number(p.twoAtt) || null,
+      threeMade: Number(p.threeMade) || null, threeAtt: Number(p.threeAtt) || null,
+      ftMade: Number(p.ftMade) || null, ftAtt: Number(p.ftAtt) || null,
+    },
+  }));
+  try { await storeSet(cacheKey, { at: Date.now(), players: out }); } catch { /* cache facultatif */ }
+  return out;
+}
+
+// Betclic ÉLITE / Élite 2 / Espoirs ÉLITE / Espoirs ÉLITE 2 — lus sur l'API officielle de la LNB
+// (api-prod.lnb.fr, voir netlify/functions/lnb-teams.js et lnb-team.js). La liste des clubs est
+// obtenue dynamiquement (pas de liste à maintenir à la main, contrairement aux autres sources).
+// Stats complètes (y compris interceptions/contres/ballons perdus, via le journal détaillé
+// "getPersonSeasonAdvanced" côté fonction Netlify).
+const LNB_COMPETITIONS = { "Betclic ÉLITE": 317, "Élite 2": 318, "Espoirs ÉLITE": 319, "Espoirs ÉLITE 2": 320 };
+async function loadLnbPool(divisionLabel, cacheKey) {
+  let cached = null;
+  try { cached = await storeGet(cacheKey); } catch { /* pas de cache */ }
+  if (cached && cached.players && cached.players.length && Date.now() - (cached.at || 0) < 7 * 24 * 3600 * 1000) return cached.players;
+  const competitionId = LNB_COMPETITIONS[divisionLabel];
+  const teamsRes = await fetch(`/.netlify/functions/lnb-teams?competition_external_id=${competitionId}`);
+  if (!teamsRes.ok) throw new Error(divisionLabel + " : liste des clubs indisponible (" + teamsRes.status + ").");
+  const teams = (await teamsRes.json()).teams || [];
+  if (!teams.length) throw new Error(divisionLabel + " : aucun club trouvé.");
+  const out = [];
+  await Promise.all(teams.map(async (t) => {
+    try {
+      const r = await fetch(`/.netlify/functions/lnb-team?team_external_id=${t.externalId}&competition_external_id=${competitionId}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      (data.players || []).forEach(p => {
+        if (!p.stats || !p.stats.mj) return;
+        out.push({
+          id: "lnb:" + competitionId + ":" + t.externalId + ":" + p.name,
+          name: p.name, source: divisionLabel, sourceLabel: divisionLabel, team: t.name,
+          position: p.position || null, heightCm: p.height ? Number(p.height) : null, age: p.age || null,
+          photo: p.photoUrl || null, externalUrl: null,
+          stats: {
+            gp: p.stats.mj, min: p.stats.min, pts: p.stats.pts, reb: p.stats.reb, ast: p.stats.ast,
+            stl: p.stats.stl, tov: p.stats.tov, blk: p.stats.blk, eff: p.stats.eff,
+            twoMade: p.stats.r2, twoAtt: p.stats.t2, threeMade: p.stats.r3, threeAtt: p.stats.t3,
+            ftMade: p.stats.lfr, ftAtt: p.stats.lft,
+          },
+        });
+      });
+    } catch { /* club illisible : ignoré */ }
+  }));
+  if (out.length) { try { await storeSet(cacheKey, { at: Date.now(), players: out }); } catch { /* cache facultatif */ } }
+  return out;
+}
+
+// Liga ACB (Espagne) — lue sur le site officiel acb.com (effectif + stats saison par joueur,
+// voir netlify/functions/acb-team.js). Les 18 clubs de la division, trouvés sur la page officielle
+// "équipes" du site (acb.com/es/liga/equipos).
+const ACB_TEAMS = [
+  { name: "Joventut Badalona", slug: "asisa-joventut-8" },
+  { name: "FC Barcelona", slug: "barca-2" },
+  { name: "Casademont Zaragoza", slug: "casademont-zaragoza-16" },
+  { name: "Bàsquet Girona", slug: "fiatc-girona-591" },
+  { name: "Hiopos Lleida", slug: "ilerna-lleida-658" },
+  { name: "Baxi Manresa", slug: "kidsandus-manresa-10" },
+  { name: "Baskonia", slug: "kosner-baskonia-3" },
+  { name: "La Laguna Tenerife", slug: "la-laguna-tenerife-28" },
+  { name: "Leyma Coruña", slug: "leyma-coruna-657" },
+  { name: "Obradoiro", slug: "monbus-obradoiro-57" },
+  { name: "MoraBanc Andorra", slug: "morabanc-andorra-22" },
+  { name: "Real Madrid", slug: "real-madrid-9" },
+  { name: "San Pablo Burgos", slug: "recoletas-salud-san-pablo-burgos-549" },
+  { name: "Río Breogán", slug: "rio-breogan-25" },
+  { name: "Bilbao Basket", slug: "surne-bilbao-4" },
+  { name: "UCAM Murcia", slug: "ucam-murcia-12" },
+  { name: "Unicaja Málaga", slug: "unicaja-14" },
+  { name: "Valencia Basket", slug: "valencia-basket-13" },
+];
+async function loadAcbPool() {
+  const cacheKey = "recruitment_acb";
+  let cached = null;
+  try { cached = await storeGet(cacheKey); } catch { /* pas de cache */ }
+  if (cached && cached.players && cached.players.length && Date.now() - (cached.at || 0) < 7 * 24 * 3600 * 1000) return cached.players;
+  const out = [];
+  await Promise.all(ACB_TEAMS.map(async (t) => {
+    try {
+      const r = await fetch(`/.netlify/functions/acb-team?slug=${encodeURIComponent(t.slug)}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      (data.players || []).forEach(p => {
+        if (!p.stats || !p.stats.mj) return;
+        out.push({
+          id: "acb:" + t.slug + ":" + p.id,
+          name: p.name, source: "ACB", sourceLabel: "Liga ACB (Espagne)", team: t.name,
+          position: p.position || null, heightCm: p.height || null, age: p.age || null,
+          photo: null, externalUrl: null,
+          stats: {
+            gp: p.stats.mj, pts: p.stats.pts, reb: p.stats.reb, ast: p.stats.ast,
+            stl: p.stats.stl, tov: p.stats.tov, blk: p.stats.blk, eff: p.stats.eff,
+            twoMade: p.stats.r2, twoAtt: p.stats.t2, threeMade: p.stats.r3, threeAtt: p.stats.t3,
+            ftMade: p.stats.lfr, ftAtt: p.stats.lft,
+          },
+        });
+      });
+    } catch { /* club illisible : ignoré */ }
+  }));
+  if (out.length) { try { await storeSet(cacheKey, { at: Date.now(), players: out }); } catch { /* cache facultatif */ } }
+  return out;
+}
+
+// LKL (Lituanie) — lue sur le site officiel lkl.lt (voir netlify/functions/lkl-team.js). Limite
+// connue : ~7 joueurs en vue par équipe (pas l'effectif complet à ce stade).
+const LKL_TEAMS = [
+  { name: "Žalgiris Kaunas", slug: "zalgiris" },
+  { name: "Rytas Vilnius", slug: "rytas" },
+  { name: "Neptūnas Klaipėda", slug: "neptunas" },
+  { name: "Lietkabelis Panevėžys", slug: "lietkabelis" },
+  { name: "Juventus Utena", slug: "juventus" },
+  { name: "Šiauliai", slug: "siauliai" },
+  { name: "Gargždai", slug: "gargzdai" },
+  { name: "Hipocredit", slug: "hipocredit" },
+  { name: "Nevėžis-Paskolų klubas", slug: "nevezis-paskolu-klubas" },
+  { name: "Tauragė", slug: "taurage" },
+];
+async function loadLklPool() {
+  const cacheKey = "recruitment_lkl";
+  let cached = null;
+  try { cached = await storeGet(cacheKey); } catch { /* pas de cache */ }
+  if (cached && cached.players && cached.players.length && Date.now() - (cached.at || 0) < 7 * 24 * 3600 * 1000) return cached.players;
+  const out = [];
+  await Promise.all(LKL_TEAMS.map(async (t) => {
+    try {
+      const r = await fetch(`/.netlify/functions/lkl-team?slug=${encodeURIComponent(t.slug)}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      (data.players || []).forEach(p => {
+        if (!p.stats || p.stats.pts == null) return;
+        out.push({
+          id: "lkl:" + t.slug + ":" + p.slug,
+          name: p.name, source: "LKL", sourceLabel: "LKL (Lituanie)", team: t.name,
+          position: p.position || null, heightCm: p.height || null, age: p.age || null,
+          photo: null, externalUrl: "https://lkl.lt/zaidejai/" + p.slug,
+          stats: { pts: p.stats.pts, reb: p.stats.reb, ast: p.stats.ast, eff: p.stats.eff },
+        });
+      });
+    } catch { /* club illisible : ignoré */ }
+  }));
+  if (out.length) { try { await storeSet(cacheKey, { at: Date.now(), players: out }); } catch { /* cache facultatif */ } }
+  return out;
+}
+
+// Stoiximan GBL (Grèce) — lue sur le site officiel esake.gr (voir netlify/functions/gbl-team.js).
+// Pas de robots.txt (404) et les "Όροι Χρήσης" n'interdisent pas l'extraction automatisée. Données
+// complètes : poste, taille, âge, nationalité + stats saison (dont contres, interceptions, pertes
+// de balle, rebonds offensifs/défensifs séparés).
+const GBL_TEAMS = [
+  { name: "ΑΕΚ", id: "00000010" },
+  { name: "ΑΡΗΣ", id: "00000005" },
+  { name: "VIKOS ΦALCONS", id: "0041ADCB" },
+  { name: "ΔΟΞΑ ΛΕΥΚΑΔΑΣ ELABET", id: "3CA10C07" },
+  { name: "ΗΡΑΚΛΗΣ", id: "00000011" },
+  { name: "ΚΑΡΔΙΤΣΑ ΙΑΠΩΝΙΚΗ", id: "B742845D" },
+  { name: "ΚΟΛΟΣΣΟΣ H HOTELS COLLECTION", id: "0000000A" },
+  { name: "ΜΑΡΟΥΣΙ", id: "0000000F" },
+  { name: "ΜΥΚΟΝΟΣ Betsson BC", id: "BB4B460F" },
+  { name: "ΟΛΥΜΠΙΑΚΟΣ", id: "00000002" },
+  { name: "ΠΑΝΑΘΗΝΑΪΚΟΣ AKTOR", id: "00000001" },
+  { name: "ΠΑΟΚ", id: "0000000C" },
+  { name: "ΠΕΡΙΣΤΕΡΙ Betsson", id: "0000000D" },
+  { name: "ΠΡΟΜΗΘΕΑΣ ΠΑΤΡΑΣ ΒΙΚΟΣ COLA", id: "2A25C696" },
+];
+async function loadGblPool() {
+  const cacheKey = "recruitment_gbl";
+  let cached = null;
+  try { cached = await storeGet(cacheKey); } catch { /* pas de cache */ }
+  if (cached && cached.players && cached.players.length && Date.now() - (cached.at || 0) < 7 * 24 * 3600 * 1000) return cached.players;
+  const out = [];
+  await Promise.all(GBL_TEAMS.map(async (t) => {
+    try {
+      const r = await fetch(`/.netlify/functions/gbl-team?id=${encodeURIComponent(t.id)}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      (data.players || []).forEach(p => {
+        if (!p.stats || p.stats.gp == null || p.stats.gp === 0) return;
+        out.push({
+          id: "gbl:" + t.id + ":" + p.id,
+          name: p.name, source: "GBL", sourceLabel: "Stoiximan GBL (Grèce)", team: t.name,
+          position: p.position || null, heightCm: p.height || null, age: p.age || null,
+          photo: null, externalUrl: "https://www.esake.gr/el/action/EsakeplayerView?idplayer=" + p.id,
+          stats: {
+            gp: p.stats.gp, pts: p.stats.pts, reb: p.stats.reb, ast: p.stats.ast,
+            stl: p.stats.stl, tov: p.stats.tov, blk: p.stats.blk,
+            twoMade: p.stats.twoMade, twoAtt: p.stats.twoAtt,
+            threeMade: p.stats.threeMade, threeAtt: p.stats.threeAtt,
+            ftMade: p.stats.ftMade, ftAtt: p.stats.ftAtt, eff: p.stats.eff,
+          },
+        });
+      });
+    } catch { /* club illisible : ignoré */ }
+  }));
+  if (out.length) { try { await storeSet(cacheKey, { at: Date.now(), players: out }); } catch { /* cache facultatif */ } }
+  return out;
+}
+
+// Import manuel (NBA, G League, NCAA, Betclic ELITE, Elite 2, autres pays...) — joueurs saisis à
+// la main par le coach (données qu'il consulte lui-même). Rejoint le même vivier que les sources
+// automatiques.
+async function loadManualRecruitmentPool() { return (await storeGet("recruitment_manual_pool")) || []; }
+async function saveManualRecruitmentPool(players) { await storeSet("recruitment_manual_pool", players); return players; }
+
+// --- Stats dérivées + moteur de similarité ("les 3" familles demandées par l'utilisateur : stats
+// de base, stats avancées, profil physique — poids égal entre familles, pour qu'aucune ne domine
+// juste parce qu'elle a plus de colonnes) -------------------------------------------------------
+function recruitDerived(st) {
+  if (!st) return {};
+  const fgMade = (st.twoMade || 0) + (st.threeMade || 0), fgAtt = (st.twoAtt || 0) + (st.threeAtt || 0);
+  const efg = fgAtt ? (fgMade + 0.5 * (st.threeMade || 0)) / fgAtt : null;
+  const ts = (st.pts && (fgAtt || st.ftAtt)) ? st.pts / (2 * (fgAtt + 0.44 * (st.ftAtt || 0))) : null;
+  const astTov = st.tov ? (st.ast || 0) / st.tov : (st.ast ?? null);
+  return { efgPct: efg, tsPct: ts, astTov };
+}
+const RECRUIT_BASE_KEYS = ["pts", "reb", "ast", "stl", "blk", "tov"];
+const RECRUIT_ADV_KEYS = ["efgPct", "tsPct", "astTov"];
+const RECRUIT_PHYS_KEYS = ["heightCm", "age"];
+function recruitFeatureStats(pool) {
+  const fstats = {};
+  const defs = [...RECRUIT_BASE_KEYS.map(k => ["stats", k]), ...RECRUIT_ADV_KEYS.map(k => ["derived", k]), ...RECRUIT_PHYS_KEYS.map(k => ["phys", k])];
+  defs.forEach(([group, key]) => {
+    const vals = pool.map(p => group === "stats" ? p.stats[key] : group === "derived" ? p.derived[key] : p[key]).filter(v => typeof v === "number" && !isNaN(v));
+    if (!vals.length) { fstats[group + "." + key] = null; return; }
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const variance = vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length;
+    fstats[group + "." + key] = { mean, sd: Math.sqrt(variance) || 1 };
+  });
+  return fstats;
+}
+function recruitZVector(player, fstats) {
+  const groups = { base: RECRUIT_BASE_KEYS.map(k => ["stats", k]), adv: RECRUIT_ADV_KEYS.map(k => ["derived", k]), phys: RECRUIT_PHYS_KEYS.map(k => ["phys", k]) };
+  const out = {};
+  Object.entries(groups).forEach(([gname, keys]) => {
+    const zs = keys.map(([group, key]) => {
+      const v = group === "stats" ? player.stats[key] : group === "derived" ? player.derived[key] : player[key];
+      const fs = fstats[group + "." + key];
+      if (typeof v !== "number" || isNaN(v) || !fs) return null;
+      return (v - fs.mean) / fs.sd;
+    }).filter(z => z !== null);
+    out[gname] = zs.length ? zs : null;
+  });
+  return out;
+}
+function recruitDistance(zA, zB) {
+  const groupDist = (a, b) => {
+    if (!a || !b) return null;
+    const n = Math.min(a.length, b.length);
+    if (!n) return null;
+    let sum = 0; for (let i = 0; i < n; i++) sum += (a[i] - b[i]) ** 2;
+    return Math.sqrt(sum / n);
+  };
+  const ds = ["base", "adv", "phys"].map(g => groupDist(zA[g], zB[g])).filter(d => d !== null);
+  if (!ds.length) return Infinity;
+  return ds.reduce((a, b) => a + b, 0) / ds.length;
+}
+function recruitSimilarPlayers(pool, player, n) {
+  const withDerived = pool.map(p => ({ ...p, derived: recruitDerived(p.stats) }));
+  const me = { ...player, derived: recruitDerived(player.stats) };
+  const fstats = recruitFeatureStats(withDerived);
+  const zMe = recruitZVector(me, fstats);
+  return withDerived
+    .filter(p => p.id !== player.id)
+    .map(p => ({ player: p, distance: recruitDistance(zMe, recruitZVector(p, fstats)) }))
+    .filter(x => isFinite(x.distance))
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, n || 8);
+}
+
+const RECRUIT_STAT_COLS = [
+  { key: "pts", label: "Pts" }, { key: "reb", label: "Reb" }, { key: "ast", label: "Pd" },
+  { key: "stl", label: "Int" }, { key: "blk", label: "Ct" }, { key: "tov", label: "BP" }, { key: "eff", label: "Éva" },
+];
+function fmt1(v) { return typeof v === "number" && !isNaN(v) ? v.toFixed(1) : "—"; }
+
+function RecruitmentPlayerCard({ player, onClick, selected }) {
+  return (
+    <button type="button" onClick={onClick} style={{
+      display: "flex", flexDirection: "column", gap: 4, textAlign: "left", width: "100%",
+      padding: "10px 12px", borderRadius: 10, border: `1px solid ${selected ? "#F2A93B" : LINE}`,
+      background: selected ? PANEL2 : PANEL, color: PAPER, cursor: "pointer", fontFamily: "inherit",
+    }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+        <span style={{ fontWeight: 700, fontSize: 13.5 }}>{player.name}</span>
+        <span style={{ fontSize: 11, color: "#F2A93B" }}>{player.sourceLabel}</span>
+      </div>
+      <div style={{ fontSize: 11.5, color: "#8B93A1" }}>
+        {player.team}{player.position ? " · " + player.position : ""}{player.heightCm ? " · " + player.heightCm + " cm" : ""}{player.age ? " · " + player.age + " ans" : ""}
+      </div>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 11.5, color: "#AEB5BF" }}>
+        {RECRUIT_STAT_COLS.map(c => <span key={c.key}>{c.label} {fmt1(player.stats[c.key])}</span>)}
+      </div>
+    </button>
+  );
+}
+
+function RecruitmentDetail({ player, pool }) {
+  const similar = useMemo(() => recruitSimilarPlayers(pool, player, 8), [pool, player]);
+  const d = recruitDerived(player.stats);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ border: `1px solid ${LINE}`, borderRadius: 12, padding: 16, background: PANEL }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 16 }}>{player.name}</div>
+            <div style={{ fontSize: 12.5, color: "#8B93A1", marginTop: 2 }}>
+              {player.sourceLabel} · {player.team}{player.position ? " · " + player.position : ""}
+              {player.heightCm ? " · " + player.heightCm + " cm" : ""}{player.age ? " · " + player.age + " ans" : ""}
+            </div>
+          </div>
+          {player.externalUrl && (
+            <a href={player.externalUrl} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: "#F2A93B" }}>Fiche externe ↗</a>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 14, fontSize: 13 }}>
+          {RECRUIT_STAT_COLS.map(c => (
+            <div key={c.key} style={{ minWidth: 54 }}>
+              <div style={{ color: "#5C6470", fontSize: 11 }}>{c.label}</div>
+              <div style={{ fontWeight: 700 }}>{fmt1(player.stats[c.key])}</div>
+            </div>
+          ))}
+          <div style={{ minWidth: 54 }}><div style={{ color: "#5C6470", fontSize: 11 }}>eFG%</div><div style={{ fontWeight: 700 }}>{d.efgPct != null ? (d.efgPct * 100).toFixed(1) + "%" : "—"}</div></div>
+          <div style={{ minWidth: 54 }}><div style={{ color: "#5C6470", fontSize: 11 }}>TS%</div><div style={{ fontWeight: 700 }}>{d.tsPct != null ? (d.tsPct * 100).toFixed(1) + "%" : "—"}</div></div>
+        </div>
+      </div>
+      <div>
+        <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>Profils ressemblants</div>
+        {!similar.length ? <EmptyState text="Pas assez de données comparables dans le vivier actuel." /> : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {similar.map(({ player: p, distance }) => (
+              <div key={p.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "8px 12px", borderRadius: 8, border: `1px solid ${LINE}` }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</div>
+                  <div style={{ fontSize: 11, color: "#8B93A1" }}>{p.sourceLabel} · {p.team}</div>
+                </div>
+                <div style={{ display: "flex", gap: 10, fontSize: 11.5, color: "#AEB5BF" }}>
+                  {RECRUIT_STAT_COLS.slice(0, 4).map(c => <span key={c.key}>{c.label} {fmt1(p.stats[c.key])}</span>)}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const RECRUIT_MANUAL_SOURCES = ["NBA", "G League", "NCAA", "Autre"];
+function RecruitmentManualForm({ onAdd }) {
+  const [open, setOpen] = useState(false);
+  const blank = { name: "", sourceLabel: RECRUIT_MANUAL_SOURCES[0], team: "", position: "", heightCm: "", age: "", externalUrl: "", gp: "", min: "", pts: "", reb: "", ast: "", stl: "", blk: "", tov: "", eff: "" };
+  const [f, setF] = useState(blank);
+  const set = (k) => (e) => setF(s => ({ ...s, [k]: e.target.value }));
+  const num = (v) => { const n = Number(String(v).replace(",", ".")); return v !== "" && !isNaN(n) ? n : null; };
+  const submit = () => {
+    if (!f.name.trim()) return;
+    onAdd({
+      id: "manual:" + Date.now() + ":" + Math.random(),
+      name: f.name.trim(), source: "Import", sourceLabel: f.sourceLabel, team: f.team.trim() || "—",
+      position: f.position.trim() || null, heightCm: num(f.heightCm), age: num(f.age),
+      photo: null, externalUrl: f.externalUrl.trim() || null,
+      stats: { gp: num(f.gp), min: num(f.min), pts: num(f.pts), reb: num(f.reb), ast: num(f.ast), stl: num(f.stl), blk: num(f.blk), tov: num(f.tov), eff: num(f.eff) },
+    });
+    setF(blank); setOpen(false);
+  };
+  const inputStyle = { padding: "7px 9px", borderRadius: 8, border: `1px solid ${LINE}`, background: PANEL2, color: PAPER, fontSize: 12.5, fontFamily: "inherit", width: "100%" };
+  if (!open) return (
+    <button type="button" onClick={() => setOpen(true)} style={{
+      padding: "8px 14px", borderRadius: 8, border: `1px solid ${LINE}`, background: "transparent", color: "#F2A93B", fontSize: 12.5, cursor: "pointer", fontFamily: "inherit",
+    }}>+ Ajouter un joueur (import manuel)</button>
+  );
+  return (
+    <div style={{ border: `1px solid ${LINE}`, borderRadius: 12, padding: 14, background: PANEL, display: "flex", flexDirection: "column", gap: 10 }}>
+      <div style={{ fontWeight: 700, fontSize: 13 }}>Ajouter un joueur (NBA, G League, NCAA, autre pays…)</div>
+      <div style={{ fontSize: 11.5, color: "#8B93A1" }}>À remplir avec des données que tu consultes toi-même (pas de récupération automatique pour ces sources).</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 8 }}>
+        <input style={inputStyle} placeholder="Nom *" value={f.name} onChange={set("name")} />
+        <select style={inputStyle} value={f.sourceLabel} onChange={set("sourceLabel")}>
+          {RECRUIT_MANUAL_SOURCES.map(s => <option key={s} value={s}>{s}</option>)}
+        </select>
+        <input style={inputStyle} placeholder="Équipe" value={f.team} onChange={set("team")} />
+        <input style={inputStyle} placeholder="Poste" value={f.position} onChange={set("position")} />
+        <input style={inputStyle} placeholder="Taille (cm)" value={f.heightCm} onChange={set("heightCm")} />
+        <input style={inputStyle} placeholder="Âge" value={f.age} onChange={set("age")} />
+        <input style={inputStyle} placeholder="Matchs" value={f.gp} onChange={set("gp")} />
+        <input style={inputStyle} placeholder="Min/match" value={f.min} onChange={set("min")} />
+        <input style={inputStyle} placeholder="Pts/match" value={f.pts} onChange={set("pts")} />
+        <input style={inputStyle} placeholder="Reb/match" value={f.reb} onChange={set("reb")} />
+        <input style={inputStyle} placeholder="Pd/match" value={f.ast} onChange={set("ast")} />
+        <input style={inputStyle} placeholder="Int/match" value={f.stl} onChange={set("stl")} />
+        <input style={inputStyle} placeholder="Ct/match" value={f.blk} onChange={set("blk")} />
+        <input style={inputStyle} placeholder="BP/match" value={f.tov} onChange={set("tov")} />
+        <input style={inputStyle} placeholder="Éva/match" value={f.eff} onChange={set("eff")} />
+        <input style={{ ...inputStyle, gridColumn: "span 2" }} placeholder="Lien fiche externe (instat, etc.)" value={f.externalUrl} onChange={set("externalUrl")} />
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button type="button" onClick={submit} style={{ padding: "8px 14px", borderRadius: 8, border: "none", background: "#F2A93B", color: "#1A1E24", fontWeight: 700, fontSize: 12.5, cursor: "pointer", fontFamily: "inherit" }}>Ajouter au vivier</button>
+        <button type="button" onClick={() => { setF(blank); setOpen(false); }} style={{ padding: "8px 14px", borderRadius: 8, border: `1px solid ${LINE}`, background: "transparent", color: "#8B93A1", fontSize: 12.5, cursor: "pointer", fontFamily: "inherit" }}>Annuler</button>
+      </div>
+    </div>
+  );
+}
+
+function RecruitmentTab() {
+  const [nm1Pool, setNm1Pool] = useState([]);
+  const [euroPool, setEuroPool] = useState([]);
+  const [betclicPool, setBetclicPool] = useState([]);
+  const [elite2Pool, setElite2Pool] = useState([]);
+  const [espoirsPool, setEspoirsPool] = useState([]);
+  const [espoirs2Pool, setEspoirs2Pool] = useState([]);
+  const [acbPool, setAcbPool] = useState([]);
+  const [lklPool, setLklPool] = useState([]);
+  const [gblPool, setGblPool] = useState([]);
+  const [manualPool, setManualPool] = useState([]);
+  const [loadingSrc, setLoadingSrc] = useState(null); // "nm1" | "euroleague" | "eurocup" | "betclic" | "elite2" | "espoirs" | "espoirs2" | "acb" | "lkl" | "gbl" | null
+  const [progress, setProgress] = useState(null);
+  const [error, setError] = useState(null);
+  const [search, setSearch] = useState("");
+  const [positionFilter, setPositionFilter] = useState("all");
+  const [sourceFilter, setSourceFilter] = useState("all");
+  const [sortKey, setSortKey] = useState("pts");
+  const [selected, setSelected] = useState(null);
+
+  useEffect(() => {
+    loadManualRecruitmentPool().then(setManualPool).catch(() => setManualPool([]));
+    try { storeGet("recruitment_nm1_pool").then(c => { if (c && c.players) setNm1Pool(c.players); }); } catch { /* rien en cache */ }
+    try { storeGet("recruitment_betclic_elite").then(c => { if (c && c.players) setBetclicPool(c.players); }); } catch { /* rien en cache */ }
+    try { storeGet("recruitment_elite2").then(c => { if (c && c.players) setElite2Pool(c.players); }); } catch { /* rien en cache */ }
+    try { storeGet("recruitment_espoirs_elite").then(c => { if (c && c.players) setEspoirsPool(c.players); }); } catch { /* rien en cache */ }
+    try { storeGet("recruitment_espoirs_elite2").then(c => { if (c && c.players) setEspoirs2Pool(c.players); }); } catch { /* rien en cache */ }
+    try { storeGet("recruitment_acb").then(c => { if (c && c.players) setAcbPool(c.players); }); } catch { /* rien en cache */ }
+    try { storeGet("recruitment_lkl").then(c => { if (c && c.players) setLklPool(c.players); }); } catch { /* rien en cache */ }
+    try { storeGet("recruitment_gbl").then(c => { if (c && c.players) setGblPool(c.players); }); } catch { /* rien en cache */ }
+  }, []);
+
+  const pool = useMemo(() => [...nm1Pool, ...euroPool, ...betclicPool, ...elite2Pool, ...espoirsPool, ...espoirs2Pool, ...acbPool, ...lklPool, ...gblPool, ...manualPool],
+    [nm1Pool, euroPool, betclicPool, elite2Pool, espoirsPool, espoirs2Pool, acbPool, lklPool, gblPool, manualPool]);
+  const sources = useMemo(() => Array.from(new Set(pool.map(p => p.sourceLabel))).sort(), [pool]);
+  const positions = useMemo(() => Array.from(new Set(pool.map(p => p.position).filter(Boolean))).sort(), [pool]);
+
+  const filtered = useMemo(() => {
+    let list = pool;
+    if (search.trim()) { const s = normTag(search); list = list.filter(p => normTag(p.name).includes(s) || normTag(p.team).includes(s)); }
+    if (positionFilter !== "all") list = list.filter(p => p.position === positionFilter);
+    if (sourceFilter !== "all") list = list.filter(p => p.sourceLabel === sourceFilter);
+    return [...list].sort((a, b) => (b.stats[sortKey] ?? -Infinity) - (a.stats[sortKey] ?? -Infinity));
+  }, [pool, search, positionFilter, sourceFilter, sortKey]);
+
+  async function runLoad(src) {
+    setLoadingSrc(src); setError(null); setProgress(null);
+    try {
+      if (src === "nm1") {
+        const players = await loadNm1RecruitmentPool((d, t) => setProgress({ done: d, total: t }));
+        setNm1Pool(players);
+      } else if (src === "euroleague") {
+        const players = await loadEuroleaguePool("euroleague", "2025");
+        setEuroPool(p => [...p.filter(x => x.source !== "EuroLeague"), ...players]);
+      } else if (src === "eurocup") {
+        const players = await loadEuroleaguePool("eurocup", "2025");
+        setEuroPool(p => [...p.filter(x => x.source !== "EuroCup"), ...players]);
+      } else if (src === "betclic") {
+        const players = await loadLnbPool("Betclic ÉLITE", "recruitment_betclic_elite");
+        setBetclicPool(players);
+      } else if (src === "elite2") {
+        const players = await loadLnbPool("Élite 2", "recruitment_elite2");
+        setElite2Pool(players);
+      } else if (src === "espoirs") {
+        const players = await loadLnbPool("Espoirs ÉLITE", "recruitment_espoirs_elite");
+        setEspoirsPool(players);
+      } else if (src === "espoirs2") {
+        const players = await loadLnbPool("Espoirs ÉLITE 2", "recruitment_espoirs_elite2");
+        setEspoirs2Pool(players);
+      } else if (src === "acb") {
+        const players = await loadAcbPool();
+        setAcbPool(players);
+      } else if (src === "lkl") {
+        const players = await loadLklPool();
+        setLklPool(players);
+      } else if (src === "gbl") {
+        const players = await loadGblPool();
+        setGblPool(players);
+      }
+    } catch (e) { setError(String(e.message || e)); }
+    setLoadingSrc(null); setProgress(null);
+  }
+  async function addManual(p) {
+    const next = [...manualPool, p];
+    setManualPool(next);
+    try { await saveManualRecruitmentPool(next); } catch { /* best effort */ }
+  }
+
+  const selectStyle = { padding: "7px 9px", borderRadius: 8, border: `1px solid ${LINE}`, background: PANEL2, color: PAPER, fontSize: 12.5, fontFamily: "inherit" };
+  const btn = (active) => ({ padding: "8px 14px", borderRadius: 8, border: `1px solid ${LINE}`, background: active ? PANEL2 : "transparent", color: active ? "#F2A93B" : "#AEB5BF", fontSize: 12.5, cursor: "pointer", fontFamily: "inherit" });
+
+  return (
+    <div>
+      <SectionTitle eyebrow="Recrutement" title="Chercher un profil remplaçant" />
+      <div style={{ fontSize: 13, color: "#8B93A1", marginBottom: 16, maxWidth: 760 }}>
+        Croise les stats individuelles de plusieurs divisions pour trouver un profil statistique proche de ce que tu
+        cherches. NM1, EuroLeague/EuroCup, Betclic ÉLITE, Élite 2, Espoirs ÉLITE, Espoirs ÉLITE 2, Liga ACB
+        (Espagne), LKL (Lituanie) et Stoiximan GBL (Grèce) sont récupérés automatiquement (sources officielles) ;
+        les autres divisions (NBA, G League, NCAA, Italie, Allemagne, autres pays…) s'ajoutent par import manuel
+        ci-dessous.
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("nm1")} style={btn(nm1Pool.length > 0)}>
+          {loadingSrc === "nm1" ? `Chargement NM1… ${progress ? `${progress.done}/${progress.total}` : ""}` : `Charger NM1${nm1Pool.length ? ` (${nm1Pool.length})` : ""}`}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("euroleague")} style={btn(euroPool.some(p => p.source === "EuroLeague"))}>
+          {loadingSrc === "euroleague" ? "Chargement EuroLeague…" : "Charger EuroLeague"}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("eurocup")} style={btn(euroPool.some(p => p.source === "EuroCup"))}>
+          {loadingSrc === "eurocup" ? "Chargement EuroCup…" : "Charger EuroCup"}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("betclic")} style={btn(betclicPool.length > 0)}>
+          {loadingSrc === "betclic" ? "Chargement Betclic ÉLITE…" : `Charger Betclic ÉLITE${betclicPool.length ? ` (${betclicPool.length})` : ""}`}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("elite2")} style={btn(elite2Pool.length > 0)}>
+          {loadingSrc === "elite2" ? "Chargement Élite 2…" : `Charger Élite 2${elite2Pool.length ? ` (${elite2Pool.length})` : ""}`}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("espoirs")} style={btn(espoirsPool.length > 0)}>
+          {loadingSrc === "espoirs" ? "Chargement Espoirs ÉLITE…" : `Charger Espoirs ÉLITE${espoirsPool.length ? ` (${espoirsPool.length})` : ""}`}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("espoirs2")} style={btn(espoirs2Pool.length > 0)}>
+          {loadingSrc === "espoirs2" ? "Chargement Espoirs ÉLITE 2…" : `Charger Espoirs ÉLITE 2${espoirs2Pool.length ? ` (${espoirs2Pool.length})` : ""}`}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("acb")} style={btn(acbPool.length > 0)}>
+          {loadingSrc === "acb" ? "Chargement Liga ACB…" : `Charger Liga ACB (Espagne)${acbPool.length ? ` (${acbPool.length})` : ` (${ACB_TEAMS.length} clubs)`}`}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("lkl")} style={btn(lklPool.length > 0)}>
+          {loadingSrc === "lkl" ? "Chargement LKL…" : `Charger LKL (Lituanie)${lklPool.length ? ` (${lklPool.length})` : ` (${LKL_TEAMS.length} clubs)`}`}
+        </button>
+        <button type="button" disabled={!!loadingSrc} onClick={() => runLoad("gbl")} style={btn(gblPool.length > 0)}>
+          {loadingSrc === "gbl" ? "Chargement GBL…" : `Charger Stoiximan GBL (Grèce)${gblPool.length ? ` (${gblPool.length})` : ` (${GBL_TEAMS.length} clubs)`}`}
+        </button>
+      </div>
+      {error && <div style={{ color: "#E15A4E", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+      <RecruitmentManualForm onAdd={addManual} />
+      {!pool.length ? (
+        <div style={{ marginTop: 20 }}><EmptyState text="Charge au moins une source ci-dessus (ou ajoute un joueur manuellement) pour commencer." /></div>
+      ) : (
+        <div style={{ display: "flex", gap: 24, alignItems: "flex-start", flexWrap: "wrap", marginTop: 20 }}>
+          <div style={{ flex: "1 1 360px", minWidth: 300 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+              <input style={{ ...selectStyle, flex: "1 1 160px" }} placeholder="Chercher un nom ou une équipe…" value={search} onChange={e => setSearch(e.target.value)} />
+              <select style={selectStyle} value={positionFilter} onChange={e => setPositionFilter(e.target.value)}>
+                <option value="all">Tous postes</option>
+                {positions.map(p => <option key={p} value={p}>{p}</option>)}
+              </select>
+              <select style={selectStyle} value={sourceFilter} onChange={e => setSourceFilter(e.target.value)}>
+                <option value="all">Toutes sources</option>
+                {sources.map(s => <option key={s} value={s}>{s}</option>)}
+              </select>
+              <select style={selectStyle} value={sortKey} onChange={e => setSortKey(e.target.value)}>
+                {RECRUIT_STAT_COLS.map(c => <option key={c.key} value={c.key}>Trier : {c.label}</option>)}
+              </select>
+            </div>
+            <div style={{ fontSize: 11.5, color: "#5C6470", marginBottom: 8 }}>{filtered.length} joueur(s)</div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 640, overflowY: "auto" }}>
+              {filtered.slice(0, 200).map(p => (
+                <RecruitmentPlayerCard key={p.id} player={p} selected={selected && selected.id === p.id} onClick={() => setSelected(p)} />
+              ))}
+            </div>
+          </div>
+          <div style={{ flex: "1 1 420px", minWidth: 320 }}>
+            {selected ? <RecruitmentDetail player={selected} pool={pool} /> : <EmptyState text="Choisis un joueur à gauche pour voir sa fiche et ses profils ressemblants." />}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Rapport imprimable (utilisé par le bouton "Export PDF" via l'impression navigateur —
 // aucune librairie PDF n'est disponible dans cet environnement, donc on passe par
 // window.print() avec une mise en page dédiée).
@@ -16694,7 +17664,7 @@ function PlayerPrintReport({ playerName, position, off, def, onCourtPlays, box, 
   );
 }
 
-function PlayerDetail({ playerName, allPlays, allOnCourtPlays, allOnCourtIntervals, roster, onBack, isCoach, matchFilter, visibility, teamId, teamName, initialSubtab, onEditPlayer }) {
+function PlayerDetail({ playerName, allPlays, allOnCourtPlays, allOnCourtIntervals, roster, onBack, isCoach, matchFilter, visibility, teamId, teamName, matchesIndex, initialSubtab, onEditPlayer }) {
   const v = (visibility || DEFAULT_VISIBILITY);
   const pd = v.playerDetail || DEFAULT_VISIBILITY.playerDetail;
   const plays = allPlays.filter(p => p.player === playerName);
@@ -16935,7 +17905,7 @@ function PlayerDetail({ playerName, allPlays, allOnCourtPlays, allOnCourtInterva
               </>
             )}
 
-            <OffenseDefenseBreakdown off={off} def={def} onCourtPlays={onCourtPlaysForPlayer} enableClipExport detailTables={false} enableHandFilter context="players" showShotTime={false} />
+            <OffenseDefenseBreakdown off={off} def={def} onCourtPlays={onCourtPlaysForPlayer} enableClipExport detailTables={false} enableHandFilter context="players" showShotTime={false} resolveYoutubeInfo={matchYoutubeResolver(matchesIndex)} />
           </>
         )}
 
@@ -16960,6 +17930,7 @@ function PlayerDetail({ playerName, allPlays, allOnCourtPlays, allOnCourtInterva
           onClose={() => setShowClipsModal(false)}
           category="player"
           notesScope={playerName}
+          resolveYoutubeInfo={matchYoutubeResolver(matchesIndex)}
         />
       )}
       {showOnCourtModal && (
@@ -27533,7 +28504,7 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
                 />
               )}
               {playerOff.length + playerDef.length > 0
-                ? <OffenseDefenseBreakdown off={playerOff} def={playerDef} categories={categories} enableClipExport clipGrouping={clipGrouping} detailTables={false} enableHandFilter context="players" />
+                ? <OffenseDefenseBreakdown off={playerOff} def={playerDef} categories={categories} enableClipExport clipGrouping={clipGrouping} resolveYoutubeInfo={resolveObservationYoutube} detailTables={false} enableHandFilter context="players" />
                 : <EmptyState text="No tagged action for this player in the observation yet." />}
             </div>
           </div>
@@ -27547,6 +28518,7 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
           plays={roleClipModal.plays}
           onClose={() => setRoleClipModal(null)}
           grouping={clipGrouping}
+          resolveYoutubeInfo={resolveObservationYoutube}
           category="player"
         />
       )}
@@ -27601,6 +28573,13 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
     missingTimestampHint: 'use "Replace" in the files list above to swap {article} import for a .dnk project and include {pronoun}.',
     scopeNote: "this observed team's imported files.",
   };
+  // Demandé par l'utilisateur : visionner les clips via le lien YouTube enregistré pour CET
+  // import précis (voir sendToScoutingObservation → imports[].youtubeLink), sans avoir à
+  // importer la vidéo — transmis à ClipExportModal via resolveYoutubeInfo (clé = importId).
+  function resolveObservationYoutube(importId) {
+    const imp = importInfoById.get(importId);
+    return imp && imp.youtubeLink ? { link: imp.youtubeLink, offset: imp.youtubeSyncOffset || 0 } : null;
+  }
 
   async function toggleImportIncluded(importId) {
     await onChangeTeam({ ...team, imports: imports.map(imp => imp.id === importId ? { ...imp, excluded: !imp.excluded } : imp) });
@@ -27701,6 +28680,7 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
           off={off} def={def} categories={categories}
           enableClipExport
           clipGrouping={clipGrouping}
+          resolveYoutubeInfo={resolveObservationYoutube}
           topContent={<ObservationPlayerStrip players={scoutingPlayers} off={off} def={def} isCoach={isCoach} categories={categories} clipGrouping={clipGrouping} teamName={teamName} />}
           detailTables={false}
           context="team"
@@ -32143,7 +33123,7 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
         )
       )}
 
-      {subtab === "collectif" && (isCoach || v.teamPlay) && <OffenseDefenseBreakdown off={teamOff} def={teamDef} detailTables={false} enableClipExport enableDefenseTypeFilter context="team" showShotTime={false} />}
+      {subtab === "collectif" && (isCoach || v.teamPlay) && <OffenseDefenseBreakdown off={teamOff} def={teamDef} detailTables={false} enableClipExport enableDefenseTypeFilter context="team" showShotTime={false} resolveYoutubeInfo={matchYoutubeResolver(matchesIndex)} />}
 
       {subtab === "avance" && (isCoach || v.advanced) && (
         <>
