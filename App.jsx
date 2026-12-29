@@ -28880,6 +28880,26 @@ function observationIncludedPlays(team) {
   return (team?.plays || []).filter(p => !excluded.has(p.importId));
 }
 
+// Lien YouTube d'un fichier importé dans Observation : permet de voir ses clips sans ajouter la vidéo.
+function ImportYoutubeFields({ imp, onSave }) {
+  const [link, setLink] = useState(imp.youtubeLink || "");
+  const [offset, setOffset] = useState(imp.youtubeSyncOffset ? String(imp.youtubeSyncOffset) : "");
+  const clean = link.trim();
+  const invalid = !!clean && !extractYouTubeVideoId(clean);
+  const dirty = clean !== (imp.youtubeLink || "") || (Number(offset) || 0) !== (imp.youtubeSyncOffset || 0);
+  const field = { background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 7, color: PAPER, fontSize: 12.5, padding: "6px 9px", fontFamily: "inherit" };
+  return (
+    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
+      <input placeholder="YouTube link (optional)" value={link} onChange={e => setLink(e.target.value)} style={{ ...field, flex: 1, minWidth: 220 }} />
+      <input placeholder="Sync offset (sec)" type="number" value={offset} onChange={e => setOffset(e.target.value)} style={{ ...field, width: 140 }} />
+      {dirty
+        ? <button type="button" disabled={invalid} onClick={() => onSave({ youtubeLink: clean, youtubeSyncOffset: Number(offset) || 0 })} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: invalid ? 0.5 : 1 }}>Save link</button>
+        : clean && <span style={{ fontSize: 11.5, color: TEAL }}>✓ Saved</span>}
+      {invalid && <span style={{ fontSize: 11.5, color: RED }}>Invalid YouTube link.</span>}
+    </div>
+  );
+}
+
 function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
   const scoutingPlayers = useObservationScoutingPlayers(teamName);
   const [replacingImportId, setReplacingImportId] = useState(null);
@@ -28999,6 +29019,7 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
                   )
                 )}
               </div>
+              {isCoach && <ImportYoutubeFields imp={imp} onSave={fields => onChangeTeam({ ...team, imports: imports.map(x => x.id === imp.id ? { ...x, ...fields } : x) })} />}
               {isCoach && replacingImportId === imp.id && (
                 <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${LINE}` }}>
                   <label style={labelStyle}>Replace with a new .dnk / .SCTimeline file</label>
