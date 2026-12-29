@@ -1,5 +1,6 @@
 // Fonction Netlify — LiveStats (FIBA / Genius Sports) des matchs NM1, lues via le lien présent sur chaque match du calendrier FFBB.
 //  • GET ?team=Vitré        -> { games: [{ live, home, away, dm }] }  (matchs JOUÉS de l'équipe ; "live" = identifiant LiveStats)
+//  • GET ?comp=cdf&team=Vitré -> idem pour la Coupe de France masculine (coupedefrance.ffbb.com, même gabarit)
 //  • GET ?live=<id>         -> { teams: {1:{name,starters,names}, 2:{...}}, ev: [[t, actionNumber, tno, shirt, type, sub, s1, s2, previousAction]], shots: [[tno, shirt, made, x, y]] }
 //    t = secondes écoulées depuis le début du match (temps réglementaire 0-2400, prolongations ensuite), trié.
 //    shots : un élément par tir à 2 ou 3 pts (hors lancers francs), pour la carte de tir par zone.
@@ -9,6 +10,7 @@
 //    coordonnées physiques réelles et changent donc de côté entre les périodes 1-2 et 3-4, comme au vrai jeu.
 // Le navigateur ne peut pas lire data.json directement (pas de CORS) : cette fonction sert de relais.
 const ROOT = "https://nm1.ffbb.com";
+const CDF_CALENDAR = "https://coupedefrance.ffbb.com/masculin/calendrier";
 const LIVE = "https://fibalivestats.dcd.shared.geniussports.com";
 // UA "HoopTrack/1.0" OK pour nm1.ffbb.com, mais geniussports.com bloque (403) les clients non-navigateur :
 // on se fait passer pour un vrai navigateur + Referer sur la page LiveStats concernée (confirmé le 05/11/2026 :
@@ -33,7 +35,7 @@ function parseGames(html) {
     const live = (li.match(/href="https?:\/\/fibalivestats[^"]*\/u\/FFBB\/(\d+)\/?"/) || [])[1];
     const title = (li.match(/<a class="header__game__link"[^>]*title="([^"]*)"/) || [])[1];
     if (!live || !title) continue;
-    const scores = [...li.matchAll(/<span class="team__score[^"]*">\s*([^<]*?)\s*<\/span>/g)].map(x => x[1].trim());
+    const scores = [...li.matchAll(/<span class="team__score[^"]*">\s*(\d+)/g)].map(x => x[1].trim());
     if (!/^\d+$/.test(scores[0] || "")) continue; // pas encore joué
     const [home, away] = dec(title).split(/\s+vs\s+/);
     const dm = (li.match(/(\d{2})\/(\d{2})/) || [])[0] || null;
@@ -48,7 +50,7 @@ export const handler = async (event) => {
     const q = event.queryStringParameters || {};
     if (q.team) {
       const key = norm(q.team);
-      const games = parseGames(await getText(ROOT + "/saison-reguliere/calendrier"))
+      const games = parseGames(await getText(q.comp === "cdf" ? CDF_CALENDAR : ROOT + "/saison-reguliere/calendrier"))
         .filter(g => norm(g.home).includes(key) || norm(g.away).includes(key) || key.includes(norm(g.home)) || key.includes(norm(g.away)));
       return { statusCode: 200, headers, body: JSON.stringify({ games }) };
     }
