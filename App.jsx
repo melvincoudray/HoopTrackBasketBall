@@ -2857,141 +2857,147 @@ function PlayContextPanel({ sections, onDrillTag }) {
   );
 }
 
-// Demandé par l'utilisateur : visionner des clips (PnR, playtypes…) directement depuis le lien
-// YouTube enregistré pour ce match/cet import — SANS importer ni couper la vidéo — quand aucun
-// fichier local n'a été choisi pour ce lot. Un seul lecteur YouTube partagé pour tous les clips
-// de ce lot : on "seekTo" le début du clip (décalage de synchro du match appliqué), on arrête à
-// la fin (lecture auto optionnelle vers le clip suivant), et la barre de progression n'affiche
-// QUE la portion du clip (pas la vidéo entière) — même logique que la démo validée par l'utilisateur.
-function YoutubeClipViewer({ videoId, clips, label }) {
+// Demandé par l'utilisateur : visionner les clips via YouTube (sans importer la vidéo) EN UN SEUL
+// bloc (modes Precise/Fast cut) : un lecteur unique enchaîne tous les clips, y compris d'une vidéo
+// à l'autre. La barre ne couvre que la durée des clips, jamais le match entier (controls: 0).
+function fmtClipTime(s) { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
+function ClipSeekBar({ elapsed, total, onSeek }) {
+  const pct = Math.min(100, Math.max(0, (elapsed / total) * 100));
+  const seek = e => {
+    const r = e.currentTarget.getBoundingClientRect();
+    onSeek(Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1) * total);
+  };
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <span style={{ fontSize: 11, color: "#8B93A1", minWidth: 30, textAlign: "center" }}>{fmtClipTime(elapsed)}</span>
+      <div onClick={seek} style={{ position: "relative", flex: 1, height: 6, background: LINE, borderRadius: 4, cursor: "pointer" }}>
+        <div style={{ position: "absolute", top: 0, left: 0, bottom: 0, width: pct + "%", background: AMBER, borderRadius: 4, pointerEvents: "none" }} />
+        <div style={{ position: "absolute", top: "50%", left: pct + "%", width: 12, height: 12, background: AMBER, borderRadius: "50%", transform: "translate(-50%,-50%)", pointerEvents: "none" }} />
+      </div>
+      <span style={{ fontSize: 11, color: "#8B93A1", minWidth: 30, textAlign: "center" }}>{fmtClipTime(total)}</span>
+    </div>
+  );
+}
+function YoutubeClipViewer({ clips }) {
   const containerRef = useRef(null);
+  const frameRef = useRef(null);
   const playerRef = useRef(null);
-  const pollRef = useRef(null);
-  const [index, setIndex] = useState(0);
-  const [autoAdvance, setAutoAdvance] = useState(false);
-  const [playing, setPlaying] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
-  const [ready, setReady] = useState(false);
-  const [loadError, setLoadError] = useState("");
-  const draggingRef = useRef(false);
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
   const indexRef = useRef(0);
-  indexRef.current = index;
-  const autoAdvanceRef = useRef(false);
-  autoAdvanceRef.current = autoAdvance;
+  const videoRef = useRef(clips[0].videoId);
+  // Après un saut, getCurrentTime() renvoie encore l'ancienne position pendant un instant : on
+  // l'ignore tant que le lecteur n'est pas arrivé dans le clip visé (sinon le clip serait sauté).
+  const pendingRef = useRef(null);
+  const [index, setIndex] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(true);
+  const [ready, setReady] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [loadError, setLoadError] = useState("");
+  const durations = clips.map(c => Math.max(0.01, c.end - c.start));
+  const total = durations.reduce((a, b) => a + b, 0);
+  const before = durations.slice(0, index).reduce((a, b) => a + b, 0);
+
+  function goTo(i, offset = 0) {
+    const c = clipsRef.current[i];
+    const p = playerRef.current;
+    if (!c || !p || !p.seekTo) return;
+    indexRef.current = i;
+    setIndex(i);
+    setElapsed(offset);
+    pendingRef.current = { since: Date.now() };
+    try {
+      if (videoRef.current !== c.videoId) { videoRef.current = c.videoId; p.loadVideoById({ videoId: c.videoId, startSeconds: c.start + offset }); }
+      else { p.seekTo(c.start + offset, true); p.playVideo(); }
+    } catch (e) {}
+  }
 
   useEffect(() => {
     let cancelled = false;
     loadYouTubeIframeAPI().then(YT => {
       if (cancelled || !containerRef.current) return;
+      const first = clipsRef.current[0];
       playerRef.current = new YT.Player(containerRef.current, {
         host: "https://www.youtube-nocookie.com",
-        videoId,
-        playerVars: { controls: 0, rel: 0, iv_load_policy: 3, disablekb: 1, fs: 1, modestbranding: 1, playsinline: 1 },
+        videoId: first.videoId,
+        playerVars: { controls: 0, rel: 0, iv_load_policy: 3, disablekb: 1, fs: 0, modestbranding: 1, playsinline: 1, autoplay: 1, mute: 1, start: Math.max(0, Math.floor(first.start)) },
         events: {
-          onReady: () => {
-            if (cancelled) return;
-            setReady(true);
-            const c = clips[0];
-            if (c) { try { playerRef.current.seekTo(c.start, true); } catch (e) {} }
-          },
+          onReady: () => { if (!cancelled) { setReady(true); goTo(0); } },
           onStateChange: (e) => setPlaying(e.data === YT.PlayerState.PLAYING),
         },
       });
     }).catch(err => { if (!cancelled) setLoadError(err.message || "Unable to load the YouTube player."); });
     return () => {
       cancelled = true;
-      if (pollRef.current) clearInterval(pollRef.current);
       if (playerRef.current) { try { playerRef.current.destroy(); } catch (e) {} playerRef.current = null; }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [videoId]);
+  }, []);
 
   useEffect(() => {
     if (!ready) return;
-    pollRef.current = setInterval(() => {
+    const timer = setInterval(() => {
       const p = playerRef.current;
-      if (!p || !p.getCurrentTime || draggingRef.current) return;
-      const c = clips[indexRef.current];
-      if (!c) return;
-      let t;
-      try { t = p.getCurrentTime(); } catch (e) { return; }
-      setElapsed(Math.min(Math.max(t - c.start, 0), Math.max(0.01, c.end - c.start)));
+      const c = clipsRef.current[indexRef.current];
+      if (!p || !p.getCurrentTime || !c) return;
+      let t; try { t = p.getCurrentTime(); } catch (e) { return; }
+      if (pendingRef.current) {
+        const arrived = t >= c.start - 2 && t < c.end;
+        if (!arrived && Date.now() - pendingRef.current.since < 4000) return;
+        pendingRef.current = null;
+      }
+      setElapsed(Math.min(Math.max(t - c.start, 0), c.end - c.start));
       if (t >= c.end) {
-        if (autoAdvanceRef.current && indexRef.current < clips.length - 1) {
-          goTo(indexRef.current + 1, true);
-        } else {
-          try { p.pauseVideo(); p.seekTo(c.start, true); } catch (e) {}
-          setElapsed(0);
-        }
+        if (indexRef.current < clipsRef.current.length - 1) goTo(indexRef.current + 1);
+        else { try { p.pauseVideo(); } catch (e) {} }
       }
     }, 200);
-    return () => clearInterval(pollRef.current);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, clips]);
+  }, [ready]);
 
-  function goTo(i, autoplay) {
-    if (i < 0 || i >= clips.length) return;
-    setIndex(i);
-    setElapsed(0);
-    const p = playerRef.current;
-    if (p && p.seekTo) {
-      try { p.seekTo(clips[i].start, true); if (autoplay) p.playVideo(); } catch (e) {}
-    }
-  }
   function togglePlay() {
     const p = playerRef.current;
     if (!p) return;
+    const c = clips[index];
+    if (!playing && index === clips.length - 1 && elapsed >= c.end - c.start - 0.3) { goTo(0); return; }
     try { playing ? p.pauseVideo() : p.playVideo(); } catch (e) {}
   }
-  function seekFromClientX(clientX, trackEl) {
-    const rect = trackEl.getBoundingClientRect();
-    const c = clips[index];
-    if (!c) return;
-    const pct = Math.min(Math.max((clientX - rect.left) / rect.width, 0), 1);
-    const target = c.start + pct * (c.end - c.start);
-    setElapsed(pct * (c.end - c.start));
-    const p = playerRef.current;
-    if (p && p.seekTo) { try { p.seekTo(target, true); } catch (e) {} }
+  function seekTotal(t) {
+    let i = 0;
+    while (i < durations.length - 1 && t > durations[i]) { t -= durations[i]; i++; }
+    goTo(i, t);
+  }
+  function toggleMute() {
+    const p = playerRef.current; if (!p) return;
+    if (muted) { p.unMute(); setMuted(false); } else { p.mute(); setMuted(true); }
   }
   function requestFull() {
-    const iframe = containerRef.current && containerRef.current.querySelector ? containerRef.current.querySelector("iframe") : (containerRef.current && containerRef.current.tagName === "IFRAME" ? containerRef.current : null);
-    const node = (playerRef.current && playerRef.current.getIframe) ? playerRef.current.getIframe() : iframe;
-    if (node && node.requestFullscreen) node.requestFullscreen();
+    const node = frameRef.current;
+    if (!node) return;
+    const fn = node.requestFullscreen || node.webkitRequestFullscreen;
+    if (fn) fn.call(node);
   }
-  const c = clips[index];
-  const dur = c ? Math.max(0.01, c.end - c.start) : 1;
-  const pct = Math.min(100, Math.max(0, (elapsed / dur) * 100));
-  const fmt = (s) => { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
+  const c = clips[index] || clips[0];
+  const small = { ...btnSecondary, padding: "6px 12px", fontSize: 12 };
   if (loadError) return <div style={{ padding: 14, background: PANEL2, border: `1px solid ${RED}`, borderRadius: 10, color: RED, fontSize: 12.5 }}>{loadError}</div>;
-
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12, background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 10 }}>
-      <div style={{ fontSize: 12, color: "#8B93A1" }}>{label} <span style={{ color: "#5C6470" }}>· via YouTube (no download needed)</span></div>
-      <div style={{ position: "relative", width: "100%", aspectRatio: "16/9", background: "#000", borderRadius: 8, overflow: "hidden" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12, background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 10, marginBottom: 14 }}>
+      <div style={{ fontSize: 13, color: PAPER, fontWeight: 600 }}>{c.label}</div>
+      <div ref={frameRef} style={{ position: "relative", width: "100%", aspectRatio: "16/9", background: "#000", borderRadius: 8, overflow: "hidden" }}>
         <div ref={containerRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
-        {c && <div style={{ position: "absolute", top: 8, left: 8, background: "rgba(0,0,0,.55)", color: AMBER, fontSize: 11.5, fontWeight: 600, padding: "4px 9px", borderRadius: 7, pointerEvents: "none" }}>{c.label}</div>}
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <span style={{ fontSize: 11, color: "#8B93A1", width: 30, textAlign: "center" }}>{fmt(elapsed)}</span>
-        <div onMouseDown={e => { draggingRef.current = true; seekFromClientX(e.clientX, e.currentTarget); }}
-          onMouseMove={e => { if (draggingRef.current) seekFromClientX(e.clientX, e.currentTarget); }}
-          onMouseUp={() => { draggingRef.current = false; }}
-          onMouseLeave={() => { draggingRef.current = false; }}
-          style={{ position: "relative", flex: 1, height: 6, background: LINE, borderRadius: 4, cursor: "pointer" }}>
-          <div style={{ position: "absolute", top: 0, left: 0, bottom: 0, width: pct + "%", background: AMBER, borderRadius: 4, pointerEvents: "none" }} />
-          <div style={{ position: "absolute", top: "50%", left: pct + "%", width: 12, height: 12, background: AMBER, borderRadius: "50%", transform: "translate(-50%,-50%)", pointerEvents: "none" }} />
-        </div>
-        <span style={{ fontSize: 11, color: "#8B93A1", width: 30, textAlign: "center" }}>{fmt(dur)}</span>
+      <ClipSeekBar elapsed={before + elapsed} total={total} onSeek={seekTotal} />
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <button type="button" disabled={index === 0} onClick={() => goTo(index - 1)} style={{ ...small, opacity: index === 0 ? 0.4 : 1 }}>⏮ Previous</button>
+        <button type="button" onClick={togglePlay} style={small}>{playing ? "⏸ Pause" : "▶ Play"}</button>
+        <button type="button" disabled={index >= clips.length - 1} onClick={() => goTo(index + 1)} style={{ ...small, opacity: index >= clips.length - 1 ? 0.4 : 1 }}>Next ⏭</button>
+        <button type="button" onClick={toggleMute} style={small}>{muted ? "🔇 Unmute" : "🔊 Mute"}</button>
+        <button type="button" onClick={requestFull} style={small}>⛶ Fullscreen</button>
       </div>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, flexWrap: "wrap" }}>
-        <button type="button" disabled={index === 0} onClick={() => goTo(index - 1, true)} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: index === 0 ? 0.4 : 1 }}>⏮ Previous</button>
-        <button type="button" onClick={togglePlay} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>{playing ? "⏸ Pause" : "▶ Play"}</button>
-        <button type="button" disabled={index === clips.length - 1} onClick={() => goTo(index + 1, true)} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: index === clips.length - 1 ? 0.4 : 1 }}>Next ⏭</button>
-        <button type="button" onClick={() => setAutoAdvance(a => !a)} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, ...(autoAdvance ? { background: AMBER, color: "#1a1200", borderColor: AMBER } : {}) }}>🔁 Auto-play</button>
-        <button type="button" onClick={requestFull} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>⛶ Fullscreen</button>
-      </div>
-      <div style={{ fontSize: 11, color: "#5C6470" }}>Clip {index + 1} / {clips.length}</div>
+      {c.montageItem && <AddToMontageButton key={index} item={c.montageItem} />}
     </div>
   );
 }
@@ -3015,6 +3021,8 @@ function YoutubeClipCard({ videoId, clip, montageItem }) {
   const pollRef = useRef(null);
   const [ready, setReady] = useState(false);
   const [muted, setMuted] = useState(true);
+  const [playing, setPlaying] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
   const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
@@ -3024,13 +3032,14 @@ function YoutubeClipCard({ videoId, clip, montageItem }) {
       playerRef.current = new YT.Player(containerRef.current, {
         host: "https://www.youtube-nocookie.com",
         videoId,
-        playerVars: { controls: 1, rel: 0, iv_load_policy: 3, disablekb: 0, fs: 1, modestbranding: 1, playsinline: 1, autoplay: 1, mute: 1, start: Math.max(0, Math.floor(clip.start)) },
+        playerVars: { controls: 0, rel: 0, iv_load_policy: 3, disablekb: 1, fs: 1, modestbranding: 1, playsinline: 1, autoplay: 1, mute: 1, start: Math.max(0, Math.floor(clip.start)) },
         events: {
           onReady: () => {
             if (cancelled) return;
             setReady(true);
             try { playerRef.current.mute(); playerRef.current.seekTo(clip.start, true); playerRef.current.playVideo(); } catch (e) {}
           },
+          onStateChange: (e) => setPlaying(e.data === YT.PlayerState.PLAYING),
         },
       });
     }).catch(err => { if (!cancelled) setLoadError(err.message || "Unable to load the YouTube player."); });
@@ -3048,6 +3057,7 @@ function YoutubeClipCard({ videoId, clip, montageItem }) {
       const p = playerRef.current;
       if (!p || !p.getCurrentTime) return;
       let t; try { t = p.getCurrentTime(); } catch (e) { return; }
+      setElapsed(Math.min(Math.max(t - clip.start, 0), clip.end - clip.start));
       if (t >= clip.end) { try { p.pauseVideo(); } catch (e) {} }
     }, 200);
     return () => clearInterval(pollRef.current);
@@ -3056,6 +3066,17 @@ function YoutubeClipCard({ videoId, clip, montageItem }) {
   function replay() {
     const p = playerRef.current; if (!p) return;
     try { p.seekTo(clip.start, true); p.playVideo(); } catch (e) {}
+  }
+  function togglePlay() {
+    const p = playerRef.current; if (!p) return;
+    if (playing) { try { p.pauseVideo(); } catch (e) {} }
+    else if (elapsed >= clip.end - clip.start - 0.3) replay();
+    else { try { p.playVideo(); } catch (e) {} }
+  }
+  function seek(t) {
+    const p = playerRef.current; if (!p) return;
+    setElapsed(t);
+    try { p.seekTo(clip.start + t, true); } catch (e) {}
   }
   function toggleMute() {
     const p = playerRef.current; if (!p) return;
@@ -3069,7 +3090,9 @@ function YoutubeClipCard({ videoId, clip, montageItem }) {
         <div ref={containerRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
       </div>
       {loadError && <div style={{ color: RED, fontSize: 12 }}>{loadError}</div>}
+      <ClipSeekBar elapsed={elapsed} total={Math.max(0.01, clip.end - clip.start)} onSeek={seek} />
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <button type="button" onClick={togglePlay} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>{playing ? "⏸ Pause" : "▶ Play"}</button>
         <button type="button" onClick={replay} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>↺ Replay</button>
         <button type="button" onClick={toggleMute} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>{muted ? "🔇 Unmute" : "🔊 Mute"}</button>
       </div>
@@ -3561,26 +3584,40 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
             empilé (une carte par clip, voir YoutubeClipCard) + bouton "Add to montage" par clip —
             l'item utilise le même sourceKey que le mode fichier local : l'export du montage
             réclamera quand même le vrai fichier du match le moment venu, mais pas avant. */}
-        {resolveYoutubeInfo && readyGroups.filter(g => !fileOf(g.key) && resolveYoutubeInfo(g.key)).map(g => {
-          const yt = resolveYoutubeInfo(g.key);
-          const videoId = extractYouTubeVideoId(yt.link);
-          if (!videoId) return (
-            <div key={g.key} style={{ marginBottom: 14, fontSize: 12, color: AMBER }}>
-              The YouTube link saved for "{g.label}" doesn't look valid — check it in Import match / the coding window.
-            </div>
-          );
-          const offset = yt.offset || 0;
+        {(() => {
+          if (!resolveYoutubeInfo) return null;
+          const invalid = [];
+          const ytClips = [];
+          for (const g of readyGroups) {
+            if (fileOf(g.key)) continue;
+            const yt = resolveYoutubeInfo(g.key);
+            if (!yt) continue;
+            const videoId = extractYouTubeVideoId(yt.link);
+            if (!videoId) { invalid.push(g); continue; }
+            const offset = yt.offset || 0;
+            g.clips.forEach((c, i) => ytClips.push({
+              videoId, start: c.start + offset, end: c.end + offset,
+              label: `${noun} — ${g.label} · Clip ${i + 1} / ${g.clips.length}`,
+              montageItem: { label: `${playName} — ${sideLabel} · ${g.label}`, sourceKey: cacheKeyOf(g.key), sourceName: "à importer pour l'export (vu ici via YouTube)", sourceLabel: `${noun} ${g.label}`, start: c.start, end: c.end, category },
+            }));
+          }
           return (
-            <div key={g.key} style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 14 }}>
-              {g.clips.map((c, i) => (
-                <YoutubeClipCard key={i} videoId={videoId}
-                  clip={{ start: c.start + offset, end: c.end + offset, label: `${noun} — ${g.label} · Clip ${i + 1} / ${g.clips.length}` }}
-                  montageItem={{ label: `${playName} — ${sideLabel} · ${g.label}`, sourceKey: cacheKeyOf(g.key), sourceName: "à importer pour l'export (vu ici via YouTube)", sourceLabel: `${noun} ${g.label}`, start: c.start, end: c.end, category }}
-                />
+            <>
+              {invalid.map(g => (
+                <div key={g.key} style={{ marginBottom: 14, fontSize: 12, color: AMBER }}>
+                  The YouTube link saved for "{g.label}" doesn't look valid — check it in Import match / the coding window.
+                </div>
               ))}
-            </div>
+              {ytClips.length > 0 && (cutMode === "clips" ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 14 }}>
+                  {ytClips.map((c, i) => <YoutubeClipCard key={i} videoId={c.videoId} clip={c} montageItem={c.montageItem} />)}
+                </div>
+              ) : (
+                <YoutubeClipViewer key={ytClips.map(c => c.videoId + c.start).join("|")} clips={ytClips} />
+              ))}
+            </>
           );
-        })}
+        })()}
 
         {error && <div style={{ color: RED, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
         {progress && <div style={{ color: TEAL, fontSize: 12.5, marginBottom: 12 }}>{progress}</div>}
@@ -6985,8 +7022,14 @@ function screenClipEvents(events, playerName, categoryKey) {
     .map(ev => ({ pts: ev.scores[playerName], categoryKey: ev.categoryKey, timestampStart: ev.timestampStart, timestampEnd: ev.timestampEnd, sessionId: ev.sessionId }));
 }
 // Sert aussi au Rebound Contest (barème 2/1/0 via "outcomes").
-function ScreenClipFlow({ title, events, index, categories, onClose, outcomes, importName = "Screen Contest", missingHint, category = "defense", resolveYoutubeInfo }) {
+function ScreenClipFlow({ title, events, index, categories, onClose, outcomes, importName = "Screen Contest", missingHint, category = "defense" }) {
   const [outcome, setOutcome] = useState(null); // points (2 | 1 | 0) | "all"
+  // Séances créées depuis un match codé (id "match_<id>") : même vidéo que le match, on reprend
+  // son lien YouTube.
+  const [matchesIndex, setMatchesIndex] = useState([]);
+  useEffect(() => { storeGet("match_index").then(v => setMatchesIndex(v || [])); }, []);
+  const resolveMatchYoutube = matchYoutubeResolver(matchesIndex);
+  const resolveYoutubeInfo = key => String(key).startsWith("match_") ? resolveMatchYoutube(String(key).slice(6)) : null;
   const options = outcomes || [[1, "Good (1 pt)", TEAL], [0, "Not good (0 pt)", RED], ["all", "All events", AMBER]];
   const infoById = new Map(index.map(s => [s.id, s]));
   const hasTs = e => e.timestampStart !== undefined && e.timestampStart !== null && e.timestampEnd !== undefined && e.timestampEnd !== null;
@@ -7677,6 +7720,22 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
   const openClickOff = enableClipExport ? (name) => setSecondaryPicker({ name, side: "off", category: "Shot selection" }) : undefined;
   const ppppClickDef = enableClipExport ? (name) => setSecondaryPicker({ name, side: "def", category: "Results & misc." }) : undefined;
   const openClickDef = enableClipExport ? (name) => setSecondaryPicker({ name, side: "def", category: "Shot selection" }) : undefined;
+  // Cartes "Plays (on court)" : mêmes clics, mais "onCourtPlay" indique à la fenêtre de clips de
+  // partir des actions "sur le terrain" (celles que la carte compte) et non des actions du joueur.
+  function onCourtClicks(side) {
+    if (!enableClipExport) return {};
+    return {
+      onItemClick: (name) => setClipModal({ name, side, onCourtPlay: name }),
+      onPpppClick: (name) => setSecondaryPicker({ name, side, category: "Results & misc.", onCourtPlay: name }),
+      onOpenClick: (name) => setSecondaryPicker({ name, side, category: "Shot selection", onCourtPlay: name }),
+      onTovClick: (name) => setClipModal({ name, side, extraTags: ["TOV"], onCourtPlay: name }),
+    };
+  }
+  function onCourtClipSource(side, play) {
+    const oldPlays = (side === "off" ? off : def).filter(p => !onCourtMatchIds.has(p.matchId) && tagIsSet(p.tags, play));
+    const re = side === "off" ? /offense/i : /defense/i;
+    return [...dedupeWholePossessionPlays(oldPlays, play), ...onCourtPlays.filter(e => e.play === play && re.test(e.button || ""))];
+  }
   // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "Defensive mistakes" affichait 0 après une
   // modification dans Settings) : aucun de ces useMemo n'avait "cats" dans son tableau de
   // dépendances — React gardait donc en cache le résultat calculé au tout premier rendu, même
@@ -7817,7 +7876,7 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
     const cards = [];
     if (isOff) {
       cards.push(useOnCourtPlays
-        ? { key: "plays", accent: next(), donutTitle: "Plays (on court)", donutData: onCourtOffList.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No \"Sur le terrain\" play tagged for this player yet.", metricTitle: "Efficiency while on court", items: onCourtOffList, metricColor }
+        ? { key: "plays", accent: next(), donutTitle: "Plays (on court)", donutData: onCourtOffList.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No \"Sur le terrain\" play tagged for this player yet.", metricTitle: "Efficiency while on court", items: onCourtOffList, metricColor, ...onCourtClicks("off") }
         : { key: "plays", accent: next(), donutTitle: "Plays (game entries)", donutData: offPlaysDonut.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), metricTitle: "Efficiency by play", items: offPlaysList, metricColor, onItemClick: clipPlay, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "shooting", accent: next(), donutTitle: "Shooting Selection", donutData: offShooting, donutNote: "Open/Contested tags not present yet.", metricTitle: "Efficiency by playtype", items: offPlaytypesList, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "screendef", accent: next(), donutTitle: "Screen defense faced (opponent coverage)", donutData: offScreenDef.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No screen coverage tag detected.", metricTitle: "Efficiency by coverage faced", items: offScreenDef, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
@@ -7841,7 +7900,7 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
       });
     } else {
       cards.push({ key: "shooting", accent: next(), donutTitle: "Shooting Selection (defense)", donutData: defShooting, donutNote: "Open/Contested tags not present yet.", metricTitle: "Playtypes defended — efficiency", items: defPlaytypesList, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
-      cards.push({ key: "mistakes", accent: next(), donutTitle: "Defensive mistakes", donutData: defMistakes, donutNote: "No defensive mistake tag detected.", metricTitle: useOnCourtPlays ? "Plays defended while on court" : "Plays defended — efficiency", items: useOnCourtPlays ? onCourtDefList : defPlaysList, metricColor, onItemClick: useOnCourtPlays ? undefined : clipPlay, onPpppClick, onOpenClick, onTovClick });
+      cards.push({ key: "mistakes", accent: next(), donutTitle: "Defensive mistakes", donutData: defMistakes, donutNote: "No defensive mistake tag detected.", metricTitle: useOnCourtPlays ? "Plays defended while on court" : "Plays defended — efficiency", items: useOnCourtPlays ? onCourtDefList : defPlaysList, metricColor, onItemClick: clipPlay, onPpppClick, onOpenClick, onTovClick, ...(useOnCourtPlays ? onCourtClicks("def") : {}) });
       cards.push({ key: "screendef", accent: next(), donutTitle: "Screen defense played", donutData: defScreenDef.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No screen coverage tag detected.", metricTitle: "Efficiency by coverage used", items: defScreenDef, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
       cards.push({ key: "spacing", accent: next(), donutTitle: "Spacing faced on screens", donutData: defSpacing.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No spacing tag detected.", metricTitle: "Efficiency by spacing faced", items: defSpacing, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
       if (showShotTime) cards.push({ key: "shottime", accent: next(), donutTitle: "Shot time", donutData: defShotTime.map((d, j) => ({ ...d, color: CHART_COLORS[j % CHART_COLORS.length] })), donutNote: "No shot clock value detected.", metricTitle: "Efficiency by shot time", items: defShotTime, metricColor, onItemClick: clip, onPpppClick, onOpenClick, onTovClick });
@@ -7975,7 +8034,7 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
           cats={cats}
           onClose={() => setSecondaryPicker(null)}
           onConfirm={(extraTags) => {
-            setClipModal({ name: secondaryPicker.name, side: secondaryPicker.side, extraTags, within: secondaryPicker.within });
+            setClipModal({ name: secondaryPicker.name, side: secondaryPicker.side, extraTags, within: secondaryPicker.within, onCourtPlay: secondaryPicker.onCourtPlay });
             setSecondaryPicker(null);
           }}
         />
@@ -7995,7 +8054,13 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
           <ClipExportModal
             playName={(clipModal.extraTags && clipModal.extraTags.length ? `${clipModal.name} + (${clipModal.extraTags.join(" / ")})` : clipModal.name) + (withinList.length ? ` — ${withinList.join(" / ")}` : "")}
             sideLabel={clipModal.side === "off" ? "Offense" : "Defense"}
-            plays={dedupeWholePossessionPlays((clipModal.side === "off" ? off : def).filter(p => tagIsSet(p.tags, clipModal.name) && withinList.every(t => tagIsSet(p.tags, t)) && (!clipModal.extraTags || clipModal.extraTags.length === 0 || clipModal.extraTags.some(t => tagIsSet(p.tags, t)))), clipModal.name)}
+            plays={(() => {
+              const base = clipModal.onCourtPlay;
+              const source = base ? onCourtClipSource(clipModal.side, base) : (clipModal.side === "off" ? off : def);
+              const wanted = [clipModal.name, ...withinList].filter(t => t !== base);
+              const found = source.filter(p => wanted.every(t => tagIsSet(p.tags, t)) && (!clipModal.extraTags || clipModal.extraTags.length === 0 || clipModal.extraTags.some(t => tagIsSet(p.tags, t))));
+              return base ? found : dedupeWholePossessionPlays(found, clipModal.name);
+            })()}
             onClose={() => setClipModal(null)}
             grouping={clipGrouping}
             resolveYoutubeInfo={resolveYoutubeInfo}
@@ -8011,7 +8076,7 @@ function OffenseDefenseBreakdown({ off: offAll, def: defAll, detailTables = true
             // empile ce tag en plus de tous les filtres déjà actifs (le tag actif + son éventuel
             // "within") — permet d'aller aussi loin qu'on veut (Organisation → Couverture →
             // Playtype → …), pas seulement deux niveaux.
-            onDrillTag={(name) => setClipModal({ name, side: clipModal.side, within: [clipModal.name, ...withinList] })}
+            onDrillTag={(name) => setClipModal({ name, side: clipModal.side, within: [clipModal.name, ...withinList], onCourtPlay: clipModal.onCourtPlay })}
           />
         );
       })()}
@@ -14976,11 +15041,6 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
   function userSetSelectedIds(next) { userTouchedRef.current = true; setSelectedIds(next); }
   const [exportReport, setExportReport] = useState(null);
   const [clipReq, setClipReq] = useState(null); // { title, events, category } — clic sur un pourcentage
-  // Liens YouTube des matchs : les séances créées depuis un match codé (id "match_<id>") se
-  // visionnent directement, sans choisir de fichier vidéo.
-  const [matchesIndex, setMatchesIndex] = useState([]);
-  useEffect(() => { storeGet("match_index").then(v => setMatchesIndex(v || [])); }, []);
-  const resolveMatchYoutube = matchYoutubeResolver(matchesIndex);
 
   const effectiveIds = selectedIds === null ? index.map(s => s.id) : [...selectedIds];
   const allEvents = useMemo(() => {
@@ -15231,7 +15291,7 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
         <ScreenClipFlow title={clipReq.title} events={clipReq.events} index={index} categories={categories} onClose={() => setClipReq(null)}
           outcomes={[[2, "2 pts", TEAL], [1, "1 pt", AMBER], [0, "0 pt", RED], ["all", "All events", PAPER]]}
           missingHint={`re-import the .SCTimeline file (Import → ${tabName}) to include {pronoun}.`}
-          category={clipReq.category} resolveYoutubeInfo={key => String(key).startsWith("match_") ? resolveMatchYoutube(String(key).slice(6)) : null} />
+          category={clipReq.category} />
       )}
       <ExportModal report={exportReport} onClose={() => setExportReport(null)} />
     </div>
@@ -19861,6 +19921,7 @@ function PlayerReboundContestSection({ playerName, matchFilter }) {
   const { index, sessions, loading } = useReboundContestSessions();
   const { categories } = useReboundContestCategories();
   const { name: tabName } = useReboundContestTabName();
+  const [clipReq, setClipReq] = useState(null);
 
   if (loading || !index.length) return null;
 
@@ -19869,7 +19930,7 @@ function PlayerReboundContestSection({ playerName, matchFilter }) {
   // Contest dont la date correspond à un match sélectionné.
   const selectedDates = matchFilter ? new Set([...matchFilter].map(k => k.split("||")[0])) : null;
   const effectiveIds = selectedDates === null ? index.map(s => s.id) : index.filter(s => selectedDates.has(s.date)).map(s => s.id);
-  const events = effectiveIds.flatMap(id => (sessions[id]?.events) || []);
+  const events = effectiveIds.flatMap(id => ((sessions[id]?.events) || []).map(ev => ({ ...ev, sessionId: id })));
   const stats = computeReboundContestStats(events, [playerName], categories)[playerName];
   if (!stats || stats.total.possible === 0) return null;
 
@@ -19882,17 +19943,22 @@ function PlayerReboundContestSection({ playerName, matchFilter }) {
         {categories.map((cat, ci) => {
           const c = stats[cat.key] || { earned: 0, possible: 0, pct: null };
           return (
-            <div key={cat.key}>
+            <div key={cat.key} title="Click to see the video clips" onClick={() => c.possible > 0 && setClipReq({ title: `${playerName} — ${cat.label}`, events: screenClipEvents(events, playerName, cat.key), category: cat.key === "tag" ? "offense" : "defense" })} style={{ cursor: c.possible > 0 ? "pointer" : "default" }}>
               <div style={{ fontFamily: "ui-monospace, monospace", fontWeight: 800, fontSize: 26, color: catColors[ci % catColors.length] }}>{c.pct !== null ? `${Math.round(c.pct)}%` : "–"}</div>
               <div style={{ fontSize: 11, color: "#5C6470", textTransform: "uppercase" }}>{cat.label} {c.possible > 0 ? `(${c.earned}/${c.possible})` : "no data"}</div>
             </div>
           );
         })}
-        <div>
+        <div title="Click to see the video clips" onClick={() => setClipReq({ title: `${playerName} — Total`, events: screenClipEvents(events, playerName, null) })} style={{ cursor: "pointer" }}>
           <div style={{ fontFamily: "ui-monospace, monospace", fontWeight: 800, fontSize: 26, color: AMBER }}>{stats.total.pct !== null ? `${Math.round(stats.total.pct)}%` : "–"}</div>
           <div style={{ fontSize: 11, color: "#5C6470", textTransform: "uppercase" }}>Total {stats.total.possible > 0 ? `(${stats.total.earned}/${stats.total.possible})` : "no data"}</div>
         </div>
       </div>
+      {clipReq && (
+        <ScreenClipFlow title={clipReq.title} events={clipReq.events} index={index} categories={categories} onClose={() => setClipReq(null)}
+          outcomes={[[2, "2 pts", TEAL], [1, "1 pt", AMBER], [0, "0 pt", RED], ["all", "All events", PAPER]]}
+          missingHint={`re-import the .SCTimeline file (Import → ${tabName}) to include {pronoun}.`} category={clipReq.category} />
+      )}
     </div>
   );
 }
