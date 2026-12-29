@@ -110,6 +110,32 @@ const SECOND_COMPETITIONS = [
 ];
 function divisionById(id) { return DIVISIONS.find(d => d.id === id) || DIVISIONS[0]; }
 
+// Chantier "généralisation multi-division" : pour une équipe réglée sur Betclic ÉLITE/Élite 2,
+// il faut savoir QUEL club de la compétition LNB correspond à notre équipe (nécessaire pour la
+// synchro scouting ET stats/box scores, voir syncLnbBoxScores/fetchLnbScoutingTeams) — liste
+// chargée depuis lnb-teams.js (déjà utilisée pour le recrutement).
+function LnbClubPicker({ competitionId, value, onChange }) {
+  const [options, setOptions] = useState(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    setOptions(null); setErr("");
+    fetch(`/.netlify/functions/lnb-teams?competition_external_id=${competitionId}`)
+      .then(r => r.json())
+      .then(d => { if (!cancelled) setOptions(d.teams || []); })
+      .catch(e => { if (!cancelled) setErr(e.message || "Liste des clubs LNB indisponible."); });
+    return () => { cancelled = true; };
+  }, [competitionId]);
+  if (err) return <div style={{ fontSize: 11.5, color: "#E15A4E" }}>{err}</div>;
+  if (!options) return <div style={{ fontSize: 11.5, color: "#8B93A1" }}>Chargement des clubs…</div>;
+  return (
+    <select value={value || ""} onChange={e => onChange(e.target.value ? Number(e.target.value) : null)} style={{ ...inputStyle, letterSpacing: "normal", fontFamily: "inherit", width: "100%" }}>
+      <option value="">— Quel club es-tu dans cette liste ? —</option>
+      {options.map(t => <option key={t.externalId} value={t.externalId}>{t.name}</option>)}
+    </select>
+  );
+}
+
 // Liste des équipes — désormais modifiable depuis le panneau Admin (ajout/suppression),
 // stockée globalement (clé non préfixée, lue avant toute sélection d'équipe).
 async function loadTeams() {
@@ -260,8 +286,15 @@ async function tryExportPdf(elementId, filename, theme = "light", orientation = 
     // A4 en points (72dpi) — inversé en paysage (largeur/hauteur permutées).
     const pageWidth = orientation === "landscape" ? 841.89 : 595.28;
     const pageHeight = orientation === "landscape" ? 595.28 : 841.89;
-    const imgWidth = pageWidth;
-    const imgHeight = (canvas.height * imgWidth) / canvas.width;
+    let imgWidth = pageWidth;
+    let imgHeight = (canvas.height * imgWidth) / canvas.width;
+    // fitSinglePage = UNE seule page, toujours : si le contenu dépasse la hauteur A4, on réduit
+    // l'ensemble (centré horizontalement) au lieu de rejeter le bas sur une 2e page.
+    if (fitSinglePage && imgHeight > pageHeight) {
+      imgWidth = pageWidth * (pageHeight / imgHeight);
+      imgHeight = pageHeight;
+    }
+    const imgX = (pageWidth - imgWidth) / 2;
     // Demandé par l'utilisateur (export Rebound/Screen Contest) : "un espace blanc est inutilisé
     // en bas de page" — quand tout le contenu tient sur une seule page A4 ET que l'appelant a
     // explicitement demandé fitSinglePage, on crée une page PDF à la hauteur EXACTE du contenu
@@ -302,7 +335,7 @@ async function tryExportPdf(elementId, filename, theme = "light", orientation = 
         }
       }
       if (!firstPage) pdf.addPage();
-      pdf.addImage(imgData, "JPEG", 0, -pageTop, imgWidth, imgHeight);
+      pdf.addImage(imgData, "JPEG", imgX, -pageTop, imgWidth, imgHeight);
       // Masque tout ce qui dépasse de la page courante avec un rectangle de la couleur de
       // fond, pour que le contenu des pages suivantes n'apparaisse pas en dessous.
       if (pageBottom < imgHeight - 0.5) {
@@ -315,7 +348,7 @@ async function tryExportPdf(elementId, filename, theme = "light", orientation = 
       for (const r of sharpImgRanges) {
         if (r.top >= pageTop - 0.5 && r.bottom <= pageBottom + 0.5) {
           const fmt = /^data:image\/png/.test(r.src) ? "PNG" : "JPEG";
-          pdf.addImage(r.src, fmt, r.left, r.top - pageTop, r.right - r.left, r.bottom - r.top);
+          pdf.addImage(r.src, fmt, imgX + r.left, r.top - pageTop, r.right - r.left, r.bottom - r.top);
         }
       }
       pageTop = pageBottom;
@@ -2962,6 +2995,88 @@ function YoutubeClipViewer({ videoId, clips, label }) {
     </div>
   );
 }
+
+// Demandé par l'utilisateur : en mode "Clip by clip" via YouTube, retrouver l'affichage empilé
+// (un clip = une carte, tous visibles d'un coup, comme en mode fichier local — voir
+// `displayedClips.map` plus bas) PLUTÔT que le lecteur unique à onglets (YoutubeClipViewer,
+// conservé mais plus utilisé ici). Chaque carte a son propre bouton "Add to montage" : l'item
+// stocké utilise le même `sourceKey` que le mode fichier local (voir ClipExportModal) pour que,
+// si le vrai fichier du match est importé plus tard (ailleurs dans l'app), l'export du montage le
+// retrouve automatiquement — sans ça, l'export réclame toujours le fichier, comme demandé
+// ("pour exporter le montage... j'aurais besoin de mettre le match").
+// Lecture automatique MUETTE dès le montage de la carte : ça évite l'écran "vidéos suggérées"
+// que YouTube affiche tant qu'une vidéo n'a pas démarré (vignette + carte "Plus de vidéos" + logo
+// YouTube) — c'est une interface imposée par YouTube sur toute vidéo embarquée non lancée, aucun
+// paramètre ne permet de la supprimer autrement ; en revanche, dès que la lecture démarre (même
+// muette), cet écran disparaît.
+function YoutubeClipCard({ videoId, clip, montageItem }) {
+  const containerRef = useRef(null);
+  const playerRef = useRef(null);
+  const pollRef = useRef(null);
+  const [ready, setReady] = useState(false);
+  const [muted, setMuted] = useState(true);
+  const [loadError, setLoadError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    loadYouTubeIframeAPI().then(YT => {
+      if (cancelled || !containerRef.current) return;
+      playerRef.current = new YT.Player(containerRef.current, {
+        host: "https://www.youtube-nocookie.com",
+        videoId,
+        playerVars: { controls: 1, rel: 0, iv_load_policy: 3, disablekb: 0, fs: 1, modestbranding: 1, playsinline: 1, autoplay: 1, mute: 1, start: Math.max(0, Math.floor(clip.start)) },
+        events: {
+          onReady: () => {
+            if (cancelled) return;
+            setReady(true);
+            try { playerRef.current.mute(); playerRef.current.seekTo(clip.start, true); playerRef.current.playVideo(); } catch (e) {}
+          },
+        },
+      });
+    }).catch(err => { if (!cancelled) setLoadError(err.message || "Unable to load the YouTube player."); });
+    return () => {
+      cancelled = true;
+      if (pollRef.current) clearInterval(pollRef.current);
+      if (playerRef.current) { try { playerRef.current.destroy(); } catch (e) {} playerRef.current = null; }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoId, clip.start]);
+
+  useEffect(() => {
+    if (!ready) return;
+    pollRef.current = setInterval(() => {
+      const p = playerRef.current;
+      if (!p || !p.getCurrentTime) return;
+      let t; try { t = p.getCurrentTime(); } catch (e) { return; }
+      if (t >= clip.end) { try { p.pauseVideo(); } catch (e) {} }
+    }, 200);
+    return () => clearInterval(pollRef.current);
+  }, [ready, clip.end]);
+
+  function replay() {
+    const p = playerRef.current; if (!p) return;
+    try { p.seekTo(clip.start, true); p.playVideo(); } catch (e) {}
+  }
+  function toggleMute() {
+    const p = playerRef.current; if (!p) return;
+    if (muted) { p.unMute(); setMuted(false); } else { p.mute(); setMuted(true); }
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12, background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 10 }}>
+      <div style={{ fontSize: 13, color: PAPER, fontWeight: 600 }}>{clip.label}</div>
+      <div style={{ position: "relative", width: "100%", aspectRatio: "16/9", background: "#000", borderRadius: 8, overflow: "hidden" }}>
+        <div ref={containerRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+      </div>
+      {loadError && <div style={{ color: RED, fontSize: 12 }}>{loadError}</div>}
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <button type="button" onClick={replay} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>↺ Replay</button>
+        <button type="button" onClick={toggleMute} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12 }}>{muted ? "🔇 Unmute" : "🔊 Mute"}</button>
+      </div>
+      {montageItem && <AddToMontageButton item={montageItem} />}
+    </div>
+  );
+}
 function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, category, notesScope, playContextCats, onDrillTag, playCall, resolveYoutubeInfo }) {
   // Demandé par l'utilisateur : le "call" d'un play (ancien panneau "Name this team's plays",
   // retiré) se définit maintenant ICI, dans la fenêtre de clips DE CE PLAY précis — un clic sur
@@ -3442,7 +3557,10 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
         {/* Demandé par l'utilisateur : visionner les clips via YouTube SANS importer la vidéo,
             quand un lien a été enregistré (Import match / fenêtre de code) et qu'aucun fichier
             n'a été choisi ici. Indépendant du mode Precise/Fast/Clip by clip ci-dessous (qui
-            restent réservés à l'export réel, lequel a besoin des vrais octets vidéo). */}
+            restent réservés à l'export réel, lequel a besoin des vrais octets vidéo). Affichage
+            empilé (une carte par clip, voir YoutubeClipCard) + bouton "Add to montage" par clip —
+            l'item utilise le même sourceKey que le mode fichier local : l'export du montage
+            réclamera quand même le vrai fichier du match le moment venu, mais pas avant. */}
         {resolveYoutubeInfo && readyGroups.filter(g => !fileOf(g.key) && resolveYoutubeInfo(g.key)).map(g => {
           const yt = resolveYoutubeInfo(g.key);
           const videoId = extractYouTubeVideoId(yt.link);
@@ -3452,8 +3570,16 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
             </div>
           );
           const offset = yt.offset || 0;
-          const clips = g.clips.map((c, i) => ({ start: c.start + offset, end: c.end + offset, label: `Clip ${i + 1} / ${g.clips.length}` }));
-          return <div key={g.key} style={{ marginBottom: 14 }}><YoutubeClipViewer videoId={videoId} clips={clips} label={`${noun} — ${g.label}`} /></div>;
+          return (
+            <div key={g.key} style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 14 }}>
+              {g.clips.map((c, i) => (
+                <YoutubeClipCard key={i} videoId={videoId}
+                  clip={{ start: c.start + offset, end: c.end + offset, label: `${noun} — ${g.label} · Clip ${i + 1} / ${g.clips.length}` }}
+                  montageItem={{ label: `${playName} — ${sideLabel} · ${g.label}`, sourceKey: cacheKeyOf(g.key), sourceName: "à importer pour l'export (vu ici via YouTube)", sourceLabel: `${noun} ${g.label}`, start: c.start, end: c.end, category }}
+                />
+              ))}
+            </div>
+          );
         })}
 
         {error && <div style={{ color: RED, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
@@ -11618,19 +11744,24 @@ export default function App() {
 
   useEffect(() => { if (team) bootstrap(); }, [team]);
 
-  // Synchro FFBB des box scores : à l'ouverture puis toutes les heures tant que l'appli reste ouverte (coach seulement).
+  // Synchro box scores (FFBB pour NM1, LNB pour Betclic ÉLITE/Élite 2 — chantier "généralisation
+  // multi-division") : à l'ouverture puis toutes les heures tant que l'appli reste ouverte (coach
+  // seulement). La division de l'équipe (team.division) décide la source.
   const ffbbBoxDeps = useRef({});
-  ffbbBoxDeps.current = { roster, currentSeason };
+  ffbbBoxDeps.current = { roster, currentSeason, team };
   async function runFfbbBoxSync(force) {
-    const { roster: r, currentSeason: season } = ffbbBoxDeps.current;
+    const { roster: r, currentSeason: season, team: t } = ffbbBoxDeps.current;
     if (!r || !r.length) return null;
-    if (!force) { const last = Number(await storeGet("ffbb_box_last_sync")) || 0; if (Date.now() - last < 3600000) return null; }
-    const out = await syncFfbbBoxScores(r, season);
+    const div = divisionById(t?.division);
+    const useLnb = div && div.auto === "lnb";
+    const cacheKey = useLnb ? "lnb_box_last_sync" : "ffbb_box_last_sync";
+    if (!force) { const last = Number(await storeGet(cacheKey)) || 0; if (Date.now() - last < 3600000) return null; }
+    const out = useLnb ? await syncLnbBoxScores(r, season, t) : await syncFfbbBoxScores(r, season);
     if (out.changed) setBoxScoreIndex(out.idx);
-    await storeSet("ffbb_box_last_sync", Date.now());
-    // Demandé par l'utilisateur : la synchro FFBB automatique doit aussi apparaître dans
+    await storeSet(cacheKey, Date.now());
+    // Demandé par l'utilisateur : la synchro automatique doit aussi apparaître dans
     // l'historique des modifications, pas seulement l'import manuel.
-    if (out.added) logActivity("boxscore", `${out.added} box score${out.added !== 1 ? "s" : ""} auto-synced (FFBB)`);
+    if (out.added) logActivity("boxscore", `${out.added} box score${out.added !== 1 ? "s" : ""} auto-synced (${useLnb ? "LNB" : "FFBB"})`);
     return out;
   }
   useEffect(() => {
@@ -12716,6 +12847,10 @@ function AdminPanel({ onClose, teams, onTeamsChange }) {
   const [newTeamLogo, setNewTeamLogo] = useState("");
   const [newTeamDivision, setNewTeamDivision] = useState("manual");
   const [newTeamSecondComp, setNewTeamSecondComp] = useState("none");
+  const [newTeamCdf, setNewTeamCdf] = useState(false);
+  // Chantier "généralisation multi-division" : pour Betclic ÉLITE/Élite 2, il faut savoir QUEL
+  // club de la liste LNB correspond à l'équipe (nécessaire pour la synchro stats/box scores LNB).
+  const [newTeamLnbClub, setNewTeamLnbClub] = useState(null);
   const [confirmDeleteTeam, setConfirmDeleteTeam] = useState(null);
   const [expandedTeam, setExpandedTeam] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -12737,11 +12872,13 @@ function AdminPanel({ onClose, teams, onTeamsChange }) {
       id, name, tagline: "", logo: newTeamLogo, logoBg: palette[teams.length % palette.length],
       division: newTeamDivision === "manual" ? null : newTeamDivision,
       secondCompetition: newTeamSecondComp === "none" ? null : newTeamSecondComp,
+      coupeDeFrance: newTeamCdf,
+      lnbTeamExternalId: divisionById(newTeamDivision).auto === "lnb" ? newTeamLnbClub : null,
     }];
     setBusy(true);
     await saveTeams(next);
     onTeamsChange(next);
-    setNewTeamName(""); setNewTeamLogo(""); setNewTeamDivision("manual"); setNewTeamSecondComp("none"); setBusy(false);
+    setNewTeamName(""); setNewTeamLogo(""); setNewTeamDivision("manual"); setNewTeamSecondComp("none"); setNewTeamCdf(false); setNewTeamLnbClub(null); setBusy(false);
   }
 
   async function removeTeam(id) {
@@ -12802,10 +12939,22 @@ function AdminPanel({ onClose, teams, onTeamsChange }) {
                 {SECOND_COMPETITIONS.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
               </select>
             </div>
+            <div style={{ flex: "1 1 220px" }}>
+              <label style={{ fontSize: 11.5, color: "#8B93A1", display: "block", marginBottom: 4 }}>3e compétition</label>
+              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, cursor: "pointer", padding: "8px 0" }}>
+                <input type="checkbox" checked={newTeamCdf} onChange={e => setNewTeamCdf(e.target.checked)} />
+                Coupe de France
+              </label>
+            </div>
           </div>
           {newTeamDivision !== "manual" && (
             <div style={{ fontSize: 11.5, color: "#8B93A1", marginTop: 8 }}>
               La synchro {divisionById(newTeamDivision).auto === "ffbb" ? "FFBB" : "LNB"} (scouting, stats, feuilles de match) sera activée automatiquement pour cette équipe.
+            </div>
+          )}
+          {divisionById(newTeamDivision).auto === "lnb" && (
+            <div style={{ marginTop: 8 }}>
+              <LnbClubPicker competitionId={divisionById(newTeamDivision).competitionId} value={newTeamLnbClub} onChange={setNewTeamLnbClub} />
             </div>
           )}
         </div>
@@ -12938,10 +13087,26 @@ function TeamAdminCard({ team, expanded, onToggle, confirmDelete, onAskDelete, o
                 {SECOND_COMPETITIONS.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
               </select>
             </div>
+            <div style={{ flex: "1 1 220px" }}>
+              <label style={{ fontSize: 11.5, color: "#8B93A1", display: "block", marginBottom: 4 }}>3e compétition</label>
+              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, cursor: "pointer", padding: "8px 0" }}>
+                <input type="checkbox" checked={!!team.coupeDeFrance} onChange={e => onUpdateDivision({ coupeDeFrance: e.target.checked })} />
+                Coupe de France
+              </label>
+            </div>
           </div>
-          <div style={{ fontSize: 11.5, color: "#8B93A1", marginBottom: 16 }}>
+          <div style={{ fontSize: 11.5, color: "#8B93A1", marginBottom: divisionById(team.division).auto === "lnb" ? 8 : 16 }}>
             {team.division ? `Synchro ${divisionById(team.division).auto === "ffbb" ? "FFBB" : "LNB"} automatique activée pour cette équipe.` : "Pas de synchro automatique — équipe suivie manuellement."}
           </div>
+          {divisionById(team.division).auto === "lnb" && (
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ fontSize: 11.5, color: "#8B93A1", display: "block", marginBottom: 4 }}>Notre club dans la liste LNB</label>
+              <LnbClubPicker competitionId={divisionById(team.division).competitionId} value={team.lnbTeamExternalId} onChange={(v) => onUpdateDivision({ lnbTeamExternalId: v })} />
+              {!team.lnbTeamExternalId && (
+                <div style={{ fontSize: 11, color: "#E15A4E", marginTop: 4 }}>À régler : indispensable pour la synchro stats/box scores de cette équipe.</div>
+              )}
+            </div>
+          )}
 
           <div style={{ fontSize: 12.5, fontWeight: 700, color: "#8B93A1", textTransform: "uppercase", marginBottom: 8 }}>Reset team access code</div>
           <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
@@ -14735,8 +14900,8 @@ function ContestRankingPoster({ teamName, teamLogo, tabName, categories, ranked,
                   <div style={{ width: 16, textAlign: "center", color: "#5C3A00", fontWeight: 700, fontSize: 11, fontFamily: "ui-monospace, monospace", flexShrink: 0 }}>{rank}</div>
                   <PlayerAvatar playerName={p.name} size={32} exportSafe />
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 700, fontSize: 11, color: "#1A1300", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</div>
-                    {p.position && <div style={{ fontSize: 8, color: "#5C3A00", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.position}</div>}
+                    <div style={{ lineHeight: 1.5, fontWeight: 700, fontSize: 11, color: "#1A1300", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</div>
+                    {p.position && <div style={{ lineHeight: 1.5, fontSize: 8, color: "#5C3A00", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{p.position}</div>}
                   </div>
                   {/* BUG RÉEL CORRIGÉ (signalé par l'utilisateur : "ça dépasse et devient
                       illisible") : en colonnes de 3 (6+ joueurs restants), il n'y a pas assez de
@@ -24188,16 +24353,18 @@ function repStandings(games, teamNames) {
 // joueurs composés), en plus de la comparaison complète.
 function lsTeamSide(g, teamName) {
   const n = s => String(s).normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
-  const words = s => n(s).split(/[^a-z0-9]+/).filter(w => w.length >= 4);
+  // Mots génériques ignorés : sinon "… Basket Ball" fait reconnaître "Tours Métropole Basket" comme nous.
+  const GENERIC = new Set(["basket", "ball", "basketball", "club", "union", "sport", "sports", "association", "metropole", "saint", "team"]);
+  const words = s => n(s).split(/[^a-z0-9]+/).filter(w => w.length >= 4 && !GENERIC.has(w));
   const flat = s => n(s).replace(/[^a-z0-9]/g, "");
   const key = flat(teamName), keyWords = words(teamName);
-  const matches = (name) => {
-    const f = flat(name);
-    if (f.includes(key) || key.includes(f)) return true;
-    return words(name).some(w => keyWords.includes(w));
-  };
-  if (matches(g.teams[1].name)) return 1;
-  if (matches(g.teams[2].name)) return 2;
+  // D'abord le nom complet sur les deux équipes, ensuite seulement un mot en commun.
+  const full = name => { const f = flat(name); return f.includes(key) || key.includes(f); };
+  const word = name => words(name).some(w => keyWords.includes(w));
+  for (const matches of [full, word]) {
+    if (matches(g.teams[1].name)) return 1;
+    if (matches(g.teams[2].name)) return 2;
+  }
   return 0;
 }
 // Fatigue : granularité des tranches (demandé par l'utilisateur : 30 s, pas 2 min) — même
@@ -24513,26 +24680,98 @@ function lsGameMatchesFilter(g, teamName, matchFilter) {
   }
   return false;
 }
-async function lsLoadAggregate(teamName, matchFilter) {
-  const r = await fetch("/.netlify/functions/livestats?team=" + encodeURIComponent(teamName));
-  if (!r.ok) throw new Error("LiveStats function unavailable (" + r.status + ") — add netlify/functions/livestats.js on GitHub.");
-  const allGames = (await r.json()).games || [];
+// Chantier "généralisation multi-division" : en plus de la FFBB (NM1), on essaie AUSSI LNB
+// (Betclic ÉLITE/Élite 2, voir lnb-team-matches.js modes livegames/live — même contrat de sortie
+// que livestats.js) pour que lsAnalyzeGame/lsAggregate (fatigue, rotations, zones de tir...)
+// fonctionnent à l'identique pour un adversaire ou notre équipe, peu importe la division. Les deux
+// sources sont juste tentées puis fusionnées : une source absente/indisponible est ignorée en
+// silence (comportement NM1 inchangé si lnb-team-matches.js n'est pas encore déployé).
+// Les statistiques de chaque compétition restent SÉPARÉES (jamais fusionnées) : un seul groupe
+// de sources est chargé à la fois.
+const LS_COMPETITIONS = [
+  { id: "championnat", label: "Championship", sources: ["ffbb", "lnb"] },
+  { id: "europe", label: "European Cup", sources: ["euroleague", "eurocup", "bcl", "fec"] },
+  { id: "cdf", label: "Coupe de France", sources: ["cdf"] },
+];
+function lsCompetitionById(id) { return LS_COMPETITIONS.find(c => c.id === id) || LS_COMPETITIONS[0]; }
+function LsCompetitionPicker({ team, value, onChange }) {
+  const options = LS_COMPETITIONS.filter(c => c.id === "championnat" || (c.id === "europe" && team?.secondCompetition) || (c.id === "cdf" && team?.coupeDeFrance));
+  if (options.length < 2) return null;
+  return (
+    <div className="screen-only" style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 14, flexWrap: "wrap" }}>
+      <span style={{ fontSize: 11.5, color: "#8B93A1" }}>LiveStats competition</span>
+      {options.map(c => (
+        <button key={c.id} onClick={() => onChange(c.id)} style={{ padding: "5px 12px", borderRadius: 6, border: `1px solid ${value === c.id ? AMBER : LINE}`, background: "none", color: value === c.id ? AMBER : "#8B93A1", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>{c.label}</button>
+      ))}
+    </div>
+  );
+}
+async function lsFetchGames(teamName) {
+  const out = [];
+  try {
+    const r = await fetch("/.netlify/functions/livestats?comp=cdf&team=" + encodeURIComponent(teamName));
+    if (r.ok) (((await r.json()).games) || []).forEach(g => out.push({ ...g, __src: "cdf" }));
+  } catch { /* Coupe de France indisponible : on garde les autres sources */ }
+  try {
+    const r = await fetch("/.netlify/functions/livestats?team=" + encodeURIComponent(teamName));
+    if (r.ok) (((await r.json()).games) || []).forEach(g => out.push({ ...g, __src: "ffbb" }));
+  } catch { /* FFBB indisponible : on tente quand même LNB */ }
+  try {
+    const r = await fetch("/.netlify/functions/lnb-team-matches?mode=livegames&name=" + encodeURIComponent(teamName));
+    if (r.ok) (((await r.json()).games) || []).forEach(g => out.push({ ...g, __src: "lnb" }));
+  } catch { /* LNB indisponible : on garde ce qu'on a déjà */ }
+  // Chantier "2e compétition" : EuroLeague, essayée systématiquement elle aussi (sans savoir ici
+  // si teamName a réellement l'EuroLeague comme 2e compétition — sans importance, ça renvoie
+  // juste une liste vide pour un club qui n'y joue pas, exactement comme FFBB/LNB pour un club
+  // absent de leur championnat).
+  try {
+    const r = await fetch("/.netlify/functions/euroleague-team-matches?mode=livegames&name=" + encodeURIComponent(teamName));
+    if (r.ok) (((await r.json()).games) || []).forEach(g => out.push({ ...g, __src: "euroleague" }));
+  } catch { /* EuroLeague indisponible : on garde ce qu'on a déjà */ }
+  // EuroCup : même fonction qu'EuroLeague (même famille d'API, seasonCode "U" au lieu de "E").
+  try {
+    const r = await fetch("/.netlify/functions/euroleague-team-matches?mode=livegames&comp=eurocup&name=" + encodeURIComponent(teamName));
+    if (r.ok) (((await r.json()).games) || []).forEach(g => out.push({ ...g, __src: "eurocup" }));
+  } catch { /* EuroCup indisponible : on garde ce qu'on a déjà */ }
+  // BCL (Basketball Champions League) et FIBA Europe Cup : parsing HTML fragile (cf. consigne
+  // explicite "construire quand même") — même fonction fiba-rsc-team-matches.js, comp=bcl/fec.
+  try {
+    const r = await fetch("/.netlify/functions/fiba-rsc-team-matches?mode=livegames&comp=bcl&name=" + encodeURIComponent(teamName));
+    if (r.ok) (((await r.json()).games) || []).forEach(g => out.push({ ...g, __src: "bcl" }));
+  } catch { /* BCL indisponible : on garde ce qu'on a déjà */ }
+  try {
+    const r = await fetch("/.netlify/functions/fiba-rsc-team-matches?mode=livegames&comp=fec&name=" + encodeURIComponent(teamName));
+    if (r.ok) (((await r.json()).games) || []).forEach(g => out.push({ ...g, __src: "fec" }));
+  } catch { /* FIBA Europe Cup indisponible : on garde ce qu'on a déjà */ }
+  return out;
+}
+async function lsFetchLive(g) {
+  const cacheKey = "livestats3:" + g.live + ":" + (g.__src || "ffbb");
+  try { const cached = await storeGet(cacheKey); if (cached) return cached; } catch { /* pas de cache */ }
+  const url = g.__src === "lnb" ? "/.netlify/functions/lnb-team-matches?mode=live&live=" + encodeURIComponent(g.live)
+    : g.__src === "euroleague" ? "/.netlify/functions/euroleague-team-matches?mode=live&live=" + encodeURIComponent(g.live)
+    : g.__src === "eurocup" ? "/.netlify/functions/euroleague-team-matches?mode=live&comp=eurocup&live=" + encodeURIComponent(g.live)
+    : (g.__src === "bcl" || g.__src === "fec") ? "/.netlify/functions/fiba-rsc-team-matches?mode=live&live=" + encodeURIComponent(g.live)
+    : "/.netlify/functions/livestats?live=" + g.live;
+  const x = await fetch(url);
+  if (!x.ok) return null;
+  const d = await x.json();
+  try { await storeSet(cacheKey, d); } catch { /* cache facultatif */ }
+  return d;
+}
+async function lsLoadAggregate(teamName, matchFilter, competition = "championnat") {
+  const comp = lsCompetitionById(competition);
+  const allGames = (await lsFetchGames(teamName)).filter(g => comp.sources.includes(g.__src));
   const list = matchFilter ? allGames.filter(g => lsGameMatchesFilter(g, teamName, matchFilter)) : allGames;
-  if (!list.length) throw new Error(matchFilter ? "No LiveStats game matches the selected matches." : "No LiveStats game found for " + teamName + ".");
+  if (!list.length) throw new Error(matchFilter ? "No LiveStats game matches the selected matches." : "No " + comp.label + " LiveStats game found for " + teamName + ".");
   const results = [];
   const queue = list.map((g, i) => ({ ...g, i }));
   await Promise.all([0, 1, 2, 3].map(async () => {
     while (queue.length) {
       const g = queue.shift();
       try {
-        let d = null;
-        try { d = await storeGet("livestats3:" + g.live); } catch { /* pas de cache */ }
-        if (!d) {
-          const x = await fetch("/.netlify/functions/livestats?live=" + g.live);
-          if (!x.ok) continue;
-          d = await x.json();
-          try { await storeSet("livestats3:" + g.live, d); } catch { /* cache facultatif */ }
-        }
+        const d = await lsFetchLive(g);
+        if (!d) continue;
         const our = lsTeamSide(d, teamName);
         if (our) results[g.i] = lsAnalyzeGame(d, our);
       } catch { /* match illisible : ignoré */ }
@@ -24711,7 +24950,7 @@ function repStripInjured(D, injuredNames) {
 // Rassemble toutes les données du Scouting Report (standings, playtypes, LiveStats, FFBB, tirs contestés,
 // plays) en un seul passage — utilisé À LA FOIS par l'export PDF et par l'affichage à l'écran de l'onglet Stats,
 // pour ne calculer qu'une seule fois (et toujours de la même façon) ce qui alimente les deux.
-async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our team", onProgress, matchFilter }) {
+async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our team", onProgress, matchFilter, competition = "championnat" }) {
   let games = {};
   try { games = (await storeGet("league_games"))?.games || {}; } catch { /* classement indisponible */ }
   // BUG RÉEL CORRIGÉ (signalé : "#26" alors qu'il n'y a que 25 équipes dans la division — notre
@@ -24831,7 +25070,7 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
   // viderait sa page à tort — comportement inchangé pour un adversaire (toujours tout l'historique).
   const isOwnTeamReport = normTag(teamName) === normTag(ourName);
   let LS = null, lsErr = "";
-  try { LS = await lsLoadAggregate(teamName, isOwnTeamReport ? matchFilter : undefined); } catch (e) { lsErr = String((e && e.message) || e); }
+  try { LS = await lsLoadAggregate(teamName, isOwnTeamReport ? matchFilter : undefined, competition); } catch (e) { lsErr = String((e && e.message) || e); }
 
   // Tirs contestés / non contestés (Scouting Observation : tag Open).
   const myShots = (PT.myPlays || []).filter(p => isOffense(p) && isShotAttempt(p.tags));
@@ -24921,7 +25160,7 @@ async function repGatherReportData({ teamName, teams, ourStats, ourName = "Our t
     };
   } catch { /* catégories indisponibles : la section l'indique */ }
 
-  return { t, all, total, rankOf, games, st, pouleName, pouleErr, pouleRankOf, LEAGUE_POULE, recentGames, PT, ptMine, ptList, ptSW, LS, lsErr, myShots, isOpen, isMade, is3, grp, CS, FF, LEAGUE, playLabels, playStats, screenDefOverall, screenDefBySpacing, screenCompare };
+  return { lsCompLabel: lsCompetitionById(competition).label, t, all, total, rankOf, games, st, pouleName, pouleErr, pouleRankOf, LEAGUE_POULE, recentGames, PT, ptMine, ptList, ptSW, LS, lsErr, myShots, isOpen, isMade, is3, grp, CS, FF, LEAGUE, playLabels, playStats, screenDefOverall, screenDefBySpacing, screenCompare };
 }
 
 // Demandé par l'utilisateur : "Scouting Report Stats" pour SA PROPRE équipe (Team › Advanced),
@@ -24989,9 +25228,9 @@ function repOwnTeamPlaytypeData(allPlays, D) {
   return { ptLabels, ownList, screenDefOverall, screenDefBySpacing, playStats, myShots, CS, grp };
 }
 
-async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, onProgress, scoutShots = [], matchFilter }) {
+async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, onProgress, scoutShots = [], matchFilter, competition }) {
   const { jsPDF } = await import("jspdf");
-  let D = await repGatherReportData({ teamName, teams, ourStats, ourName, onProgress, matchFilter });
+  let D = await repGatherReportData({ teamName, teams, ourStats, ourName, onProgress, matchFilter, competition });
   // BUG RÉEL CORRIGÉ (signalé par l'utilisateur : des joueurs cochés "blessé" restaient visibles dans
   // le PDF) : repStripInjured() n'était appliqué QUE sur l'écran (ScoutingReportOnScreen), jamais ici.
   // L'export doit refléter exactement ce que le coach voit à l'écran, donc on applique le même filtre
@@ -25340,7 +25579,7 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
   // Mise en page à coordonnées fixes (graphique en barres) : garde sa page dédiée (newPage direct,
   // pas d'enchaînement PAR-DESSUS une section précédente), mais la section suivante peut toujours
   // s'enchaîner à SA suite si la fin de page le permet (currentY mis à jour plus bas).
-  newPage("Hot and cold stretches", LS ? `Average margin of ${teamName} per 2-minute block over ${LS.games} LiveStats games · regulation time` : "LiveStats data");
+  newPage("Hot and cold stretches", LS ? `Average margin of ${teamName} per 2-minute block over ${LS.games} ${D.lsCompLabel} LiveStats games · regulation time` : "LiveStats data");
   if (!LS) {
     text("LiveStats unavailable: " + lsErr, M, 100, { size: 10, color: REP.MUTE, maxW: W - 2 * M });
     currentY = 130;
@@ -25510,7 +25749,7 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
   // Ces deux sections gardent une page dédiée (grille à coordonnées fixes Q1-Q4, trop risqué à
   // rendre relative dans cette passe), mais renseignent currentY à la fin pour que la section
   // suivante puisse malgré tout s'enchaîner sur l'espace restant.
-  newPage("Rotations", LS ? `Probability of being on court per 30-second block · ${LS.games} LiveStats games · darker = more likely` : "LiveStats data");
+  newPage("Rotations", LS ? `Probability of being on court per 30-second block · ${LS.games} ${D.lsCompLabel} LiveStats games · darker = more likely` : "LiveStats data");
   if (!LS) {
     text("LiveStats unavailable: " + lsErr, M, 100, { size: 10, color: REP.MUTE, maxW: W - 2 * M });
     currentY = 130;
@@ -25925,10 +26164,10 @@ async function exportScoutingReportPdf({ teamName, teams, ourStats, ourName = "O
 // NOTE : le "schéma" du play le plus utilisé est un dessin générique (pas le vrai diagramme du
 // Draw/Playbook) — relier automatiquement un play à son diagramme dans un PDF demanderait de
 // reconstruire tout le moteur de dessin du Draw, hors scope ici.
-async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, players, matchFilter, onProgress, lang = "en" }) {
+async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Our team", ourLogo, players, matchFilter, onProgress, lang = "en", competition }) {
   const { jsPDF } = await import("jspdf");
   const HP = HP_I18N[lang] || HP_I18N.en;
-  const D = await repGatherReportData({ teamName, teams, ourStats, ourName, matchFilter, onProgress });
+  const D = await repGatherReportData({ teamName, teams, ourStats, ourName, matchFilter, onProgress, competition });
   const cats = currentObservationTagCategories();
   const theirPlays = D.PT.myPlays || [];
   const theirOff = theirPlays.filter(isOffense);
@@ -27108,7 +27347,7 @@ function RsInjuredPanel({ teamName, players, rosterNames, injured, onToggle }) {
   );
 }
 
-function ScoutingReportOnScreen({ teamName, teams, ourStats, ourName = "Our team", isCoach, players, teamLogo, teamBg, scoutingLayout, displaySettings, matchFilter }) {
+function ScoutingReportOnScreen({ teamName, teams, ourStats, ourName = "Our team", isCoach, players, teamLogo, teamBg, scoutingLayout, displaySettings, matchFilter, competition }) {
   const [D, setD] = useState(null);
   const [err, setErr] = useState("");
   const [progress, setProgress] = useState("");
@@ -27117,14 +27356,15 @@ function ScoutingReportOnScreen({ teamName, teams, ourStats, ourName = "Our team
   const [rosterNames, setRosterNames] = useState([]);
   const ctx = useRef({ teams, ourStats, ourName, matchFilter });
   ctx.current = { teams, ourStats, ourName, matchFilter };
+  // (la compétition choisie relance le calcul, voir les dépendances ci-dessous)
   useEffect(() => {
     let alive = true;
     setD(null); setErr(""); setProgress("");
-    repGatherReportData({ teamName, teams: ctx.current.teams, ourStats: ctx.current.ourStats, ourName: ctx.current.ourName, matchFilter: ctx.current.matchFilter, onProgress: (d, n) => alive && setProgress(`Loading league players ${d}/${n}…`) })
+    repGatherReportData({ teamName, teams: ctx.current.teams, ourStats: ctx.current.ourStats, ourName: ctx.current.ourName, matchFilter: ctx.current.matchFilter, competition, onProgress: (d, n) => alive && setProgress(`Loading league players ${d}/${n}…`) })
       .then(d => { if (alive) { setD(d); setProgress(""); } })
       .catch(e => { if (alive) { setErr(String((e && e.message) || e)); setProgress(""); } });
     return () => { alive = false; };
-  }, [teamName, nonce, matchFilter]);
+  }, [teamName, nonce, matchFilter, competition]);
   // Liste des joueurs à cocher "blessé" : chargée à part (léger, indépendant du gros calcul
   // ci-dessus) pour que le panneau apparaisse tout en haut dès l'ouverture de l'onglet.
   useEffect(() => {
@@ -27169,7 +27409,7 @@ function ScoutingReportOnScreen({ teamName, teams, ourStats, ourName = "Our team
           <RsPlaytypeCompare A={Df.ptMine.off} B={Df.PT.own.def} labels={Df.PT.labels} title="THEIR OFFENSE VS OUR DEFENSE" invert />
         </RsCard>
       )}
-      <RsCard title="Hot and cold stretches" sub={Df.LS ? `Average margin per 2-minute block · ${Df.LS.games} LiveStats games` : "LiveStats data"}>
+      <RsCard title="Hot and cold stretches" sub={Df.LS ? `Average margin per 2-minute block · ${Df.LS.games} ${Df.lsCompLabel} LiveStats games` : "LiveStats data"}>
         {Df.LS ? <RsHotCold LS={Df.LS} /> : <RsEmpty text={"LiveStats unavailable: " + Df.lsErr} />}
       </RsCard>
       <RsCard title="Screen defense distribution" sub="Screen coverage used on defense · frequency, efficiency (PPP), contest rate, TOV% · From Scouting Observation">
@@ -27245,21 +27485,22 @@ function OwnTeamScoutingStats({ team, roster, allPlays, matchFilter, isCoach }) 
   const [D, setD] = useState(null);
   const [err, setErr] = useState("");
   const [progress, setProgress] = useState("");
+  const [lsComp, setLsComp] = useState("championnat");
   const ctx = useRef({ teams: scouting.teams, ourStats, matchFilter });
   ctx.current = { teams: scouting.teams, ourStats, matchFilter };
   useEffect(() => {
     let alive = true;
     if (!teamName || scouting.loading) return;
     setD(null); setErr(""); setProgress("");
-    repGatherReportData({ teamName, teams: ctx.current.teams, ourStats: ctx.current.ourStats, ourName: teamName, matchFilter: ctx.current.matchFilter, onProgress: (d, n) => alive && setProgress(`Loading league players ${d}/${n}…`) })
+    repGatherReportData({ teamName, teams: ctx.current.teams, ourStats: ctx.current.ourStats, ourName: teamName, matchFilter: ctx.current.matchFilter, competition: lsComp, onProgress: (d, n) => alive && setProgress(`Loading league players ${d}/${n}…`) })
       .then(d => { if (alive) { setD(d); setProgress(""); } })
       .catch(e => { if (alive) { setErr(String((e && e.message) || e)); setProgress(""); } });
     return () => { alive = false; };
-  }, [teamName, scouting.loading, matchFilter]);
+  }, [teamName, scouting.loading, matchFilter, lsComp]);
 
   if (!teamName) return null;
   if (err) return <RsCard><RsEmpty text={"Could not load: " + err} /></RsCard>;
-  if (!D) return <RsCard><RsEmpty text={progress || "Loading…"} /></RsCard>;
+  if (!D) return <div><LsCompetitionPicker team={team} value={lsComp} onChange={setLsComp} /><RsCard><RsEmpty text={progress || "Loading…"} /></RsCard></div>;
 
   const own = repOwnTeamPlaytypeData(allPlays, D);
   const lg = D.LS && D.LS.last;
@@ -27272,6 +27513,7 @@ function OwnTeamScoutingStats({ team, roster, allPlays, matchFilter, isCoach }) 
   });
   return (
     <div>
+      <LsCompetitionPicker team={team} value={lsComp} onChange={setLsComp} />
       <RsCard title="Match context" sub="Standing and form computed from the FFBB box scores synchronised in HoopTrack"><RsStandings st={D.st} teamName={teamName} ourName={teamName} pouleName={D.pouleName} recentGames={D.recentGames} /></RsCard>
       <RsCard title="General stats" sub={`D = rank among ${D.total} teams loaded in Scouting · P = rank in ${D.pouleName || "our poule"} · Lg avg = championship average · green = top 5, red = bottom 5`}>
         <RsGeneralStats t={D.t} teamName={teamName} rankOf={D.rankOf} pouleRankOf={D.pouleRankOf} total={D.total} pouleName={D.pouleName} avgOf={k => leagueAvgOfStats(D.all, k)} />
@@ -27283,7 +27525,7 @@ function OwnTeamScoutingStats({ team, roster, allPlays, matchFilter, isCoach }) 
         <RsOwnPlaytypeTable list={own.ownList("off")} title="OFFENSIVE PLAYTYPES — what we run most" color={AMBER} />
         <RsOwnPlaytypeTable list={own.ownList("def")} title="DEFENSIVE PLAYTYPES — what we defend most" color={AMBER} />
       </RsCard>
-      <RsCard title="Hot and cold stretches" sub={D.LS ? `Average margin per 2-minute block · ${D.LS.games} LiveStats games (selected matches)` : "LiveStats data"}>
+      <RsCard title="Hot and cold stretches" sub={D.LS ? `Average margin per 2-minute block · ${D.LS.games} ${D.lsCompLabel} LiveStats games (selected matches)` : "LiveStats data"}>
         {D.LS ? <RsHotCold LS={D.LS} /> : <RsEmpty text={"LiveStats unavailable: " + D.lsErr} />}
       </RsCard>
       <RsCard title="Screen defense distribution" sub="Screen coverage used on defense · frequency, efficiency (PPP), contest rate, TOV% · From Team Play (selected matches) · Lg avg = average among scouted opponent teams (overall only)">
@@ -27325,7 +27567,8 @@ function OwnTeamScoutingStats({ team, roster, allPlays, matchFilter, isCoach }) 
   );
 }
 
-function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, initialTeam, ourStats, ourTeamName, ourTeamLogo, matchFilter }) {
+function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, initialTeam, ourStats, ourTeamName, ourTeamLogo, matchFilter, team }) {
+  const [lsComp, setLsComp] = useState("championnat");
   const [selectedTeam, setSelectedTeam] = useState(initialTeam || "");
   const [exportReport, setExportReport] = useState(null);
   const [exportMsg, setExportMsg] = useState("");
@@ -27569,6 +27812,7 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
 
       {report.loading ? <EmptyState text="Loading…" /> : (
         <>
+          <LsCompetitionPicker team={team} value={lsComp} onChange={setLsComp} />
           {subtab === "collectif" && (
             <div>
               {isCoach && (
@@ -27579,7 +27823,7 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
                     // reste donc simple, comme avant.
                     setHandoutMsg("Generating PDF…");
                     try {
-                      await exportPlayerHandoutPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, players: report.players, matchFilter, onProgress: (d, n) => setHandoutMsg(`Generating PDF… league players ${d}/${n}`) });
+                      await exportPlayerHandoutPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, players: report.players, matchFilter, competition: lsComp, onProgress: (d, n) => setHandoutMsg(`Generating PDF… league players ${d}/${n}`) });
                       setHandoutMsg("");
                     }
                     catch (e) { setHandoutMsg("PDF failed (" + (e && e.message || e) + ")"); }
@@ -27591,7 +27835,7 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
                   <button disabled={handoutMsg.startsWith("Generating PDF")} onClick={async () => {
                     setHandoutMsg("Generating PDF…");
                     try {
-                      await exportPlayerHandoutPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, players: report.players, matchFilter, onProgress: (d, n) => setHandoutMsg(`Generating PDF… league players ${d}/${n}`), lang: "fr" });
+                      await exportPlayerHandoutPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, players: report.players, matchFilter, competition: lsComp, onProgress: (d, n) => setHandoutMsg(`Generating PDF… league players ${d}/${n}`), lang: "fr" });
                       setHandoutMsg("");
                     }
                     catch (e) { setHandoutMsg("PDF failed (" + (e && e.message || e) + ")"); }
@@ -27760,7 +28004,7 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
                     // Capture EXACTE des fiches individuelles (mêmes visuels qu'à l'écran) avant de
                     // générer le PDF : exportScoutingReportPdf n'a pas accès au DOM/React lui-même.
                     const scoutShots = await captureScoutingCards("scouting-print-content");
-                    await exportScoutingReportPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, scoutShots, matchFilter, onProgress: (d, n) => setExportMsg(`Generating PDF… league players ${d}/${n}`) });
+                    await exportScoutingReportPdf({ teamName: selectedTeam, teams: scoutingTeams || {}, ourStats, ourName: ourTeamName || undefined, ourLogo: ourTeamLogo || null, scoutShots, matchFilter, competition: lsComp, onProgress: (d, n) => setExportMsg(`Generating PDF… league players ${d}/${n}`) });
                     setExportMsg("");
                   }
                   catch (e) { setExportMsg("PDF failed (" + (e && e.message || e) + ")"); }
@@ -27771,7 +28015,7 @@ function ScoutingReportTab({ isCoach, teamNames, scoutingTeams, onSaveLogo, init
               </div>
               {/* Demandé : même ordre que le PDF (Strengths/weaknesses juste après Match context,
                   pas avant tout le reste) — rendu maintenant DANS ScoutingReportOnScreen. */}
-              <ScoutingReportOnScreen teamName={selectedTeam} teams={scoutingTeams || {}} ourStats={ourStats} ourName={ourTeamName || undefined} isCoach={isCoach} players={report.players} teamLogo={teamLogo} teamBg={teamBg} scoutingLayout={scoutingLayout} displaySettings={displaySettings} matchFilter={matchFilter} />
+              <ScoutingReportOnScreen teamName={selectedTeam} teams={scoutingTeams || {}} ourStats={ourStats} ourName={ourTeamName || undefined} isCoach={isCoach} players={report.players} teamLogo={teamLogo} teamBg={teamBg} scoutingLayout={scoutingLayout} displaySettings={displaySettings} matchFilter={matchFilter} competition={lsComp} />
             </div>
           )}
         </>
@@ -29467,6 +29711,58 @@ async function fetchNm1ClassicTeams() {
   return teams;
 }
 
+// Mêmes formules dérivées que parseClassicScoutingFile (pourcentages, possessions "Dean Oliver",
+// ORTG/eFG%/TOV%/OREB%/AST%) — factorisées ici pour être réutilisées par la source LNB (Betclic
+// ÉLITE/Élite 2, voir fetchLnbScoutingTeams), qui fournit directement des moyennes par match
+// (déjà calculées côté fonction Netlify) au lieu d'une ligne de fichier Excel à parser.
+function deriveClassicStats(raw) {
+  const stats = { ...raw };
+  const fga = (raw.t2 ?? 0) + (raw.t3 ?? 0);
+  const fgm = (raw.r2 ?? 0) + (raw.r3 ?? 0);
+  const missedFG = ((raw.t2 ?? 0) - (raw.r2 ?? 0)) + ((raw.t3 ?? 0) - (raw.r3 ?? 0));
+  const missedFT = (raw.lft ?? 0) - (raw.lfr ?? 0);
+  if (raw.t2 !== undefined && raw.r2 !== undefined && raw.t2 > 0) stats.pct2 = (100 * raw.r2) / raw.t2;
+  if (raw.t3 !== undefined && raw.r3 !== undefined && raw.t3 > 0) stats.pct3 = (100 * raw.r3) / raw.t3;
+  if (raw.lft !== undefined && raw.lfr !== undefined && raw.lft > 0) stats.pctlf = (100 * raw.lfr) / raw.lft;
+  if (fga > 0) stats.efg = (100 * (fgm + 0.5 * (raw.r3 ?? 0))) / fga;
+  if (fga > 0) stats.ftafga = (raw.lft ?? 0) / fga;
+  const poss = (raw.t2 !== undefined && raw.t3 !== undefined && raw.ro !== undefined && raw.bp !== undefined && raw.lft !== undefined)
+    ? fga - raw.ro + raw.bp + 0.44 * raw.lft : undefined;
+  if (poss !== undefined && poss > 0) {
+    stats.poss = poss;
+    if (raw.pts !== undefined) stats.ortg = (100 * raw.pts) / poss;
+    if (raw.bp !== undefined) stats.pctbp = (100 * raw.bp) / poss;
+    if (raw.t3 !== undefined) stats.pct3poss = (100 * raw.t3) / poss;
+    const orebOpportunities = missedFG + 0.44 * missedFT;
+    if (raw.ro !== undefined && orebOpportunities > 0) stats.pctro = (100 * raw.ro) / orebOpportunities;
+    const astOpportunities = fgm + 0.44 * (raw.lfr ?? 0);
+    if (raw.pd !== undefined && astOpportunities > 0) stats.pctpad = (100 * raw.pd) / astOpportunities;
+  }
+  return withAllowedDerived(stats); // ptse déjà dans raw -> calcule drtg/nrtg
+}
+
+// Pareil que fetchNm1ClassicTeams, mais pour Betclic ÉLITE / Élite 2 — source : lnb-teams.js
+// (liste des clubs, dynamique) + lnb-team-season-boxscore.js (agrégation des vraies feuilles de
+// match Sportradar/LNB de la saison). Mêmes colonnes que le fichier NM1 "Classic", donc même
+// pipeline ensuite (startPending "excel-classic", mêmes formules dérivées).
+async function fetchLnbScoutingTeams(competitionId, year = 2026) {
+  const teamsRes = await fetch(`/.netlify/functions/lnb-teams?competition_external_id=${competitionId}`);
+  if (!teamsRes.ok) throw new Error("Liste des clubs LNB indisponible (" + teamsRes.status + ").");
+  const lnbTeams = (await teamsRes.json()).teams || [];
+  if (!lnbTeams.length) throw new Error("Aucun club trouvé pour cette compétition.");
+  const teams = [];
+  await Promise.all(lnbTeams.map(async (t) => {
+    try {
+      const r = await fetch(`/.netlify/functions/lnb-team-season-boxscore?team_external_id=${t.externalId}&competition_external_id=${competitionId}&year=${year}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      if (!data.stats) return;
+      teams.push({ name: t.name, stats: deriveClassicStats(data.stats) });
+    } catch { /* un club illisible n'empêche pas les autres */ }
+  }));
+  return teams;
+}
+
 // ---------------------------------------------------------------------------
 // Demandé par l'utilisateur : nouvel onglet "My Team" qui donne, pour une position au classement
 // NM1 choisie (phase 1 = poules de départ, ou phase 2 = groupes finaux), les stats avancées
@@ -29938,6 +30234,46 @@ async function syncFfbbBoxScores(roster, season) {
       } catch { /* feuille indisponible : au prochain passage */ }
     }
   }));
+  return finishBoxSync(fetched, roster, season, L);
+}
+
+// Chantier "généralisation multi-division" : même principe que syncFfbbBoxScores, mais pour une
+// équipe réglée sur Betclic ÉLITE/Élite 2 (team.division + team.lnbTeamExternalId, réglés dans
+// Admin) — source lnb-team-matches.js au lieu de ffbb-nm1-matches.js. La fusion/dédoublonnage
+// avec les box scores déjà en stockage (finishBoxSync) est IDENTIQUE, factorisée ci-dessous.
+async function syncLnbBoxScores(roster, season, team) {
+  const div = divisionById(team?.division);
+  if (!div || div.auto !== "lnb") throw new Error("Division LNB non réglée pour cette équipe (Admin → Division).");
+  const teamExternalId = team?.lnbTeamExternalId;
+  if (!teamExternalId) throw new Error("Choisis ton club dans la liste LNB (Admin → Division) avant de synchroniser.");
+  const competitionId = div.competitionId, year = 2026;
+  const q = `team_external_id=${teamExternalId}&competition_external_id=${competitionId}&year=${year}`;
+  const res = await fetch("/.netlify/functions/lnb-team-matches?" + q);
+  const list = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(list.error || "LNB matches unavailable (" + res.status + ").");
+  const fetched = [];
+  const queue = [...(list.matches || [])];
+  await Promise.all([0, 1, 2].map(async () => {
+    while (queue.length) {
+      const m = queue.shift();
+      try {
+        const r = await fetch("/.netlify/functions/lnb-team-matches?" + q + "&mode=match&match=" + encodeURIComponent(m.id));
+        if (!r.ok) continue;
+        const d = await r.json();
+        if (d && d.date && d.ours && d.opp) fetched.push({ ffbbId: m.id, d });
+      } catch { /* feuille indisponible : au prochain passage */ }
+    }
+  }));
+  // Les stats LNB (lnb-team-matches.js) utilisent DÉJÀ les clés internes (r2/t2/r3/t3/...), donc
+  // pas de L (label map FFBB) à appliquer ici — ffbbLabeledStats attend justement ces clés-là en
+  // entrée et les traduit vers les libellés affichés, identiques pour toutes les sources.
+  const L = await ffbbBoxLabelMap();
+  return finishBoxSync(fetched, roster, season, L);
+}
+
+// Fusion avec les box scores déjà en stockage — factorisé pour être partagé entre toutes les
+// sources (FFBB aujourd'hui, LNB depuis ce chantier, éventuellement d'autres plus tard).
+async function finishBoxSync(fetched, roster, season, L) {
   fetched.sort((a, b) => a.d.date.localeCompare(b.d.date));
   let idx = (await storeGet("boxscore_index")) || [];
   const midx = (await storeGet("match_index")) || [];
@@ -30140,16 +30476,38 @@ function ScoutingTab({ isCoach, matchFilter, initialSubtab, initialReportTeam, v
     } catch (err) { setSyncMsg(""); setFileErr(err.message || "FFBB sync failed."); }
   }
 
+  // Chantier "généralisation multi-division" : pour une équipe réglée sur Betclic ÉLITE ou
+  // Élite 2 (voir DIVISIONS/team.division, panneau Admin), synchro équivalente à "Sync NM1" mais
+  // via l'API LNB/Sportradar (lnb-teams.js + lnb-team-season-boxscore.js, agrégation des vraies
+  // feuilles de match) au lieu du tableau FFBB "Classic" — mêmes colonnes donc même pipeline
+  // ensuite (startPending avec kind "excel-classic", mêmes formules dérivées côté app).
+  async function syncLnb() {
+    const div = divisionById(team?.division);
+    if (!div || div.auto !== "lnb") return;
+    setFileErr(""); setSyncMsg("Syncing…");
+    try {
+      const teams = await fetchLnbScoutingTeams(div.competitionId);
+      ffbbPendingRef.current = false; // pas de logos FFBB pour ces équipes-là
+      startPending(teams, "excel-classic");
+      setSyncMsg("");
+    } catch (err) { setSyncMsg(""); setFileErr(err.message || "LNB sync failed."); }
+  }
+
   // Mise à jour automatique (au plus 1 fois par heure) des équipes DÉJÀ présentes dans le scouting,
   // quand le coach ouvre l'onglet. Fusion identique à l'import "Classic" (les "Points allowed" saisis sont conservés).
+  // Source choisie selon team.division : FFBB pour NM1 (ou pas de division réglée — comportement
+  // d'avant ce chantier, inchangé), LNB pour Betclic ÉLITE/Élite 2.
   useEffect(() => {
     if (!isCoach || scouting.loading) return;
+    const div = divisionById(team?.division);
+    const useLnb = div && div.auto === "lnb";
     let cancelled = false;
     (async () => {
       try {
-        const last = Number(await storeGet("ffbb_last_sync")) || 0;
+        const cacheKey = useLnb ? "lnb_scouting_last_sync_" + div.id : "ffbb_last_sync";
+        const last = Number(await storeGet(cacheKey)) || 0;
         if (Date.now() - last < 3600000) return;
-        const teams = await fetchNm1ClassicTeams();
+        const teams = useLnb ? await fetchLnbScoutingTeams(div.competitionId) : await fetchNm1ClassicTeams();
         if (cancelled) return;
         const byNorm = {};
         Object.keys(scouting.teams).forEach(n => { byNorm[normTag(n)] = n; });
@@ -30158,12 +30516,12 @@ function ScoutingTab({ isCoach, matchFilter, initialSubtab, initialReportTeam, v
           if (!existingName) continue;
           await scouting.saveTeam(existingName, withAllowedDerived({ ...scouting.teams[existingName].stats, ...t.stats }), "excel");
         }
-        try { await applyFfbbLogos(Object.keys(scouting.teams), scouting.saveLogo); } catch { /* idem : sans conséquence */ }
-        await storeSet("ffbb_last_sync", Date.now());
+        if (!useLnb) { try { await applyFfbbLogos(Object.keys(scouting.teams), scouting.saveLogo); } catch { /* idem : sans conséquence */ } }
+        await storeSet(cacheKey, Date.now());
       } catch (e) { /* silencieux : la synchro auto ne doit jamais gêner */ }
     })();
     return () => { cancelled = true; };
-  }, [isCoach, scouting.loading]);
+  }, [isCoach, scouting.loading, team?.division]);
 
   async function confirmPending() {
     setBusy(true);
@@ -30208,7 +30566,7 @@ function ScoutingTab({ isCoach, matchFilter, initialSubtab, initialReportTeam, v
         // chargement (teams encore vide) et afficher "Team not found" en boucle, sans jamais se
         // réessayer tout seul une fois les données arrivées (même principe déjà utilisé ci-dessus
         // pour l'onglet Comparison).
-        <ScoutingReportTab isCoach={isCoach} teamNames={Object.keys(scouting.teams)} scoutingTeams={scouting.teams} onSaveLogo={scouting.saveLogo} initialTeam={initialReportTeam} ourStats={ourStats} ourTeamName={ourTeamName} ourTeamLogo={team?.logo} matchFilter={matchFilter} />
+        <ScoutingReportTab isCoach={isCoach} teamNames={Object.keys(scouting.teams)} scoutingTeams={scouting.teams} onSaveLogo={scouting.saveLogo} initialTeam={initialReportTeam} ourStats={ourStats} ourTeamName={ourTeamName} ourTeamLogo={team?.logo} matchFilter={matchFilter} team={team} />
       ))}
       {subtab === "observation" && (isCoach || v.observation) && <ObservationTab isCoach={isCoach} />}
       {subtab === "classement" && (isCoach || v.rankings) && <ScoutingRankingsTab matchFilter={matchFilter} />}
@@ -30228,9 +30586,15 @@ function ScoutingTab({ isCoach, matchFilter, initialSubtab, initialReportTeam, v
               <Upload size={14} /> Import file — Classic
             </button>
             <input ref={fileClassicRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleClassicFile} style={{ display: "none" }} />
-            <button onClick={syncNm1} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: PANEL2, border: `1px solid ${AMBER}`, borderRadius: 8, color: AMBER, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>
-              <RefreshCw size={14} /> {syncMsg || "Sync NM1 (FFBB)"}
-            </button>
+            {(() => {
+              const div = divisionById(team?.division);
+              const useLnb = div && div.auto === "lnb";
+              return (
+                <button onClick={useLnb ? syncLnb : syncNm1} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: PANEL2, border: `1px solid ${AMBER}`, borderRadius: 8, color: AMBER, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>
+                  <RefreshCw size={14} /> {syncMsg || (useLnb ? `Sync ${div.label} (LNB)` : "Sync NM1 (FFBB)")}
+                </button>
+              );
+            })()}
             <button onClick={() => setShowManual(s => !s)} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", background: PANEL2, border: `1px solid ${LINE}`, borderRadius: 8, color: PAPER, fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>
               <Plus size={14} /> Manual entry
             </button>
