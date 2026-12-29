@@ -6984,13 +6984,15 @@ function screenClipEvents(events, playerName, categoryKey) {
     .filter(ev => ev.scores && Object.prototype.hasOwnProperty.call(ev.scores, playerName) && (!categoryKey || ev.categoryKey === categoryKey))
     .map(ev => ({ pts: ev.scores[playerName], categoryKey: ev.categoryKey, timestampStart: ev.timestampStart, timestampEnd: ev.timestampEnd, sessionId: ev.sessionId }));
 }
-function ScreenClipFlow({ title, events, index, categories, onClose }) {
-  const [outcome, setOutcome] = useState(null); // 1 | 0 | "all"
+// Sert aussi au Rebound Contest (barème 2/1/0 via "outcomes").
+function ScreenClipFlow({ title, events, index, categories, onClose, outcomes, importName = "Screen Contest", missingHint, category = "defense", resolveYoutubeInfo }) {
+  const [outcome, setOutcome] = useState(null); // points (2 | 1 | 0) | "all"
+  const options = outcomes || [[1, "Good (1 pt)", TEAL], [0, "Not good (0 pt)", RED], ["all", "All events", AMBER]];
   const infoById = new Map(index.map(s => [s.id, s]));
   const hasTs = e => e.timestampStart !== undefined && e.timestampStart !== null && e.timestampEnd !== undefined && e.timestampEnd !== null;
   const filterBy = o => events.filter(e => o === "all" || e.pts === o);
   if (outcome !== null) {
-    const label = outcome === "all" ? "All" : outcome === 1 ? "Good (1 pt)" : "Not good (0 pt)";
+    const label = outcome === "all" ? "All" : (options.find(o => o[0] === outcome) || [])[1];
     return (
       <ClipExportModal
         playName={title}
@@ -7002,14 +7004,14 @@ function ScreenClipFlow({ title, events, index, categories, onClose }) {
           labelOf: p => infoById.get(p.sessionId)?.label || "Session",
           sortKeyOf: p => infoById.get(p.sessionId)?.date || "",
           noun: "Session",
-          missingTimestampHint: 'use "Replace file" in Import → Screen Contest to swap {article} CSV for the .dnk project and include {pronoun}.',
+          missingTimestampHint: missingHint || `use "Replace file" in Import → ${importName} to swap {article} CSV for the .dnk project and include {pronoun}.`,
           scopeNote: "currently selected sessions only.",
         }}
-        category="defense"
+        category={category}
+        resolveYoutubeInfo={resolveYoutubeInfo}
       />
     );
   }
-  const options = [[1, "Good (1 pt)", TEAL], [0, "Not good (0 pt)", RED], ["all", "All events", AMBER]];
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000, padding: 20 }}>
       <div style={{ background: PANEL, border: `1px solid ${LINE}`, borderRadius: 14, padding: 24, maxWidth: 400, width: "100%" }}>
@@ -14973,10 +14975,16 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
   }, [index.length]);
   function userSetSelectedIds(next) { userTouchedRef.current = true; setSelectedIds(next); }
   const [exportReport, setExportReport] = useState(null);
+  const [clipReq, setClipReq] = useState(null); // { title, events, category } — clic sur un pourcentage
+  // Liens YouTube des matchs : les séances créées depuis un match codé (id "match_<id>") se
+  // visionnent directement, sans choisir de fichier vidéo.
+  const [matchesIndex, setMatchesIndex] = useState([]);
+  useEffect(() => { storeGet("match_index").then(v => setMatchesIndex(v || [])); }, []);
+  const resolveMatchYoutube = matchYoutubeResolver(matchesIndex);
 
   const effectiveIds = selectedIds === null ? index.map(s => s.id) : [...selectedIds];
   const allEvents = useMemo(() => {
-    return effectiveIds.flatMap(id => (sessions[id]?.events) || []);
+    return effectiveIds.flatMap(id => ((sessions[id]?.events) || []).map(ev => ({ ...ev, sessionId: id })));
   }, [effectiveIds.join(","), sessions]);
 
   // Demandé par l'utilisateur : raccourci pour sélectionner d'un coup toutes les séances d'une
@@ -15137,14 +15145,14 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
                 {categories.map((cat, ci) => {
                   const c = p.stats[cat.key] || { earned: 0, possible: 0, pct: null };
                   return (
-                    <div key={cat.key} style={{ textAlign: "center" }}>
+                    <div key={cat.key} title="Click to see the video clips" onClick={() => c.possible > 0 && setClipReq({ title: `${p.name} — ${cat.label}`, events: screenClipEvents(allEvents, p.name, cat.key), category: cat.key === "tag" ? "offense" : "defense" })} style={{ textAlign: "center", cursor: c.possible > 0 ? "pointer" : "default" }}>
                       <div style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700, fontSize: 17, color: catColors[ci % catColors.length] }}>{c.pct !== null ? `${Math.round(c.pct)}%` : "–"}</div>
                       <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, color: "#8B93A1" }}>{c.possible > 0 ? `${c.earned}/${c.possible}` : "–"}</div>
                       <div style={{ fontSize: 10, color: "#5C6470", textTransform: "uppercase" }}>{cat.label}</div>
                     </div>
                   );
                 })}
-                <div style={{ textAlign: "center" }}>
+                <div title="Click to see the video clips" onClick={() => p.stats.total.possible > 0 && setClipReq({ title: `${p.name} — Total`, events: screenClipEvents(allEvents, p.name, null) })} style={{ textAlign: "center", cursor: p.stats.total.possible > 0 ? "pointer" : "default" }}>
                   <div style={{ fontFamily: "ui-monospace, monospace", fontWeight: 800, fontSize: 19, color: AMBER }}>{p.stats.total.pct !== null ? `${Math.round(p.stats.total.pct)}%` : "–"}</div>
                   <div style={{ fontFamily: "ui-monospace, monospace", fontSize: 11, color: "#8B93A1" }}>{p.stats.total.possible > 0 ? `${p.stats.total.earned}/${p.stats.total.possible}` : "–"}</div>
                   <div style={{ fontSize: 10, color: "#5C6470", textTransform: "uppercase" }}>Total</div>
@@ -15218,6 +15226,12 @@ function ReboundContestTab({ roster, isCoach, teamLogo, teamName }) {
         <div className="print-only" id="rebound-contest-print-content">
           <ContestRankingPoster teamName={teamName} teamLogo={teamLogo} tabName={tabName} categories={categories} ranked={ranked} teamTotal={teamTotal} scopeLabel={scopeLabel} />
         </div>
+      )}
+      {clipReq && (
+        <ScreenClipFlow title={clipReq.title} events={clipReq.events} index={index} categories={categories} onClose={() => setClipReq(null)}
+          outcomes={[[2, "2 pts", TEAL], [1, "1 pt", AMBER], [0, "0 pt", RED], ["all", "All events", PAPER]]}
+          missingHint={`re-import the .SCTimeline file (Import → ${tabName}) to include {pronoun}.`}
+          category={clipReq.category} resolveYoutubeInfo={key => String(key).startsWith("match_") ? resolveMatchYoutube(String(key).slice(6)) : null} />
       )}
       <ExportModal report={exportReport} onClose={() => setExportReport(null)} />
     </div>
