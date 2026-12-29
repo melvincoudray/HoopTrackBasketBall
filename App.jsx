@@ -2858,7 +2858,7 @@ function PlayContextPanel({ sections, onDrillTag }) {
 }
 
 // Demandé par l'utilisateur : visionner les clips via YouTube (sans importer la vidéo) EN UN SEUL
-// bloc (modes Precise/Fast cut) : un lecteur unique enchaîne tous les clips, y compris d'une vidéo
+// bloc (mode "Single video") : un lecteur unique enchaîne tous les clips, y compris d'une vidéo
 // à l'autre. La barre ne couvre que la durée des clips, jamais le match entier (controls: 0).
 function fmtClipTime(s) { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
 function ClipSeekBar({ elapsed, total, onSeek }) {
@@ -3166,7 +3166,7 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
   // besoin d'attendre tous les autres) et téléchargeable individuellement. Comme il n'y a plus
   // de montage final à harmoniser, ce mode reste rapide même avec des vidéos de formats différents
   // entre les lots (pas de ré-encodage du tout, nulle part).
-  const [cutMode, setCutMode] = useState("precise"); // "precise" | "fast" | "clips"
+  const [cutMode, setCutMode] = useState("fast"); // "fast" (un seul fichier, coupe par copie) | "clips"
   // Résultats progressifs du mode "clips" — rempli clip par clip pendant la génération (pas
   // d'un coup à la fin), pour que le coach puisse regarder le premier pendant que les suivants
   // se préparent, comme demandé.
@@ -3513,19 +3513,12 @@ function ClipExportModal({ playName, sideLabel, plays, onClose, grouping, catego
         <PlayContextPanel sections={playContext} onDrillTag={onDrillTag} />
 
         <div style={{ display: "flex", gap: 10, marginBottom: 16 }}>
-          <label style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4, padding: 10, background: PANEL2, border: `1px solid ${cutMode === "precise" ? AMBER : LINE}`, borderRadius: 8, cursor: busy ? "default" : "pointer" }}>
-            <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: PAPER, fontWeight: 600 }}>
-              <input type="radio" name="cutMode" disabled={busy} checked={cutMode === "precise"} onChange={() => setCutMode("precise")} />
-              Precise cut
-            </span>
-            <span style={{ fontSize: 11, color: "#8B93A1", lineHeight: 1.4 }}>Exact timing, slower to generate.</span>
-          </label>
           <label style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4, padding: 10, background: PANEL2, border: `1px solid ${cutMode === "fast" ? AMBER : LINE}`, borderRadius: 8, cursor: busy ? "default" : "pointer" }}>
             <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: PAPER, fontWeight: 600 }}>
               <input type="radio" name="cutMode" disabled={busy} checked={cutMode === "fast"} onChange={() => setCutMode("fast")} />
-              Fast cut
+              Single video
             </span>
-            <span style={{ fontSize: 11, color: "#8B93A1", lineHeight: 1.4 }}>Much quicker, but each clip may start/end a second or two off.</span>
+            <span style={{ fontSize: 11, color: "#8B93A1", lineHeight: 1.4 }}>All clips in one video. Each clip may start/end a second or two off.</span>
           </label>
           <label style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4, padding: 10, background: PANEL2, border: `1px solid ${cutMode === "clips" ? AMBER : LINE}`, borderRadius: 8, cursor: busy ? "default" : "pointer" }}>
             <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: PAPER, fontWeight: 600 }}>
@@ -3889,6 +3882,26 @@ function OnCourtVideoModal({ playerName, intervals, onClose }) {
   const totalDuration = groups.reduce((s, g) => s + g.stints.reduce((s2, st) => s2 + Math.max(0, st.end - st.start), 0), 0);
   const canGenerate = groups.length > 0 && groups.every(g => fileOf(g.key));
 
+  // Lien YouTube enregistré sur le match : visionnage direct, sans ajouter la vidéo (le fichier
+  // n'est nécessaire que pour télécharger).
+  const [matchesIndex, setMatchesIndex] = useState([]);
+  useEffect(() => { storeGet("match_index").then(v => setMatchesIndex(v || [])); }, []);
+  const resolveMatchYoutube = matchYoutubeResolver(matchesIndex);
+  const youtubeOf = (k) => {
+    const yt = resolveMatchYoutube(k);
+    const videoId = yt && extractYouTubeVideoId(yt.link);
+    return videoId ? { videoId, offset: yt.offset || 0 } : null;
+  };
+  const ytClips = [];
+  let stintNo = 0;
+  for (const g of groups) {
+    const yt = youtubeOf(g.key);
+    for (const st of g.stints) {
+      stintNo++;
+      if (yt) ytClips.push({ videoId: yt.videoId, start: st.start + yt.offset, end: st.end + yt.offset, label: `Terrain ${playerName} #${stintNo} — ${g.label}` });
+    }
+  }
+
   // Demandé par l'utilisateur : la génération tourne hors de ce composant (voir ON_COURT_JOBS
   // au-dessus) — fermer cette fenêtre pendant que ça tourne ne l'interrompt pas, la vidéo continue
   // de se préparer en arrière-plan et une pastille (bas-droite de l'écran) permet de la télécharger
@@ -3897,6 +3910,7 @@ function OnCourtVideoModal({ playerName, intervals, onClose }) {
   const busy = job?.status === "busy";
   const error = job?.status === "error" ? job.error : "";
   const resultUrl = job?.status === "done" ? job.url : null;
+  const progress = job?.progress || "";
 
   function generate() {
     if (!canGenerate || busy) return;
@@ -3920,7 +3934,7 @@ function OnCourtVideoModal({ playerName, intervals, onClose }) {
         </div>
         <p style={{ fontSize: 12.5, color: "#8B93A1", lineHeight: 1.6, margin: "8px 0 16px" }}>
           {totalStints} stint{totalStints !== 1 ? "s" : ""} found across {groups.length} match{groups.length !== 1 ? "es" : ""} ({fmtClock(totalDuration)} total) — one single video, cut quickly (clips may start/end a second or two off) with "Terrain {playerName} #N" shown on each segment.
-          Insert the videos you have — nothing is uploaded, everything is cut directly in your browser.
+          Matches with a saved YouTube link play right here; add a video file only to download (nothing is uploaded).
           {busy && " You can close this window — the video keeps generating in the background, and a notification will appear at the bottom-right of the screen to download it once it's ready."}
         </p>
 
@@ -3938,6 +3952,7 @@ function OnCourtVideoModal({ playerName, intervals, onClose }) {
                   if (f) CLIP_VIDEO_CACHE.set(cacheKeyOf(g.key), f); else CLIP_VIDEO_CACHE.delete(cacheKeyOf(g.key));
                   setFiles(prev => ({ ...prev, [g.key]: f || null }));
                 }} style={{ color: "#8B93A1", fontSize: 12.5 }} />
+                {!fileOf(g.key) && youtubeOf(g.key) && <span style={{ fontSize: 11.5, color: TEAL }}>✓ Viewing via the YouTube link saved for this match.</span>}
                 {fileOf(g.key) && (
                   <span style={{ fontSize: 11.5, color: TEAL }}>
                     ✓ {fileOf(g.key).name}{files[g.key] === undefined ? " (remembered)" : ""}
@@ -3953,6 +3968,8 @@ function OnCourtVideoModal({ playerName, intervals, onClose }) {
             ))}
           </div>
         )}
+
+        {!resultUrl && ytClips.length > 0 && <YoutubeClipViewer key={ytClips.map(x => x.videoId + x.start).join("|")} clips={ytClips} />}
 
         {error && <div style={{ color: RED, fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
 
@@ -18125,6 +18142,7 @@ function PlayerDetail({ playerName, allPlays, allOnCourtPlays, allOnCourtInterva
                 sideLabel="Offense"
                 plays={shotsInZone(off, shotZoneClip)}
                 onClose={() => setShotZoneClip(null)}
+                resolveYoutubeInfo={matchYoutubeResolver(matchesIndex)}
                 category="offense"
               />
             )}
@@ -28824,6 +28842,8 @@ function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGr
                   sideLabel="Offense"
                   plays={shotsInZone(playerOff, shotZoneClip)}
                   onClose={() => setShotZoneClip(null)}
+                  grouping={clipGrouping}
+                  resolveYoutubeInfo={resolveObservationYoutube}
                   category="offense"
                 />
               )}
@@ -33584,6 +33604,7 @@ function TeamTab({ roster, allPlays, matchesIndex, matchFilter, isCoach, team, v
               sideLabel="Offense"
               plays={shotsInZone(teamOff, shotZoneClip)}
               onClose={() => setShotZoneClip(null)}
+              resolveYoutubeInfo={matchYoutubeResolver(matchesIndex)}
               category="offense"
             />
           )}
