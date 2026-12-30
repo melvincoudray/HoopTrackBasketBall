@@ -24276,7 +24276,7 @@ const HP_I18N = {
     highVolumeNote: "(high volume · 3 games scouted)", possCount: n => `${n} poss.`, notEnoughVolume: "Not enough volume yet.",
     postupDef: "Most common post-up defense", pctOfPostups: pct => `${pct}% of post-ups`,
     noPostDefenseTag: 'No "Post Defense" category tag set yet (Settings).',
-    keyPlayers: "Key players", top3Scorers: "top 3 scorers", ptsPerGame: v => `${v} pts/game`,
+    keyPlayers: "Key players", top3Scorers: "top 3 point creators (points + assists)", ptsPerGame: v => `${v} pts/game`, ptsAstPerGame: (p, a) => `${p} pts · ${a} ast/game`,
     shotChartUnavailable: "Shot chart unavailable.", noShotData1: "No LiveStats shot data", noShotData2: "for this player yet.",
     freqSuffix: (name, pct) => `${name} ${pct}% freq.`, noPlaytype: "No playtype data tagged yet.",
     footerBrand: "HoopTrack — Scouting Report", footerGenerated: (team, date) => `${team} · generated on ${date}`,
@@ -24299,7 +24299,7 @@ const HP_I18N = {
     highVolumeNote: "(gros volume · 3 matchs scoutés)", possCount: n => `${n} poss.`, notEnoughVolume: "Pas assez de volume pour l'instant.",
     postupDef: "Défense post-up la plus utilisée", pctOfPostups: pct => `${pct}% des post-ups`,
     noPostDefenseTag: 'Aucun tag de catégorie "Post Defense" défini (Réglages).',
-    keyPlayers: "Joueurs clés", top3Scorers: "3 meilleurs marqueurs", ptsPerGame: v => `${v} pts/match`,
+    keyPlayers: "Joueurs clés", top3Scorers: "3 joueurs générant le plus de points (pts + passes)", ptsPerGame: v => `${v} pts/match`, ptsAstPerGame: (p, a) => `${p} pts · ${a} passes/match`,
     shotChartUnavailable: "Diagramme de tirs indisponible.", noShotData1: "Pas de données de tirs LiveStats", noShotData2: "pour ce joueur pour l'instant.",
     freqSuffix: (name, pct) => `${name} ${pct}% fréq.`, noPlaytype: "Aucun playtype tagué pour l'instant.",
     footerBrand: "HoopTrack — Fiche de scouting", footerGenerated: (team, date) => `${team} · générée le ${date}`,
@@ -26333,12 +26333,15 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   // seulement les nôtres), PAS d'un recalcul depuis Scouting Observation comme je le faisais ici.
   // On réutilise donc le même rendu que RsPlayerCards (lsShotChartSvg) plutôt qu'un nouveau calcul.
   const szFor = name => { if (!D.LS || !D.LS.shotZones) return null; const k = Object.keys(D.LS.shotZones).find(n => repNameMatch(n, name)); return k ? D.LS.shotZones[k] : null; };
-  const top3 = await Promise.all((D.FF || []).slice(0, 3).map(async item => {
+  // Joueurs clés = ceux qui GÉNÈRENT le plus de points : points marqués + 2 par passe décisive.
+  const created = x => (x.st.pts || 0) + 2 * (x.st.ast || 0);
+  const topPassers = new Set([...(D.FF || [])].filter(x => x.st.ast > 0).sort((a, b) => b.st.ast - a.st.ast).slice(0, 3).map(x => x.fp));
+  const top3 = await Promise.all([...(D.FF || [])].sort((a, b) => created(b) - created(a)).slice(0, 3).map(async item => {
     const card = (players || []).find(p => ffbbSamePerson(p, item.fp));
     const playerOff = card ? theirOff.filter(p => p.player && confirmedTags.has(p.player) && matchesScoutingPlayer(p.player, card)) : [];
     const lsZones = szFor(item.fp.name);
     const shotImg = lsZones ? await repSvgToPng(lsShotChartSvg(lsZones, "#5C6470").inner, "0 0 300 260", 260).catch(() => null) : null;
-    return { fp: item.fp, st: item.st, card, shotImg, topTypes: topCategoryBucket(playerOff, PLAYTYPES_LIST(cats), 2) };
+    return { fp: item.fp, st: item.st, topPasser: topPassers.has(item.fp), card, shotImg, topTypes: topCategoryBucket(playerOff, PLAYTYPES_LIST(cats), 2) };
   }));
 
   const firstLeg = firstLegGameFor(D.games, ourName, teamName);
@@ -26640,7 +26643,7 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
   if (postupDef) rankPill(defX + 8, y + 27, postupDef.label, HP.pctOfPostups(roundUp5(postupDef.freq)), REP.RED, colW - 110); else text(postDefLabels.length ? HP.notEnoughData : HP.noPostDefenseTag, defX + 8, y + 27, { size: 7.5, color: REP.MUTE, maxW: colW - 16 });
   y += 33 + 3;
 
-  // ============ 5. Joueurs clés : 3 meilleurs scoreurs ============
+  // ============ 5. Joueurs clés : 3 joueurs générant le plus de points ============
   y = sectionBand(M, y, W - 2 * M, HP.keyPlayers, HP.top3Scorers) + 8;
   // Demandé : les chiffres des joueurs étaient trop petits à l'impression papier (A4, taille
   // réelle, pas de zoom possible) — cartes rehaussées et tous les textes agrandis.
@@ -26660,7 +26663,9 @@ async function exportPlayerHandoutPdf({ teamName, teams, ourStats, ourName = "Ou
     else logo(null, p.fp.name, cx, y + 10 + photoD / 2, photoD / 2);
     const metaBits = [p.card?.position ? posLabel(p.card.position) : null, p.card?.height ? `${p.card.height} cm` : null].filter(Boolean).join(" · ");
     text(p.fp.name, cx, y + 80, { size: 13, bold: true, align: "center", maxW: pcardW - 10 });
-    text(HP.ptsPerGame((p.st.pts || 0).toFixed(1)), cx, y + 94, { size: 11, color: REP.MUTE, align: "center" });
+    // Les passes ne s'affichent que pour les 3 meilleurs passeurs de l'équipe.
+    const ptsTxt = (p.st.pts || 0).toFixed(1);
+    text(p.topPasser ? HP.ptsAstPerGame(ptsTxt, p.st.ast.toFixed(1)) : HP.ptsPerGame(ptsTxt), cx, y + 94, { size: p.topPasser ? 10 : 11, bold: p.topPasser, color: p.topPasser ? REP.INK : REP.MUTE, align: "center" });
     if (metaBits) text(metaBits, cx, y + 107, { size: 10, bold: true, color: REP.OR, align: "center" });
     // Mini shot chart LiveStats (même source que "Scouting Report Stats" — voir note plus haut).
     if (p.shotImg) {
