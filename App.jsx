@@ -28668,7 +28668,7 @@ function FfbbBoxScoreTiles({ stats, loading, error, teammates, roleClipCounts, o
 // à au moins un tag "Player" CONFIRMÉ comme appartenant à cette équipe (voir ci-dessus) sont
 // affichées. Un clic ouvre les tags de ce joueur, attaque ET défense, avec le même export de
 // clips que partout ailleurs.
-function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGrouping, teamName }) {
+function ObservationPlayerStrip({ players, off, def, isCoach, categories, clipGrouping, teamName, resolveObservationYoutube }) {
   const [openPlayer, setOpenPlayer] = useState(null);
   const [showConfirm, setShowConfirm] = useState(false);
   // Demandé par l'utilisateur : clips vidéo reliés à chaque case du Box Score FFBB (Assists,
@@ -28894,7 +28894,7 @@ function ImportYoutubeFields({ imp, onSave }) {
       <input placeholder="Sync offset (sec)" type="number" value={offset} onChange={e => setOffset(e.target.value)} style={{ ...field, width: 140 }} />
       {dirty
         ? <button type="button" disabled={invalid} onClick={() => onSave({ youtubeLink: clean, youtubeSyncOffset: Number(offset) || 0 })} style={{ ...btnSecondary, padding: "6px 12px", fontSize: 12, opacity: invalid ? 0.5 : 1 }}>Save link</button>
-        : clean && <span style={{ fontSize: 11.5, color: TEAL }}>✓ Saved</span>}
+        : null}
       {invalid && <span style={{ fontSize: 11.5, color: RED }}>Invalid YouTube link.</span>}
     </div>
   );
@@ -28903,6 +28903,7 @@ function ImportYoutubeFields({ imp, onSave }) {
 function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
   const scoutingPlayers = useObservationScoutingPlayers(teamName);
   const [replacingImportId, setReplacingImportId] = useState(null);
+  const [youtubeImportId, setYoutubeImportId] = useState(null); // fichier dont les champs YouTube sont ouverts
   const [replaceBusy, setReplaceBusy] = useState(false);
   const [replaceErr, setReplaceErr] = useState("");
   const [replaceSuccessCount, setReplaceSuccessCount] = useState(null);
@@ -29011,6 +29012,9 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
                     </div>
                   ) : (
                     <div style={{ display: "flex", gap: 10, alignItems: "center", flexShrink: 0 }}>
+                      <button onClick={() => setYoutubeImportId(youtubeImportId === imp.id ? null : imp.id)} title="YouTube link for this file's clips" style={{ background: "none", border: "none", color: imp.youtubeLink ? TEAL : "#5C6470", cursor: "pointer", fontSize: 11.5, fontFamily: "inherit" }}>
+                        {youtubeImportId === imp.id ? "Close" : imp.youtubeLink ? "YouTube ✓" : "YouTube"}
+                      </button>
                       <button onClick={() => { setReplacingImportId(replacingImportId === imp.id ? null : imp.id); setReplaceErr(""); setReplaceSuccessCount(null); }} style={{ background: "none", border: "none", color: AMBER, cursor: "pointer", fontSize: 11.5, fontFamily: "inherit" }}>
                         {replacingImportId === imp.id ? "Cancel" : "Replace"}
                       </button>
@@ -29019,7 +29023,7 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
                   )
                 )}
               </div>
-              {isCoach && <ImportYoutubeFields imp={imp} onSave={fields => onChangeTeam({ ...team, imports: imports.map(x => x.id === imp.id ? { ...x, ...fields } : x) })} />}
+              {isCoach && youtubeImportId === imp.id && <ImportYoutubeFields imp={imp} onSave={async fields => { await onChangeTeam({ ...team, imports: imports.map(x => x.id === imp.id ? { ...x, ...fields } : x) }); setYoutubeImportId(null); }} />}
               {isCoach && replacingImportId === imp.id && (
                 <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${LINE}` }}>
                   <label style={labelStyle}>Replace with a new .dnk / .SCTimeline file</label>
@@ -29046,7 +29050,7 @@ function ObservationTeamPanel({ teamName, team, isCoach, onChangeTeam }) {
           enableClipExport
           clipGrouping={clipGrouping}
           resolveYoutubeInfo={resolveObservationYoutube}
-          topContent={<ObservationPlayerStrip players={scoutingPlayers} off={off} def={def} isCoach={isCoach} categories={categories} clipGrouping={clipGrouping} teamName={teamName} />}
+          topContent={<ObservationPlayerStrip players={scoutingPlayers} off={off} def={def} isCoach={isCoach} categories={categories} clipGrouping={clipGrouping} teamName={teamName} resolveObservationYoutube={resolveObservationYoutube} />}
           detailTables={false}
           context="team"
           playCallsTeamName={teamName}
